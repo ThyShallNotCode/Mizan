@@ -2,8 +2,9 @@
 //! through accessible labels and the keyboard, every screen renders in both themes, and every
 //! interactive control carries a unique accessible label (DESIGN §8, §10).
 //!
-//! Each test runs on its own thread with its own Slint platform (the testing backend, or the
-//! software-renderer platform for the render test).
+//! Each test runs on its own thread with its own Slint platform (the testing backend, or a
+//! software-renderer platform for the tests that look at pixels: the render, clock, shadow and
+//! fade tests).
 
 mod support;
 
@@ -2552,20 +2553,19 @@ fn req_a11_a_click_on_a_bar_leaves_the_keyboard_in_its_field() {
 // ------------------------------------------------------------------- shadows, columns, ends
 
 /// The bars' pixels a floating surface's shadow could reach (shadow-2 blurs 24 px) and nothing
-/// else changes: the top bar's lowest 8 rows (its buttons end above them, and an opening bar
-/// takes the focus ring off them), the status bar's top 8 rows (its text lies lower) and the
-/// nav rail's right 8 columns. Names each bar where `shown` differs from `closed`, and by how
-/// many pixels.
+/// else changes: the top bar's lowest 6 rows (2 px below its buttons' focus rings, as an opening
+/// bar takes the focus ring off a button), the status bar's top 8 rows (its text lies lower) and
+/// the nav rail's right 8 columns, in a `w` × `h` frame whose nav rail is `rail` wide and whose
+/// top and status bars are `top` and `status` high. Names each bar where `shown` differs from
+/// `closed`, and by how many pixels.
 fn shadow_on_the_bars(
     closed: &[slint::Rgb8Pixel],
     shown: &[slint::Rgb8Pixel],
-    w: usize,
-    h: usize,
+    (w, h): (usize, usize),
+    (rail, top, status): (usize, usize, usize),
 ) -> Vec<String> {
-    // Theme.nav-rail-width, Theme.top-bar-height, Theme.status-bar-height
-    let (rail, top, status) = (72, 56, 28);
     [
-        ("top bar", rail..w, top - 8..top),
+        ("top bar", rail..w, top - 6..top),
         ("status bar", rail..w, h - status..h - status + 8),
         ("nav rail", rail - 8..rail, top..h - status),
     ]
@@ -2662,7 +2662,13 @@ fn shadows_on_the_bars(width: u32, height: u32) -> Vec<String> {
             }),
         ),
     ];
-    let (w, h) = (width as usize, height as usize);
+    let frame = (width as usize, height as usize);
+    let theme = ui.global::<Theme>();
+    let bars = (
+        theme.get_nav_rail_width() as usize,
+        theme.get_top_bar_height() as usize,
+        theme.get_status_bar_height() as usize,
+    );
     let mut found = Vec::new();
     for (name, page, open) in &surfaces {
         shell.navigate(*page);
@@ -2676,7 +2682,7 @@ fn shadows_on_the_bars(width: u32, height: u32) -> Vec<String> {
             "{name} shows in a {width} × {height} window"
         );
         found.extend(
-            shadow_on_the_bars(&closed, &shown, w, h)
+            shadow_on_the_bars(&closed, &shown, frame, bars)
                 .into_iter()
                 .map(|bar| format!("{name} at {width} × {height}: {bar}")),
         );
@@ -2739,8 +2745,9 @@ fn req_a11_outcomes_columns_hold_their_widest_texts() {
 fn req_a11_the_parallel_run_list_ends_in_a_fade() {
     // The parallel run's Identity card ends its list wherever the card's height runs out, often
     // inside an entry: at 1280 × 800 a cut-off heading showed as a 2 px strip. The list's last
-    // 16 px fade into the card, the lowest 4 wholly, so wherever it is scrolled no line shows in
-    // its last rows; its bottom padding lets the last entry scroll clear of the fade.
+    // 16 px fade into the card, the lowest 4 wholly, and its entries keep out of the scroll bar's
+    // lane, where the fade stops, so wherever it is scrolled no line shows in its last rows; its
+    // bottom padding lets the last entry scroll clear of the fade.
     use shell_slint::screenshot::{MIN_HEIGHT, MIN_WIDTH};
     use shell_slint::ui::{CmpLine, RemarkVM, Tone};
     use slint::{ModelRc, VecModel};
@@ -2804,16 +2811,24 @@ fn req_a11_the_parallel_run_list_ends_in_a_fade() {
             delta_y: dy,
         })
     };
-    // a pixel at a time through more than one entry: the list's lowest 3 rows, left of the
-    // scroll bar's 14 px lane, keep the card's one colour
+    // a pixel at a time through more than one entry: the list's lowest 3 rows keep the card's
+    // colour across the list's whole width, the scroll bar's lane too; the colour is taken in
+    // the card's 16 px inset below the list
     let w = MIN_WIDTH as usize;
-    let (x0, x1) = (p.x.ceil() as usize, (p.x + s.width - 14.0).floor() as usize);
+    let (x0, x1) = (p.x.ceil() as usize, (p.x + s.width).floor() as usize);
     let rows = bottom.floor() as usize - 3..bottom.floor() as usize;
+    let inset = (bottom + 8.0) as usize * w + (p.x + s.width / 2.0) as usize;
+    let surface = ui.global::<Theme>().get_surface();
     let start = first();
     let mut shown = Vec::new();
     for step in 0..48 {
         let px = screenshot::capture(&window);
-        let card = px[rows.start * w + x0];
+        let card = px[inset];
+        assert_eq!(
+            (card.r, card.g, card.b),
+            (surface.red(), surface.green(), surface.blue()),
+            "the card's inset below the list is the card's colour"
+        );
         let ink = rows
             .clone()
             .flat_map(|y| (x0..x1).map(move |x| y * w + x))

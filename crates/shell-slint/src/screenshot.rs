@@ -434,8 +434,8 @@ pub fn key_sheet_exam(backend: &dyn Backend) -> Option<ExamId> {
 pub const MIN_WIDTH: u32 = 1280;
 pub const MIN_HEIGHT: u32 = 800;
 
-/// Installs the headless platform at 1440 × 900. Call once per process, before any window
-/// exists.
+/// Installs the headless platform at 1440 × 900. Slint keeps one platform per thread: call
+/// this once per thread (each test runs on its own), before any window exists on it.
 pub fn install_platform() -> Result<Rc<MinimalSoftwareWindow>, String> {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(HeadlessPlatform {
