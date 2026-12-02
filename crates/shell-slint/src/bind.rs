@@ -6,6 +6,7 @@ use crate::backend::{
 };
 use crate::host::{Host, PickKind, PickRequest, PickTarget, Prefs};
 use crate::keymap::{self, GlobalKey, KeyContext, ReviewKey};
+use crate::platform::{self, Modifier, Platform, ShortcutKey};
 use crate::ui::{self as s, AppWindow};
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
@@ -533,6 +534,8 @@ struct State {
     last_card: Option<SavedCard>,
     /// The window closes once the run being cancelled has stopped.
     closing: bool,
+    /// The system whose words the window uses for its shortcuts and the file manager.
+    platform: Platform,
 }
 
 /// The completion notice of a run: its exam, the next steps the backend offers, those this
@@ -618,6 +621,7 @@ impl Shell {
                 notice: None,
                 last_card: None,
                 closing: false,
+                platform: Platform::current(),
             }),
             timer: RefCell::new(None),
             host: RefCell::new(Host::default()),
@@ -625,16 +629,49 @@ impl Shell {
         });
         shell.wire(ui);
         shell.refresh_all();
-        let app = ui.global::<s::App>();
-        // the file manager by its name on Windows; elsewhere it varies
-        app.set_reveal_label(ss(if cfg!(windows) {
-            "Show in Explorer"
-        } else {
-            "Show folder"
-        }));
+        shell.refresh_platform();
         let name = shell.backend.borrow().dashboard().user.name;
-        app.set_operator_name(ss(name));
+        ui.global::<s::App>().set_operator_name(ss(name));
         shell
+    }
+
+    /// Words the shortcuts and the file manager as `platform` does: "⌘D" and "Show in Finder"
+    /// on a Mac, "Ctrl+D" and "Show in Explorer" on Windows. The window starts with the
+    /// system it runs on; a test gives it another to check that system's words.
+    pub fn set_platform(&self, platform: Platform) {
+        self.st.borrow_mut().platform = platform;
+        self.refresh_platform();
+        // the decision chips of the item shown name their shortcuts
+        self.push_item();
+    }
+
+    /// Fills the `Shortcuts` global, and the file manager's name, in the words of the system
+    /// the window speaks for.
+    fn refresh_platform(&self) {
+        use ShortcutKey::{Char, Comma, Enter, Space};
+        let p = self.st.borrow().platform;
+        let ui = self.ui();
+        ui.global::<s::App>()
+            .set_reveal_label(ss(platform::reveal_label(p)));
+        let k = ui.global::<s::Shortcuts>();
+        let ctrl = |key| ss(platform::shortcut(p, &[Modifier::Ctrl], key));
+        k.set_ctrl(ss(platform::modifier(p, Modifier::Ctrl)));
+        k.set_ctrl_1(ctrl(Char('1')));
+        k.set_ctrl_4(ctrl(Char('4')));
+        k.set_ctrl_6(ctrl(Char('6')));
+        k.set_ctrl_comma(ctrl(Comma));
+        k.set_ctrl_d(ctrl(Char('D')));
+        k.set_ctrl_e(ctrl(Char('E')));
+        k.set_ctrl_k(ctrl(Char('K')));
+        k.set_ctrl_m(ctrl(Char('M')));
+        k.set_ctrl_n(ctrl(Char('N')));
+        k.set_ctrl_o(ctrl(Char('O')));
+        k.set_ctrl_p(ctrl(Char('P')));
+        k.set_ctrl_r(ctrl(Char('R')));
+        k.set_ctrl_space(ctrl(Space));
+        k.set_ctrl_u(ctrl(Char('U')));
+        k.set_ctrl_z(ctrl(Char('Z')));
+        k.set_shift_enter(ss(platform::shortcut(p, &[Modifier::Shift], Enter)));
     }
 
     fn ui(&self) -> AppWindow {
@@ -1012,7 +1049,7 @@ impl Shell {
         let me = self.clone();
         app.on_navigate(move |p| me.navigate(p));
         let me = self.clone();
-        app.on_key(move |t, ctrl, shift, alt| me.global_key(&t, ctrl, shift, alt));
+        app.on_key(move |t, ctrl, shift, alt, meta| me.global_key(&t, ctrl, shift, alt, meta));
         let me = self.clone();
         app.on_request(move |what| me.request(&what));
         let me = self.clone();
@@ -1311,7 +1348,7 @@ impl Shell {
             }
         });
         let me = self.clone();
-        rv.on_key(move |t, ctrl, shift, alt| me.review_key(&t, ctrl, shift, alt));
+        rv.on_key(move |t, ctrl, shift, alt, meta| me.review_key(&t, ctrl, shift, alt, meta));
 
         // results
         let rs = ui.global::<s::ResultsVM>();
@@ -3027,7 +3064,14 @@ impl Shell {
 
     // -------------------------------------------------------------------------- keys
 
-    fn global_key(self: &Rc<Self>, text: &str, ctrl: bool, _shift: bool, alt: bool) -> bool {
+    fn global_key(
+        self: &Rc<Self>,
+        text: &str,
+        ctrl: bool,
+        _shift: bool,
+        alt: bool,
+        meta: bool,
+    ) -> bool {
         const SCREENS: [s::Page; 6] = [
             s::Page::Exams,
             s::Page::Setup,
@@ -3036,7 +3080,7 @@ impl Shell {
             s::Page::Results,
             s::Page::Outcomes,
         ];
-        match keymap::global_key(text, ctrl, alt) {
+        match keymap::global_key(text, ctrl, alt, meta) {
             Some(GlobalKey::Screen(n)) => match SCREENS.get(n as usize) {
                 Some(&page) => {
                     self.navigate(page);
@@ -3074,14 +3118,14 @@ impl Shell {
                     false
                 }
             }
-            None => self.page_chord(text, ctrl, alt),
+            None => self.page_chord(text, ctrl, alt, meta),
         }
     }
 
     /// The Ctrl chords each screen advertises on its buttons (DESIGN §9).
-    fn page_chord(self: &Rc<Self>, text: &str, ctrl: bool, alt: bool) -> bool {
+    fn page_chord(self: &Rc<Self>, text: &str, ctrl: bool, alt: bool, meta: bool) -> bool {
         use keymap::Chord;
-        let Some(chord) = keymap::page_chord(text, ctrl, alt) else {
+        let Some(chord) = keymap::page_chord(text, ctrl, alt, meta) else {
             return false;
         };
         let page = self.ui().global::<s::App>().get_page();
@@ -3109,7 +3153,7 @@ impl Shell {
     }
 
     /// Handles a key pressed while the review canvas (or a control inside it) has focus.
-    pub fn review_key(&self, text: &str, ctrl: bool, shift: bool, alt: bool) -> bool {
+    pub fn review_key(&self, text: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> bool {
         let (context, single_key) = {
             let st = self.st.borrow();
             let ctx = match st.current.as_ref().map(|c| (c.kind, c)) {
@@ -3126,7 +3170,8 @@ impl Shell {
             };
             (ctx, st.single_key)
         };
-        let Some(cmd) = keymap::review_key(text, ctrl, shift, alt, context, single_key) else {
+        let Some(cmd) = keymap::review_key(text, ctrl, shift, alt, meta, context, single_key)
+        else {
             return false;
         };
         // an item with no scan (an exam-level notice) has no view to change and no sheet to
@@ -5204,24 +5249,27 @@ impl Shell {
                 })
                 .collect(),
         ));
-        let specials: Vec<(Decision, &str, &str)> = match c.kind {
+        // a Ctrl shortcut as the window's system writes it ("⌘M" on a Mac)
+        let ctrl =
+            |letter| platform::shortcut(st.platform, &[Modifier::Ctrl], ShortcutKey::Char(letter));
+        let specials: Vec<(Decision, &str, String)> = match c.kind {
             ReviewKind::Identity => vec![
-                (Decision::NotOnRoster, "Not on roster", "N"),
-                (Decision::Duplicate, "Duplicate", "D"),
+                (Decision::NotOnRoster, "Not on roster", "N".into()),
+                (Decision::Duplicate, "Duplicate", "D".into()),
             ],
             // a booklet has exactly one form: only a version letter decides it
             ReviewKind::Form => Vec::new(),
             _ => vec![
-                (Decision::Blank, "Blank", "Bksp"),
-                (Decision::Multi, "Multi", "Ctrl+M"),
-                (Decision::Unreadable, "Unreadable", "Ctrl+U"),
+                (Decision::Blank, "Blank", "Bksp".into()),
+                (Decision::Multi, "Multi", ctrl('M')),
+                (Decision::Unreadable, "Unreadable", ctrl('U')),
             ],
         };
         rv.set_specials(sync(
             rv.get_specials(),
             specials
-                .iter()
-                .map(|&(d, l, k)| s::ChipVM {
+                .into_iter()
+                .map(|(d, l, k)| s::ChipVM {
                     label: ss(l),
                     key: ss(k),
                     suggested: sugg == Some(d),

@@ -4,24 +4,29 @@
 //! message, the Setup error and the Review help, in the demo and in real exams whose core text
 //! names the command line's way: a key inferred from the sheets, a key read from key sheets
 //! and not confirmed yet, a probable mis-key, CLO mappings that differ between versions, a key
-//! cell given what it cannot take. Synthetic data only.
+//! cell given what it cannot take. Its shortcuts are written as the system running it writes
+//! them: "Ctrl+D" on Windows and Linux, "⌘D" on a Mac, each checked on every system. The
+//! reasons the Mac app gives when macOS asks whether it may read files (its Info.plist) are in
+//! plain words too, checked on every system. Synthetic data only.
 
 mod support;
 
-use i_slint_backend_testing::AccessibleRole;
+use i_slint_backend_testing::{AccessibleRole, ElementQuery};
 use omr_app::ExamProject;
 use shell_slint::app_backend::AppBackend;
 use shell_slint::backend::{Backend, ExamId, ItemId, Lane, RemarkRequest};
 use shell_slint::bind::Shell;
 use shell_slint::demo::DemoBackend;
-use shell_slint::ui::{App, AppWindow, Page, ReviewVM, SetupVM, Theme};
+use shell_slint::platform::Platform;
+use shell_slint::screenshot;
+use shell_slint::ui::{App, AppWindow, Page, ReviewVM, SetupVM, Shortcuts, Theme};
 use shell_slint::words::technical;
 use slint::ComponentHandle;
 use slint::platform::Key;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use support::a11::{all_texts, click, one, special, type_text, with_prefix};
+use support::a11::{all_texts, click, one, settle, special, type_text, with_prefix};
 use support::harness::{harness, held_spawner};
 use support::synthetic_exam::{self as synth, MIDTERM};
 
@@ -218,7 +223,7 @@ fn a_key_from_key_sheets_is_said_in_plain_words() {
         message(ui)
     }] {
         assert!(m.contains("Key from answer sheets"), "{m}");
-        assert!(!m.contains("Type an option letter"), "{m}");
+        assert!(!m.contains("Type an answer letter"), "{m}");
         assert_plain_text(&m, "a key typed while the key sheets wait");
     }
     // a batch of scans is refused at once, in words, before the exam is handed to a worker
@@ -238,9 +243,11 @@ fn a_key_from_key_sheets_is_said_in_plain_words() {
     assert!(h.app.borrow().exam_setup(&h.exam).is_some(), "still open");
 }
 
-/// A key cell takes one key press: an option letter, * or Delete. What it cannot take (a
+/// A key cell takes one key press: an answer letter, * or Delete. What it cannot take (a
 /// letter the exam does not use, an AND key) is refused with that, and two accepted answers
-/// are pointed to a key file: never the core's remedy, which writes a key file's entries.
+/// are pointed to a key file: never the core's remedy, which writes a key file's entries. The
+/// refusal says "answer letter", as the markup does: a Mac user reads "option letter" or
+/// "option key" as the Option key (⌥).
 #[test]
 fn a_key_cell_refusal_says_what_the_cell_takes() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -250,14 +257,21 @@ fn a_key_cell_refusal_says_what_the_cell_takes() {
     for typed in ["Z", "+"] {
         let e = app
             .set_key(&exam, 0, 1, typed)
-            .expect_err("a key cell takes one option letter")
+            .expect_err("a key cell takes one answer letter")
             .to_string();
         assert!(
-            e.contains("Type an option letter") && e.contains("Replace key…"),
+            e.contains("Type an answer letter") && e.contains("Replace key…"),
             "{e}"
         );
         for promise in ["several accepted letters", "write A|C", "write one letter"] {
             assert!(!e.contains(promise), "{typed}: {e}");
+        }
+        let lower = e.to_lowercase();
+        for words in ["option key", "option letter"] {
+            assert!(
+                !lower.contains(words),
+                "{typed}: says {words:?}, which a Mac reads as its Option key: {e}"
+            );
         }
         assert_plain_text(&e, "a refused key cell");
     }
@@ -489,9 +503,9 @@ fn a_per_version_mapping_cell_is_refused_in_plain_words() {
 }
 
 /// Every text written into the window's markup (`ui/**/*.slint`: labels, placeholders,
-/// descriptions, titles) is in plain words too, whatever state shows it.
-#[test]
-fn the_markup_says_everything_in_plain_words() {
+/// descriptions, titles, keycaps), with where it is written ("file:line"). Comments are left
+/// out.
+fn markup_texts() -> Vec<(String, String)> {
     fn slint_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for e in std::fs::read_dir(dir).expect("ui folder") {
             let p = e.expect("entry").path();
@@ -508,6 +522,7 @@ fn the_markup_says_everything_in_plain_words() {
         &mut files,
     );
     assert!(files.len() > 5, "{files:?}");
+    let mut texts = Vec::new();
     for f in files {
         let text = std::fs::read_to_string(&f).expect("read");
         for (n, line) in text.lines().enumerate() {
@@ -531,12 +546,382 @@ fn the_markup_says_everything_in_plain_words() {
                 let Some(end) = end else {
                     break;
                 };
-                let literal = &body[..end];
-                if let Some(what) = technical(literal) {
-                    panic!("{}:{} shows {what}: {literal:?}", f.display(), n + 1);
-                }
+                texts.push((
+                    format!("{}:{}", f.display(), n + 1),
+                    body[..end].to_string(),
+                ));
                 rest = &body[end + 1..];
             }
         }
+    }
+    texts
+}
+
+/// Every text written into the window's markup is in plain words too, whatever state shows it.
+#[test]
+fn the_markup_says_everything_in_plain_words() {
+    for (at, literal) in markup_texts() {
+        if let Some(what) = technical(&literal) {
+            panic!("{at} shows {what}: {literal:?}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ shortcuts
+
+/// The markup writes no modifier key itself, in any system's notation: every shortcut with a
+/// modifier that a screen names comes from the `Shortcuts` global, which Rust writes as the
+/// system running the window does. So does every keycap a screen reader does not read (the
+/// Settings keymap, the Review legend, the exams search field), which the tests below cannot
+/// see on the screen.
+#[test]
+fn the_markup_writes_no_modifier_key_itself() {
+    // the names Windows and Linux give the modifiers, their other spellings, a Mac's symbols
+    let modifiers = [
+        "Ctrl", "Shift+", "Shift-", "Alt+", "Cmd", "Command", "Win+", "Super+", "⌘", "⇧", "⌥", "⌃",
+    ];
+    for (at, literal) in markup_texts() {
+        for modifier in modifiers {
+            assert!(
+                !literal.contains(modifier),
+                "{at} writes {modifier:?} itself: {literal:?}"
+            );
+        }
+    }
+}
+
+/// On a Mac, Option is a modifier key (⌥). The markup names the keys that set an answer after
+/// the answer ("Answer letters, digits", "the answer (A–E, 1–5, or the Arabic letter)"), never
+/// "option keys" or "Option letters", which a Mac user reads as the Option key.
+#[test]
+fn the_markup_says_answer_letters_not_option_keys() {
+    for (at, literal) in markup_texts() {
+        let lower = literal.to_lowercase();
+        for words in ["option key", "option letter"] {
+            assert!(
+                !lower.contains(words),
+                "{at} says {words:?}, which a Mac reads as its Option key: {literal:?}"
+            );
+        }
+    }
+}
+
+/// The keys each control of the demo names, by shot: the control's label (or how it starts,
+/// for one with a count), then its keys as Windows and Linux write them and as a Mac does. A
+/// screen reader reads them in the control's description.
+const NAMED_KEYS: [(&str, &str, &str, &str); 13] = [
+    ("exams", "New exam", "Ctrl+N", "⌘N"),
+    ("exams", "Continue review", "Ctrl+4", "⌘4"),
+    ("scan", "Pause", "Ctrl+Space", "⌘Space"),
+    ("scan", "Open review", "Ctrl+4", "⌘4"),
+    ("scan", "Rescan pull list", "Ctrl+R", "⌘R"),
+    ("review", "Defer", "Ctrl+D", "⌘D"),
+    ("review", "Escalate to instructor", "Ctrl+E", "⌘E"),
+    ("review", "Add to rescan list", "Ctrl+R", "⌘R"),
+    ("review", "Accept suggestion", "Enter", "Enter"),
+    ("review", "Apply to group", "Shift+Enter", "⇧Enter"),
+    ("review", "Multi", "Ctrl+M", "⌘M"),
+    ("review", "Unreadable", "Ctrl+U", "⌘U"),
+    ("results", "What-if preview", "Ctrl+P", "⌘P"),
+];
+
+/// Texts that name shortcuts, by shot, as Windows and Linux write them and as a Mac does.
+const SHORTCUT_TEXTS: [(&str, &str, &str); 4] = [
+    (
+        "review",
+        "Undo last decision (Ctrl+Z)",
+        "Undo last decision (⌘Z)",
+    ),
+    (
+        "review-blind",
+        "Enter what is marked: the answer (A–E, 1–5, or the Arabic letter), Backspace for blank, \
+         Ctrl+M for multiple marks, Ctrl+U for unreadable. Then press Enter.",
+        "Enter what is marked: the answer (A–E, 1–5, or the Arabic letter), Backspace for blank, \
+         ⌘M for multiple marks, ⌘U for unreadable. Then press Enter.",
+    ),
+    (
+        "settings",
+        "Answer letters, digits, / and +/− act only while the review canvas has focus; turn off \
+         to use Ctrl chords and arrows only",
+        "Answer letters, digits, / and +/− act only while the review canvas has focus; turn off \
+         to use ⌘ chords and arrows only",
+    ),
+    (
+        "settings",
+        "Exams … Outcomes; Ctrl+comma opens Settings",
+        "Exams … Outcomes; ⌘, opens Settings",
+    ),
+];
+
+/// Every element's label with its description, as a screen reader reads them.
+fn described(ui: &AppWindow) -> Vec<(String, String)> {
+    settle();
+    ElementQuery::from_root(ui)
+        .match_descendants()
+        .find_all()
+        .into_iter()
+        .filter_map(|e| {
+            Some((
+                e.accessible_label()?.to_string(),
+                e.accessible_description()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// `label` is `control`'s, or starts with it before a count or a mark: "Open review · 3",
+/// "Continue review (12)", "Multi, suggested".
+fn names(label: &str, control: &str) -> bool {
+    label
+        .strip_prefix(control)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ',']))
+}
+
+/// What one staged shot of the demo window showed: its texts (see [`shown`]) and each
+/// element's label with its description.
+struct Seen {
+    shot: String,
+    texts: Vec<String>,
+    described: Vec<(String, String)>,
+}
+
+/// The demo window in the words of `platform`: every shot staged as the screenshots stage it
+/// (each screen, the identity and blind-verify frames, the New-exam card) and every lane of
+/// Review, then the `Shortcuts` global by the name of each shortcut. The test's thread has its
+/// testing platform.
+fn shortcut_words(platform: Platform) -> (Vec<Seen>, Vec<(&'static str, String)>) {
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Theme>().set_reduce_motion(true);
+    let demo = Rc::new(RefCell::new(DemoBackend::new()));
+    let dynamic: Rc<RefCell<dyn Backend>> = demo.clone();
+    let shell = Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    ui.window()
+        .set_size(slint::LogicalSize::new(1600.0, 1100.0));
+    shell.set_platform(platform);
+    let see = |shot: String| Seen {
+        shot,
+        texts: shown(&ui),
+        described: described(&ui),
+    };
+    let mut seen = Vec::new();
+    for shot in screenshot::SHOTS {
+        screenshot::stage(&shell, &demo, shot);
+        seen.push(see(shot.name.to_string()));
+    }
+    for lane in Lane::ALL {
+        shell.navigate(Page::Review);
+        shell.set_lane(lane);
+        seen.push(see(format!("review, {lane:?}")));
+    }
+    // the keycaps no screen reader reads (the Settings keymap among them) show these
+    let k = ui.global::<Shortcuts>();
+    let global = [
+        ("Ctrl", k.get_ctrl()),
+        ("Ctrl+1", k.get_ctrl_1()),
+        ("Ctrl+4", k.get_ctrl_4()),
+        ("Ctrl+6", k.get_ctrl_6()),
+        ("Ctrl+comma", k.get_ctrl_comma()),
+        ("Ctrl+D", k.get_ctrl_d()),
+        ("Ctrl+E", k.get_ctrl_e()),
+        ("Ctrl+K", k.get_ctrl_k()),
+        ("Ctrl+M", k.get_ctrl_m()),
+        ("Ctrl+N", k.get_ctrl_n()),
+        ("Ctrl+O", k.get_ctrl_o()),
+        ("Ctrl+P", k.get_ctrl_p()),
+        ("Ctrl+R", k.get_ctrl_r()),
+        ("Ctrl+Space", k.get_ctrl_space()),
+        ("Ctrl+U", k.get_ctrl_u()),
+        ("Ctrl+Z", k.get_ctrl_z()),
+        ("Shift+Enter", k.get_shift_enter()),
+    ];
+    let global = global
+        .into_iter()
+        .map(|(name, keys)| (name, keys.to_string()))
+        .collect();
+    (seen, global)
+}
+
+/// Checks the demo window's shortcuts in `platform`'s words: the keys each control names, the
+/// texts that name keys, the `Shortcuts` global (in the Windows words, each holds its own
+/// name), and that no text writes a modifier the way the other systems do.
+fn assert_shortcut_words(platform: Platform) {
+    let mac = platform == Platform::MacOs;
+    let (seen, global) = shortcut_words(platform);
+    // what Windows and Linux call the modifiers on a Mac; a Mac's symbols elsewhere
+    let foreign: &[&str] = if mac {
+        &["Ctrl", "Shift+", "Alt+", "Win+", "Super+"]
+    } else {
+        &["⌘", "⇧", "⌥", "⌃"]
+    };
+    for s in &seen {
+        for t in s.texts.iter().chain(s.described.iter().map(|(_, d)| d)) {
+            for f in foreign {
+                assert!(!t.contains(f), "{platform:?}, {}: {t:?} has {f:?}", s.shot);
+            }
+        }
+    }
+    let shot = |name: &str| {
+        seen.iter()
+            .find(|s| s.shot == name)
+            .unwrap_or_else(|| panic!("no shot {name}"))
+    };
+    for (name, control, pc, mac_keys) in NAMED_KEYS {
+        let want = if mac { mac_keys } else { pc };
+        let found: Vec<_> = shot(name)
+            .described
+            .iter()
+            .filter(|(l, _)| names(l, control))
+            .collect();
+        assert!(!found.is_empty(), "{platform:?}, {name}: no {control:?}");
+        for (label, keys) in found {
+            assert_eq!(keys, want, "{platform:?}, {name}: {label:?}");
+        }
+    }
+    for (name, pc, mac_text) in SHORTCUT_TEXTS {
+        let want = if mac { mac_text } else { pc };
+        assert!(
+            shot(name).texts.iter().any(|t| t == want),
+            "{platform:?}, {name}: no {want:?}"
+        );
+    }
+    for (name, keys) in &global {
+        let want = if mac {
+            name.replace("Ctrl+comma", "⌘,")
+                .replace("Ctrl+", "⌘")
+                .replace("Ctrl", "⌘")
+                .replace("Shift+", "⇧")
+        } else {
+            name.to_string()
+        };
+        assert_eq!(keys, &want, "{platform:?}: Shortcuts for {name}");
+    }
+}
+
+/// A Mac's Command key reaches the window as Ctrl, so every shortcut the window names reads as
+/// a Mac writes it ("⌘D", "⇧Enter"), never "Ctrl+D", which a Mac user takes for the Control
+/// key. Checked on every system, in a Mac's words.
+#[test]
+fn a_mac_reads_every_shortcut_in_its_own_notation() {
+    i_slint_backend_testing::init_no_event_loop();
+    assert_shortcut_words(Platform::MacOs);
+}
+
+/// Windows and Linux keep the window's words as they were: "Ctrl+D", "Shift+Enter".
+#[test]
+fn windows_and_linux_read_ctrl_and_shift_as_before() {
+    i_slint_backend_testing::init_no_event_loop();
+    assert_shortcut_words(Platform::Windows);
+    assert_shortcut_words(Platform::Linux);
+}
+
+// ------------------------------------------------------------------ the Mac app's Info.plist
+
+/// The keys of the Mac app's Info.plist under which macOS finds the reason it shows when it
+/// asks whether Mizan may read files: in Desktop, in Documents, in Downloads, on a USB stick or
+/// an external disk, on a network volume.
+const REASON_KEYS: [&str; 5] = [
+    "NSDesktopFolderUsageDescription",
+    "NSDocumentsFolderUsageDescription",
+    "NSDownloadsFolderUsageDescription",
+    "NSRemovableVolumesUsageDescription",
+    "NSNetworkVolumesUsageDescription",
+];
+
+/// The keys the Mac app's Info.plist never sets, each with what it would do.
+const NEVER_KEYS: [(&str, &str); 4] = [
+    (
+        "NSSupportsSuddenTermination",
+        "macOS could quit Mizan without asking, in the middle of grading",
+    ),
+    (
+        "NSSupportsAutomaticTermination",
+        "macOS could quit Mizan without asking, in the middle of grading",
+    ),
+    (
+        "LSUIElement",
+        "it hides Mizan from the Dock and the menu bar",
+    ),
+    (
+        "LSBackgroundOnly",
+        "it hides Mizan from the Dock and the menu bar",
+    ),
+];
+
+/// The Mac app's Info.plist template, `packaging/macos/Info.plist.in`, as text without its
+/// comments (`<!-- … -->`), which name the keys the app never sets to say why.
+fn info_plist() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/macos/Info.plist.in");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    let mut text = String::new();
+    let mut rest = raw.as_str();
+    while let Some(start) = rest.find("<!--") {
+        text.push_str(&rest[..start]);
+        let comment = &rest[start + 4..];
+        let end = comment
+            .find("-->")
+            .expect("every comment in Info.plist.in ends (with -->)");
+        rest = &comment[end + 3..];
+    }
+    text.push_str(rest);
+    text
+}
+
+/// What follows `<key>{key}</key>` in `text`, from the next tag on. The key is there once:
+/// `missing` says what would happen without it.
+fn after_key<'a>(text: &'a str, key: &str, missing: &str) -> &'a str {
+    let tag = format!("<key>{key}</key>");
+    let mut found = text.match_indices(&tag);
+    let Some((at, _)) = found.next() else {
+        panic!("Info.plist.in has no {key}: {missing}");
+    };
+    assert!(
+        found.next().is_none(),
+        "Info.plist.in has {key} more than once"
+    );
+    text[at + tag.len()..].trim_start()
+}
+
+/// When macOS asks whether Mizan may read files in Desktop, Documents or Downloads, on a USB
+/// stick or an external disk, or on a network volume, it shows the reason the app's Info.plist
+/// gives under that place's key. Each place has one reason, which is text the app shows: in
+/// plain words, with no section sign. The Info.plist also lets a Mac with two graphics chips
+/// keep the one that uses less power, and sets none of the keys that let macOS quit the app on
+/// its own or hide it from the Dock (`packaging/macos/Info.plist.in` says why each matters).
+/// Checked on every system, in the template; build-app.sh checks the Info.plist it builds as
+/// macOS reads it.
+#[test]
+fn the_mac_app_says_why_it_asks_for_files_in_plain_words() {
+    let text = info_plist();
+    let unsaid = "macOS would ask for access without saying why";
+    for key in REASON_KEYS {
+        let reason = after_key(&text, key, unsaid)
+            .strip_prefix("<string>")
+            .and_then(|s| s.split_once("</string>"))
+            .map(|(reason, _)| reason)
+            .unwrap_or_else(|| panic!("{key} has no reason after it (a <string>): {unsaid}"));
+        assert!(
+            !reason.trim().is_empty(),
+            "the reason under {key} is empty: {unsaid}"
+        );
+        assert!(
+            !reason.contains('§'),
+            "the reason under {key} holds a section sign: {reason:?}"
+        );
+        assert_plain_text(reason, &format!("the reason under {key}"));
+    }
+    let power = "a Mac with two graphics chips would switch to the one that uses more power for \
+                 as long as Mizan is open";
+    let graphics = after_key(&text, "NSSupportsAutomaticGraphicsSwitching", power);
+    assert!(
+        graphics.starts_with("<true/>"),
+        "NSSupportsAutomaticGraphicsSwitching is not <true/>: {power}"
+    );
+    for (key, why) in NEVER_KEYS {
+        assert!(
+            !text.contains(key),
+            "Info.plist.in names {key}, which Mizan.app never sets: {why}"
+        );
     }
 }

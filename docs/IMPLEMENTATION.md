@@ -85,7 +85,7 @@ expectation tied to the real exams out of the repository.
   confidence (SCO-001 ERROR) is a review item that blocks release until the instructor changes
   the key, accepts a second answer, voids the item or keeps the key with a reason and a note.
 - SQLite project store with a SHA-384 hash-chained event log (§14.2–§14.4): the session snapshot bound to the chain (`SnapshotSaved`), projections replayed against their events on open, checkpoints signed with a per-device ECDSA P-384 key and kept outside the project (truncation, re-chained logs and older copies refused with SYS-011), reviewer notes stored by salted reference so they can be erased.
-- Privacy controls of §14.2–§14.4 and §19: project folders and exports owner-only (0700/0600), sync and network folders refused (SYS-015), student numbers masked in CLI output unless revealed, reveals and crop exports recorded in the audit log.
+- Privacy controls of §14.2–§14.4 and §19: project folders and exports owner-only (0700/0600), sync and network folders refused (SYS-015; on Windows so far only UNC paths and sync-client marker files, and on a Mac sync folders only at their usual paths or by their marker files and network volumes not yet: see the Windows and macOS items in the deferred list), student numbers masked in CLI output unless revealed, reveals and crop exports recorded in the audit log.
 - Migration from Remark Office OMR (§3.5 item 3, PAR-09), narrowed (see the deferred list):
   its graded Excel exports become a key file with exact points per version (checked against
   every total Remark reported, and refused where the export does not determine them), the
@@ -113,8 +113,8 @@ expectation tied to the real exams out of the repository.
   - Exams folders: another folder (or one exam's folder) opened from the Exams screen or
     Settings, the folder read again (F5), the exams open saved and closed on a switch and when
     the window closes, an exam's folder and its exports shown in the file manager (Explorer,
-    `xdg-open`, `open`). Settings keeps the operator's name (validated in `omr-app`, recorded
-    from then on), the theme and the review settings for the next start.
+    `xdg-open`, `/usr/bin/open`). Settings keeps the operator's name (validated in `omr-app`,
+    recorded from then on), the theme and the review settings for the next start.
   - After a run (G-3 D6–D8): grading, an added batch and a roster given in Setup (step 4,
     `ExamProject::set_roster` on a worker, the file read and checked first) write the exports
     on their worker as `omr grade` does (Settings: *Write exports after grading*, on by
@@ -131,21 +131,129 @@ expectation tied to the real exams out of the repository.
     (`crates/shell-slint/tests/req_gui_workflow.rs`), on synthetic exams; the screenshots of
     the workflow (the New-exam card with a question and ready, the completion notice, an empty
     exams folder, Settings) are in `docs/design/screens/real/`.
+- macOS (§23.6, §24.1), set up in CI and in the release workflow; no one has used Mizan on a
+  real Mac yet (see macOS in the deferred list):
+  - CI runs `scripts/check.sh` on macOS 15 on Apple silicon (`macos-15`) and on Intel
+    (`macos-15-intel`), checks that `omr` and `omr-desktop` link only libraries every Mac has
+    (in `/usr/lib` and `/System/Library`), and renders the screenshots headless on both legs,
+    never over the committed ones; only the Apple silicon leg keeps them, as a workflow artifact,
+    for 3 days.
+  - The release workflow's macOS leg makes a universal (Apple silicon and Intel) `Mizan.app` in
+    a `.dmg` and `omr` in a `.tar.gz`, for macOS 11 or later, signed ad hoc and not notarized
+    (`packaging/macos/build-app.sh`, `Info.plist.in`). `Info.plist.in` gives the reasons macOS
+    shows when it asks whether Mizan may read files in Desktop, Documents or Downloads, on a USB
+    stick or an external disk, or on a network volume, and lets a Mac with two graphics chips
+    stay on the integrated one; `the_mac_app_says_why_it_asks_for_files_in_plain_words`
+    (`crates/shell-slint/tests/req_plain_words.rs`) checks the template on every system, and
+    `build-app.sh` checks the Info.plist it builds, as text and with `plutil`
+    (`packaging/macos/check-info-plist.sh`). A failed Mac build cannot hold back the Windows and
+    Linux pre-release, which is then published without the Mac downloads and says so in its
+    notes.
+  - The private key folder, which also holds the desktop's preferences, is
+    `~/Library/Application Support/omr` (`OMR_KEY_DIR` still overrides it; `XDG_DATA_HOME` is
+    not read on a Mac). The exams folder defaults to `~/OMR Exams`, as on Linux.
+  - Started from Finder, the Dock or Launchpad, the desktop passes over the `-psn_…` argument
+    macOS may add, says why it cannot start in a window (see packaging below), and shows folders
+    with `/usr/bin/open`, named by its full path.
+  - The window writes its shortcuts as a Mac does, in Apple's symbols and order (⌘D, ⇧Enter;
+    Control, Option, Shift, Command when several are held), all worded by
+    `shell_slint::platform`: the markup's through the `Shortcuts` global, Review's decision
+    chips through their view-model. Settings' folder button reads *Show in Finder*. Slint
+    reports the Command key as Ctrl and the Control key as Meta there: with Meta held, as with
+    Alt, Review's keys, the window's shortcuts, the Exams table's keys and a key cell's letters
+    do nothing.
+  - On every system, the blind-verify help, Settings and a key cell's refusal say "the answer",
+    "answer letters" and "Type an answer letter" where they said "an option key", "option
+    letters" and "Type an option letter" (Option is a key on a Mac), and Tab or Shift+Tab into a
+    text field selects its text, so what is typed replaces it (Slint's text input did so by
+    itself on Windows and Linux only).
+  - The app icon `packaging/macos/Mizan.icns`, drawn by
+    `crates/shell-slint/examples/brand_icons.rs` from the brand vectors and two small-size ones
+    (`crates/shell-slint/ui/assets/brand/icon-mac-16.svg`, `icon-mac-32.svg`): its 16 and 32 px
+    images at 1x are ARGB (`ic04`, `ic05`), every other entry PNG;
+    `crates/shell-slint/tests/brand_icons.rs` checks that the committed file is what the example
+    draws.
+  - Slint 1.19.1 (since 2026-12-02): a clock that steps back, as on some Apple silicon Macs, no
+    longer stops the window (`req_a11_a_clock_that_runs_backwards_never_stops_the_window`).
 
 **Deferred, with the spec section that owns each:**
 - The CNN/conformal stage of the cascade (§8.7 steps 3–6); the MVP uses calibrated classical features plus hysteresis.
 - Handwritten name HTR (§9.4 channel C).
 - Typst rendering (§6.2): the MVP renders through SVG behind the same API.
-- TWAIN/eSCL capture agents (§7.1) and hot-folder watching; the MVP imports files and folders (`omr grade`, `omr add`, the desktop's New exam and Add scans).
+- TWAIN/eSCL capture agents (§7.1) and hot-folder watching; the MVP imports files and folders (`omr grade`, `omr add`, the desktop's New exam and Add scans). A folder is read with its subfolders, without the `._` files a Mac writes beside the files it copies to a USB stick or a network share and, below the folder named, without hidden folders (any whose name starts with a dot, such as `.Trashes` and `.Spotlight-V100`) or Windows' `$RECYCLE.BIN`, `RECYCLER` and `System Volume Information`, so the deleted scans in a stick's trash are not graded; a folder named directly is read even so (`omr_app::ingest::collect_paths`). The desktop's `--remark` folder of workbooks leaves out `._` files too.
 - SVG and PNG sheet output (§6.2); `omr sheet render` writes PDF.
-- Packaging, installers and the macOS build (§24). The desktop app has run headless (testing backend and software-rendered screenshots), never in a real window: its native file dialogs (the Windows dialog, the XDG desktop portal, zenity), the file manager it opens and the startup message box have never been shown either (the tests drive a fake host). Built so far: the app icon and version resource in both Windows executables (`omr-winres`, no resource compiler), a GUI-subsystem release build of `omr-desktop.exe` that shows startup errors in a window instead of a console (the system's message box when no window of the app can open), the operator name from `USERNAME` on Windows, and a Linux desktop entry with its icon in the release archive.
+- Packaging and installers (§24; the macOS test build: see macOS above). The desktop app has run headless (testing backend and software-rendered screenshots), never in a real window: its native file dialogs (the Windows dialog, the XDG desktop portal, zenity), the file manager it opens and the startup message box have never been shown either (the tests drive a fake host). Built so far: the app icon and version resource in both Windows executables (`omr-winres`, no resource compiler); startup errors shown in a window (the system's message box when no window of the app can open) by the GUI-subsystem release build of `omr-desktop.exe`, which has no console, and by a macOS release build whose error output is not a terminal, as when Finder, the Dock or Launchpad starts it (one whose error output is a terminal prints them there only); the operator name from `USERNAME` on Windows; and a Linux desktop entry with its icon in the release archive.
 - The Windows platform layer. Windows is built and tested in CI on Windows Server 2025 (MSVC), but these are deferred:
   - the §14.2 Windows signals (`GetDriveTypeW`, the file-system type, Cloud Files sync roots, which include OneDrive Known Folder Move);
   - owner-only ACLs (§19.3);
   - keys protected with DPAPI in the local, not roaming, profile (§19.2);
-  - cross-OS decision identity through a pure-Rust `libm` (§9.4);
   - path identity by canonical path (the exam registry compares `std::path::absolute` forms, so another case or an 8.3 short name of the same folder counts as another project).
 - The C runtime: the executables link it statically (`.cargo/config.toml`, `+crt-static`) instead of the app-local MSVC runtime of §24.1 and §22.6 row 15; the MSI work (§24.1) settles which one ships.
+- macOS CI and test builds, where they differ from the spec:
+  - CI (§23.6): the Mac legs, like the Linux and Windows ones, run on GitHub-hosted runners
+    (macOS 15 on Apple silicon and on Intel, the systems §23.6 lists) and fetch crates from
+    crates.io, where §23.6 asks for self-hosted runners on university infrastructure (Mac VMs
+    on Apple hardware) behind the §19.7 egress allowlist, crates from the in-Kingdom mirror
+    only, and no GitHub-hosted runner. The release workflow's Mac leg runs on a GitHub-hosted
+    Mac too.
+  - Signing (§24.1, §24.2): the Mac test builds carry an ad-hoc signature, which names no signer
+    and needs no certificate, where the spec gives CI builds the internal test-signing
+    certificate, trusted only on CI and test VMs (the Windows and Linux test builds carry no
+    signature at all). With no Developer ID and no notarization, macOS blocks their first start
+    until the user allows it in the system's security settings. Developer ID signing,
+    notarization and stapling, and a `.pkg` for MDM, belong to the release enclave if macOS
+    ships (Q-29): none of it is set up.
+- The macOS platform layer and the rest of the Mac work. No one has used Mizan on a real Mac yet,
+  and these are deferred:
+  - quitting with Command+Q or *Quit* in the Dock, or logging out, ends the app without the
+    question the close button asks while a run is going, and without the wind-down that ends
+    the run and closes the open exams (the owner decides the fix);
+  - no app menu beyond the one Slint provides; Command+W does nothing;
+  - Scan's *Pause* reads ⌘Space, which macOS keeps for Spotlight (an owner decision; only the
+    demo can pause);
+  - Bksp, Backspace and Enter keep their PC names (Apple's keyboards say delete and return), and
+    F1, F2 and F5 need the fn key on most Mac keyboards;
+  - sync and network folders (§14.2): iCloud Drive (`~/Library/Mobile Documents`), the folders
+    in `~/Library/CloudStorage` and the other sync folders at their usual paths or with their
+    marker files are refused, but Desktop and Documents kept in iCloud are not detected
+    (`NSURLIsUbiquitousItemKey`), and network volumes (SMB, AFP, NFS) are not refused (`statfs`:
+    `MNT_LOCAL`, `f_fstypename`);
+  - if the user answers Don't Allow when macOS asks whether Mizan may read files in Desktop,
+    Documents or Downloads, on a USB stick or an external disk, or on a network volume, the
+    check for sync clients skips the folders it cannot read there without saying so
+    (`omr_store::location`);
+  - Finder shows an exam's `project.omrproj` as a plain folder, not one document:
+    `packaging/macos/Info.plist.in` exports no package type (`LSTypeIsPackage`, a UTI conforming
+    to `com.apple.package`), which §14.1 asks for;
+  - on macOS 11 to 13, a scan that iCloud has removed from the disk is a hidden
+    `.<name>.icloud` placeholder, which reading the folder skips without saying so;
+  - the store asks macOS to flush its commits to the disk itself (`fullfsync`, `F_FULLFSYNC`,
+    §14.2); whether USB sticks and network volumes do so is not checked;
+  - the window's fonts (IBM Plex, built into the program) have no ⌘, ⇧, ⌥ or ⌃, so these come
+    from a font of the system; nobody has seen them on a Mac yet;
+  - the smallest window (1280 × 800) does not fit below the menu bar on a screen of that size;
+  - App Nap may slow a run while the window is hidden; nothing prevents it yet;
+  - no icon in the macOS 26 style, and the margin the macOS 11 grid leaves for a shadow is fully
+    transparent (an owner decision);
+  - `scripts/acceptance.sh` reads `/proc/loadavg` and runs `nproc`, which a Mac lacks;
+  - the sandboxed parser helper of §4.4 is not built on any system; on a Mac the spec makes it a
+    signed helper app of its own, with only the App Sandbox entitlement;
+  - after a start from Finder, a relative path typed into a path field resolves against the root
+    folder `/`, messages printed after the window closes reach no one, and a refused key folder
+    asks for `OMR_KEY_DIR`, which is hard to set for an app started from Finder;
+  - started from Finder, the app may have only 256 files open at once (macOS's default, which
+    Mizan does not raise), and every exam opened stays open, with its database and its lock,
+    until another exams folder is opened or the window closes, so once about 60 exams are open
+    in one session, opening another can fail;
+  - the project lease names the host "localhost" unless `HOSTNAME` is in the environment;
+  - run from a terminal, `Mizan.app/Contents/MacOS/Mizan` calls itself `omr-desktop` in its
+    usage text;
+  - a `._` file picked by hand in a file dialog is still taken as a scan (an owner decision).
+- Cross-OS decision identity (§9.4, §23.6): identical decisions are not proven between any two
+  operating systems, and the decision paths do not use the pure-Rust `libm` yet.
+- The Skia renderer of ADR-001 (§5.2, §5.3): the desktop app is built with Slint's default
+  renderers, FemtoVG (OpenGL) and the software renderer; `renderer-skia`, and
+  `renderer-skia-software` for RDP/VDI, are not enabled (adopting them is the owner's decision).
 - Streaming ingest (§7.4) and the per-run decode budget and per-page watchdog (§22.3–§22.4): files are size-checked before they are read and images by their header before they are decoded, but each input file is read whole into memory.
 - The read-access log (§19.5 `access_log`): reveals of student numbers and crop exports are audit events; views in the desktop app are not logged.
 - Licence enforcement (§5.4: `cargo-deny`, the notices file, Slint's AboutSlint widget).

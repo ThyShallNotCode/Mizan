@@ -4,7 +4,7 @@
 
 import {
     Theme, Tone, Severity, MarkState, FocusRing, SeverityGlyph, Keycap, Tag, MarkGlyph, IconButton,
-    BubbleOverlay, StatusPill, TopBar, StatusBar, PrimaryButton, GhostButton,
+    BubbleOverlay, StatusPill, TopBar, StatusBar, PrimaryButton, GhostButton, TabStop,
 } from "theme.slint";
 import { BubbleVM, App, Page } from "state.slint";
 
@@ -680,6 +680,14 @@ export component EditCell inherits Rectangle {
         }
         root.focused();
     }
+    // the keyboard comes to the text input through one of its Tab stops (a note's text is
+    // selected too: Tab selects, a click places the caret)
+    function tab-in(select: bool) {
+        input.focus();
+        if (select) {
+            input.select-all();
+        }
+    }
     // a click beside the text (the cell's padding) edits the cell too; the text input reports
     // the focus (`changed has-focus`), after the cell left behind has saved
     TouchArea {
@@ -700,6 +708,12 @@ export component EditCell inherits Rectangle {
         vertical-alignment: center;
         accessible-role: none;
     }
+    TabStop {
+        input-has-focus: input.has-focus;
+        entered(select) => {
+            root.tab-in(select);
+        }
+    }
     input := TextInput {
         x: 6px;
         width: parent.width - 12px;
@@ -713,7 +727,7 @@ export component EditCell inherits Rectangle {
         vertical-alignment: center;
         selection-background-color: Theme.primary-soft;
         accessible-role: none;
-        // Never selects on its own: Tab selects all by itself, and a window or popup made
+        // Never selects on its own: the Tab stops select all, and a window or popup made
         // active again gives the focus back with the caret where it was (what is typed next
         // adds to what was typed before).
         changed has-focus => {
@@ -732,6 +746,12 @@ export component EditCell inherits Rectangle {
         }
         accepted => {
             root.commit(self.text);
+        }
+    }
+    TabStop {
+        input-has-focus: input.has-focus;
+        entered(select) => {
+            root.tab-in(select);
         }
     }
     // A click on a cell not being edited selects its value. Over the text input, so the press
@@ -781,6 +801,13 @@ export component TextField inherits Rectangle {
         // assistive technology typed it: the user's edit
         root.edited(v);
     }
+    // the keyboard comes to the text input through one of its Tab stops
+    function tab-in(select: bool) {
+        input.focus();
+        if (select) {
+            input.select-all();
+        }
+    }
     TouchArea {
         enabled: root.enabled;
         mouse-cursor: MouseCursor.text;
@@ -798,6 +825,13 @@ export component TextField inherits Rectangle {
         vertical-alignment: center;
         overflow: elide;
         accessible-role: none;
+    }
+    TabStop {
+        input-has-focus: input.has-focus;
+        input-enabled: root.enabled;
+        entered(select) => {
+            root.tab-in(select);
+        }
     }
     input := TextInput {
         x: Theme.space-sm;
@@ -817,6 +851,13 @@ export component TextField inherits Rectangle {
         }
         edited => {
             root.edited(self.text);
+        }
+    }
+    TabStop {
+        input-has-focus: input.has-focus;
+        input-enabled: root.enabled;
+        entered(select) => {
+            root.tab-in(select);
         }
     }
     FocusRing {

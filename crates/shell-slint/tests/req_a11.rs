@@ -23,8 +23,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use support::a11::{
-    by_label, chord, click, click_at, key, one, press_at, release_at, selected_queue_row, special,
-    tab, type_text, with_prefix,
+    by_label, chord, chord_with, click, click_at, key, one, press_at, release_at,
+    selected_queue_row, settle, special, tab, type_text, undo_label, with_prefix,
 };
 
 struct Harness {
@@ -135,7 +135,7 @@ fn req_a11_review_flow_through_accessible_labels() {
     ));
 
     // undo through its button re-opens the item (a compensating event)
-    one(ui, "Undo last decision (Ctrl+Z)").invoke_accessible_default_action();
+    one(ui, &undo_label()).invoke_accessible_default_action();
     assert!(last_action(&h).2, "the last event is marked undone");
     assert_eq!(selected_queue_row(ui), "Q17 Form B, booklet 0377, MRK-001");
 
@@ -666,6 +666,98 @@ fn req_a11_a_pointer_that_moves_during_a_click_still_replaces_the_weight() {
     assert_eq!(ui.global::<App>().get_message(), "Weight Q02 × CLO1: 0.5");
 }
 
+/// Shift+Tab as a keyboard sends it: Tab pressed while Shift is held.
+fn shift_tab(ui: &AppWindow) {
+    chord(ui, Key::Shift, &char::from(Key::Tab).to_string());
+}
+
+#[test]
+fn req_a11_typing_replaces_a_weight_tabbed_into() {
+    // Slint's text input selects its text when Tab or Shift+Tab gives it the keyboard, but on
+    // Windows and Linux only. On a Mac the caret stayed where it was: 0.5 typed into a cell
+    // that holds 1, tabbed into, saved 0.51, a weight like any other.
+    let h = harness();
+    let ui = &h.ui;
+    let su = ui.global::<SetupVM>();
+    click(ui, &tab(ui, "Setup"));
+    assert_eq!(
+        one(ui, "Q02 CLO1 weight").accessible_value().as_deref(),
+        Some("1")
+    );
+    // Shift+Tab from the empty cell after it
+    click(ui, &one(ui, "Q02 CLO2 weight"));
+    assert_eq!(su.get_sel_title(), "Q02 × CLO2");
+    shift_tab(ui);
+    assert_eq!(su.get_sel_title(), "Q02 × CLO1", "Shift+Tab left the cell");
+    type_text(ui, "0.5");
+    special(ui, Key::Return);
+    assert_eq!(setup_cell(&h, 1, 0).weight, Some(0.5));
+    assert_eq!(
+        one(ui, "Q02 CLO1 weight").accessible_value().as_deref(),
+        Some("0.5")
+    );
+    // Tab leaves the cell too
+    special(ui, Key::Tab);
+    assert_eq!(su.get_sel_title(), "Q02 × CLO2", "Tab left the cell");
+    // Tab from the empty cell before one that holds 1
+    assert_eq!(
+        one(ui, "Q07 CLO2 weight").accessible_value().as_deref(),
+        Some("1")
+    );
+    click(ui, &one(ui, "Q07 CLO1 weight"));
+    special(ui, Key::Tab);
+    assert_eq!(su.get_sel_title(), "Q07 × CLO2");
+    type_text(ui, "0.5");
+    special(ui, Key::Return);
+    assert_eq!(setup_cell(&h, 6, 1).weight, Some(0.5));
+    assert_eq!(ui.global::<App>().get_message(), "Weight Q07 × CLO2: 0.5");
+}
+
+#[test]
+fn req_a11_typing_replaces_the_text_of_a_field_tabbed_into() {
+    // As the weight cells: on a Mac a text field or the search field that Tab or Shift+Tab
+    // gave the keyboard kept the caret where it was, and what was typed went into the old text.
+    let h = harness();
+    let ui = &h.ui;
+    // a text field: the name in the audit trail, between Reduce motion and its Save button
+    click(ui, &tab(ui, "Settings"));
+    let app = ui.global::<App>();
+    let name = || app.get_operator_name().to_string();
+    // Save saves the name as it is, and has the keyboard
+    click(ui, &one(ui, "Save your name"));
+    shift_tab(ui);
+    type_text(ui, "first");
+    assert_eq!(name(), "first");
+    // out of the field and back in, the other way
+    shift_tab(ui);
+    special(ui, Key::Tab);
+    type_text(ui, "second");
+    assert_eq!(name(), "second");
+    // Tab leaves the field: Space presses Save, never replaces the name
+    special(ui, Key::Tab);
+    key(ui, " ");
+    assert_eq!(name(), "second");
+    // the search field, both ways
+    click(ui, &tab(ui, "Exams"));
+    let ex = ui.global::<ExamsVM>();
+    let search = || ex.get_search_text().to_string();
+    click(ui, &one(ui, "Search exams and courses"));
+    type_text(ui, "cs");
+    assert_eq!(search(), "cs");
+    special(ui, Key::Tab);
+    shift_tab(ui);
+    type_text(ui, "ma");
+    assert_eq!(search(), "ma");
+    shift_tab(ui);
+    special(ui, Key::Tab);
+    type_text(ui, "x");
+    assert_eq!(search(), "x");
+    // Tab leaves it: Space presses the button after it, never replaces the search
+    special(ui, Key::Tab);
+    key(ui, " ");
+    assert_eq!(search(), "x");
+}
+
 #[test]
 fn req_a11_the_cell_editor_shows_a_weight_saved_as_it_took_the_focus() {
     // The matrix cell left behind saves its weight after the editor beside the matrix has the
@@ -1155,6 +1247,64 @@ fn req_a11_every_screen_renders_in_both_themes() {
     );
 }
 
+/// Some Apple Silicon Macs report a clock that now and then runs backwards. Slint 1.18 asserted
+/// that the clock never does, so the next frame panicked and closed the app; Slint 1.19 ignores
+/// a tick earlier than the last one. The window keeps drawing: time stands still while the
+/// clock is behind, then runs on.
+#[test]
+fn req_a11_a_clock_that_runs_backwards_never_stops_the_window() {
+    use shell_slint::screenshot::{self, HEIGHT, WIDTH};
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, WindowAdapter};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// The software-renderer platform, on a clock the test sets.
+    struct Clock {
+        window: Rc<MinimalSoftwareWindow>,
+        now: Rc<Cell<Duration>>,
+    }
+    impl Platform for Clock {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.window.clone())
+        }
+        fn duration_since_start(&self) -> Duration {
+            self.now.get()
+        }
+    }
+
+    let now = Rc::new(Cell::new(Duration::from_secs(10)));
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Clock {
+        window: window.clone(),
+        now: now.clone(),
+    }))
+    .expect("platform");
+    window.set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
+    // motion stays on: animated colours read the clock
+    let ui = AppWindow::new().expect("window");
+    let demo = Rc::new(RefCell::new(DemoBackend::new()));
+    let dynamic: Rc<RefCell<dyn Backend>> = demo.clone();
+    let shell = Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    let before = screenshot::capture(&window);
+    // the clock jumps back two seconds: each capture updates the timers and animations first
+    now.set(Duration::from_secs(8));
+    let behind = screenshot::capture(&window);
+    assert!(
+        behind == before,
+        "the frame stays as it was while the clock is behind"
+    );
+    // then runs on past its last tick, and the window still answers
+    now.set(Duration::from_secs(12));
+    shell.navigate(Page::Review);
+    let after = screenshot::capture(&window);
+    assert!(
+        after != before,
+        "the review screen is drawn once the clock runs on"
+    );
+}
+
 #[test]
 fn req_a11_notice_lane_clears_and_escape_closes_the_drawer() {
     let h = harness();
@@ -1343,6 +1493,130 @@ fn req_a11_exams_table_and_screen_shortcuts_work_from_the_keyboard() {
     assert_eq!(ui.global::<App>().get_page(), Page::Results);
     chord(ui, Key::Control, "p");
     assert!(ui.global::<App>().get_message().starts_with("What-if"));
+}
+
+// Slint's Meta is the Windows key, Super on Linux and, on a Mac, the Control key (Slint gives
+// the Command key as Ctrl there, so the Ctrl shortcuts are Command shortcuts). The key handlers
+// refused Alt but let Meta through; now they refuse Meta as they refuse Alt, and the Ctrl
+// shortcuts are unchanged. The tests send the Meta press itself: on a Mac, Slint's window
+// receives the Control key as that same press.
+
+#[test]
+fn req_a11_a_review_key_pressed_with_meta_does_nothing() {
+    // On a Mac, Control+D, pressed by a reviewer used to Ctrl+D (defer), chose answer D.
+    let h = harness();
+    let ui = &h.ui;
+    chord(ui, Key::Control, "4");
+    assert_eq!(ui.global::<App>().get_page(), Page::Review);
+    let first = "Q17 Form B, booklet 0412, MRK-001";
+    assert_eq!(selected_queue_row(ui), first);
+    let decisions = h.demo.borrow().review_history(&cs211()).len();
+    settle();
+    // an option letter, a digit, an Arabic option letter and Backspace (blank) choose nothing
+    let backspace = char::from(Key::Backspace).to_string();
+    for text in ["d", "2", "ج", backspace.as_str()] {
+        chord(ui, Key::Meta, text);
+        assert_eq!(h.shell.pending(), None, "Meta+{text:?} chose an answer");
+    }
+    // J moves nowhere, Enter accepts nothing
+    chord(ui, Key::Meta, "j");
+    assert_eq!(selected_queue_row(ui), first, "Meta+J moved");
+    chord(ui, Key::Meta, &char::from(Key::Return).to_string());
+    // Meta stops a Ctrl chord as Alt does: Ctrl+Meta+M and Ctrl+Meta+U mark nothing
+    chord_with(ui, &[Key::Control, Key::Meta], "m");
+    chord_with(ui, &[Key::Control, Key::Meta], "u");
+    assert_eq!(h.shell.pending(), None, "Ctrl+Meta chose a mark");
+    assert_eq!(selected_queue_row(ui), first);
+    assert_eq!(
+        h.demo.borrow().review_history(&cs211()).len(),
+        decisions,
+        "nothing is recorded"
+    );
+
+    // without Meta the same keys work: D chooses, Ctrl+D (Command+D on a Mac) defers
+    key(ui, "d");
+    assert_eq!(h.shell.pending(), Some(Decision::Option(3)));
+    chord(ui, Key::Control, "d");
+    assert_eq!(last_action(&h).0, ReviewAction::Defer);
+
+    // identity items: N (not on roster), D (duplicate) and the candidate digits
+    click(ui, &one(ui, "Identity, 5"));
+    assert_eq!(h.shell.lane(), Lane::Identity);
+    settle();
+    for text in ["n", "d", "1"] {
+        chord(ui, Key::Meta, text);
+        assert_eq!(h.shell.pending(), None, "Meta+{text:?} decided");
+    }
+    key(ui, "n");
+    assert_eq!(h.shell.pending(), Some(Decision::NotOnRoster));
+}
+
+#[test]
+fn req_a11_a_letter_pressed_with_meta_never_sets_the_key() {
+    // On a Mac, Control+D in a key cell set the key to D.
+    let h = harness();
+    let ui = &h.ui;
+    click(ui, &tab(ui, "Setup"));
+    click(ui, &one(ui, "Q02 CLO5 weight"));
+    special(ui, Key::Tab);
+    type_text(ui, "c");
+    assert_eq!(key_answers(&h, 2)[0], "C");
+    settle();
+    chord(ui, Key::Meta, "d");
+    assert_eq!(key_answers(&h, 2)[0], "C", "Meta+D set the key");
+    assert_eq!(ui.global::<SetupVM>().get_error(), "");
+    // Shift is the one key a key letter may carry
+    chord(ui, Key::Shift, "d");
+    assert_eq!(key_answers(&h, 2)[0], "D");
+}
+
+#[test]
+fn req_a11_the_exams_table_takes_no_key_pressed_with_meta() {
+    // On a Mac, Control+↓ moved the selection and Control+Return opened the drawer.
+    let h = harness();
+    let ui = &h.ui;
+    let ex = ui.global::<ExamsVM>();
+    let course = || ui.global::<App>().get_course().to_string();
+    let math = with_prefix(ui, "MATH 101 ");
+    assert_eq!(math.len(), 1);
+    let (x, y) = left_of(&math[0].1);
+    click_at(ui, x, y);
+    assert!(course().starts_with("MATH 101"), "{}", course());
+    special(ui, Key::Escape);
+    assert!(!ex.get_drawer_open());
+    settle();
+    for k in [Key::DownArrow, Key::UpArrow, Key::Return] {
+        chord(ui, Key::Meta, &char::from(k).to_string());
+        assert!(course().starts_with("MATH 101"), "Meta+{k:?}: {}", course());
+        assert!(!ex.get_drawer_open(), "Meta+{k:?} opened the drawer");
+    }
+    chord(ui, Key::Meta, " ");
+    assert!(!ex.get_drawer_open(), "Meta+Space opened the drawer");
+    // without Meta the table keys work
+    special(ui, Key::DownArrow);
+    assert!(course().starts_with("PHYS 110"), "{}", course());
+    special(ui, Key::Return);
+    assert!(ex.get_drawer_open());
+}
+
+#[test]
+fn req_a11_the_window_keys_take_no_key_pressed_with_meta() {
+    // Meta+Escape closed the exams drawer, and Ctrl+Meta+4 (Command+Control+4 on a Mac) opened
+    // Review.
+    let h = harness();
+    let ui = &h.ui;
+    let ex = ui.global::<ExamsVM>();
+    assert!(ex.get_drawer_open());
+    settle();
+    chord(ui, Key::Meta, &char::from(Key::Escape).to_string());
+    assert!(ex.get_drawer_open(), "Meta+Escape closed the drawer");
+    chord_with(ui, &[Key::Control, Key::Meta], "4");
+    assert_eq!(ui.global::<App>().get_page(), Page::Exams);
+    // without Meta: Escape closes the drawer, Ctrl+4 (Command+4 on a Mac) opens Review
+    special(ui, Key::Escape);
+    assert!(!ex.get_drawer_open());
+    chord(ui, Key::Control, "4");
+    assert_eq!(ui.global::<App>().get_page(), Page::Review);
 }
 
 #[test]

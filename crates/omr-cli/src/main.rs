@@ -158,8 +158,10 @@ enum SheetCmd {
         /// Copies per form (serials 1…N).
         #[arg(long, default_value_t = 1)]
         copies: u32,
-        /// Where a bare spec's new exam key is written (default: the private key folder,
-        /// `$OMR_KEY_DIR` or `~/.local/share/omr/exam-keys/`).
+        /// Where a bare spec's new exam key is written (default: `exam-keys/` in the private
+        /// key folder: `$OMR_KEY_DIR`, else `omr` in the user's data folder, `$XDG_DATA_HOME`
+        /// or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%`
+        /// on Windows).
         #[arg(long)]
         key_out: Option<PathBuf>,
         /// Replace an existing key file at --key-out (sheets printed with it become foreign).
@@ -834,7 +836,10 @@ fn key_file_path(key_out: Option<&Path>, exam: &omr_model::ExamId) -> Result<Pat
         return Ok(p.to_path_buf());
     }
     let dir = omr_app::keys::key_dir().ok_or_else(|| {
-        usage("no private folder for the exam key (HOME is not set): pass --key-out PATH")
+        usage(format!(
+            "no private folder for the exam key ({} is not set): pass --key-out PATH",
+            omr_app::keys::Platform::current().data_var()
+        ))
     })?;
     Ok(dir.join("exam-keys").join(format!("{exam}.json")))
 }

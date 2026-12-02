@@ -5624,11 +5624,13 @@ impl Backend for AppBackend {
             }
             o.p.set_key(version, question, answer).map_err(|e| match e {
                 // the entry typed is refused: what a key cell takes from the keyboard, in place
-                // of the core's remedy (it writes a key file's entries, which a cell cannot take)
+                // of the core's remedy (it writes a key file's entries, which a cell cannot take);
+                // "answer letter", as Settings says, never "option letter", which a Mac user
+                // reads as the Option key (⌥)
                 AppError::Review(m) => {
                     let why = m.split_once("; write ").map_or(m.as_str(), |(w, _)| w);
                     BackendError::Invalid(format!(
-                        "{}. Type an option letter, * to void, or press Delete to clear; to \
+                        "{}. Type an answer letter, * to void, or press Delete to clear; to \
                          accept two answers, give a key file with A|C (Replace key…)",
                         window_words(why)
                     ))

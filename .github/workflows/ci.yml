@@ -130,3 +130,146 @@ jobs:
             if ($info.FileDescription -ne $pair[1]) { throw "$exe FileDescription is '$($info.FileDescription)', expected '$($pair[1])'" }
             if ($info.ProductName -ne "Mizan") { throw "$exe ProductName is '$($info.ProductName)'" }
           }
+
+  macos:
+    name: check.sh on macOS 15 (${{ matrix.arch }})
+    # macOS 15 on Apple silicon and on Intel, the macOS legs of the CI matrix (spec §23.6). Same
+    # gate, same pinned toolchain. The labels are pinned like the images above (macos-latest has
+    # moved on to macOS 26); bump them deliberately.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      # macOS 11 is the oldest macOS the builds target, as in the release build. rustc and the C
+      # code that cc compiles (bundled SQLite, BLAKE3) must agree on it, or the linker warns.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      # No swap or package step: macOS grows its swap by itself (the arm64 runner has 3 CPUs and
+      # 7 GB of RAM; rustc needs about 6 GB for the desktop UI module), and the build needs no
+      # system package.
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # macOS swaps onto the free disk, so the free disk is shown before the gate and after it,
+      # also after a failed gate.
+      - name: Free disk before the gate
+        run: df -h .
+
+      - name: Gate
+        run: ./scripts/check.sh
+
+      - name: Free disk after the gate
+        if: ${{ !cancelled() }}
+        run: df -h .
+
+      # A Mac with nothing installed must start both programs: every library they link lies in
+      # /usr/lib or /System/Library, which every macOS has (a Homebrew library would not). The
+      # programs are the ones the gate built, as on Windows: a second build would compile the
+      # workspace again in another profile.
+      - name: The executables link only system libraries
+        run: |
+          for exe in target/debug/omr target/debug/omr-desktop; do
+            if [ ! -f "$exe" ]; then
+              echo "::error::$exe was not built"
+              exit 1
+            fi
+            deps=$(otool -L "$exe")
+            printf '%s\n' "$deps"
+            # the first line is the file's own path, then one library a line
+            libs=$(printf '%s\n' "$deps" | sed -e 1d -e 's/^[[:space:]]*//' -e '/^$/d')
+            case "$libs" in
+              */usr/lib/libSystem.B.dylib*) ;;
+              *)
+                echo "::error::no linked libraries read from $exe"
+                exit 1
+                ;;
+            esac
+            outside=$(printf '%s\n' "$libs" | grep -v -e '^/usr/lib/' -e '^/System/Library/' || true)
+            if [ -n "$outside" ]; then
+              printf '%s\n' "$outside"
+              echo "::error::$exe links libraries outside /usr/lib and /System/Library (listed above)"
+              exit 1
+            fi
+          done
+
+      # Nobody here has a Mac, so these renders show how the screens look on one. They are the
+      # set committed in docs/design/screens/ (the demo data; in real/, the synthetic workspace,
+      # a grading run's completion notice and an empty exams folder), rendered as
+      # crates/shell-slint/README.md says but with the programs the gate built (the desktop app
+      # and the synthetic_exam example) and into the runner's temp folder, never over the
+      # committed renders. A render that fails fails the job.
+      - name: Render the screenshots
+        id: screens
+        run: |
+          out="$RUNNER_TEMP/screens"
+          desktop=target/debug/omr-desktop
+          # both themes at 1440x900, then the light theme at 1280x800, as committed
+          twice() {
+            "$@"
+            "$@" --size 1280x800 --theme light
+          }
+          twice "$desktop" --demo --screenshot "$out"
+          ws="$RUNNER_TEMP/synthetic"
+          target/debug/examples/synthetic_exam "$ws"
+          twice "$desktop" --workspace "$ws" --screenshot "$out/real" \
+            --remark "$ws/remark-cs211-midterm-1" --remark-setup "$ws/remark-cs212-quiz-2" \
+            --id-scheme digits:10 --new-exam "$ws/new-cs213-quiz-1/CS213 Quiz 1"
+          # the completion notice: the run grades into its workspace, so each time into a new copy
+          notice() {
+            rm -rf "$RUNNER_TEMP/graded"
+            cp -R "$ws" "$RUNNER_TEMP/graded"
+            q="$RUNNER_TEMP/graded/new-cs213-quiz-1"
+            "$desktop" --grade "$q/CS213 Quiz 1" --template iau-ccsit-v1 --questions 30 \
+              --key "$q/key.csv" --roster "$q/roster.csv" --clo "$q/clo.csv" \
+              --course "CS 213" --title "Quiz 1" --id-scheme digits:10 \
+              --workspace "$RUNNER_TEMP/graded" --screenshot "$out/real" --shots scan-notice "$@"
+          }
+          twice notice
+          mkdir "$RUNNER_TEMP/empty"
+          twice "$desktop" --workspace "$RUNNER_TEMP/empty" --screenshot "$out/real"
+          # the same files as the committed set?
+          (cd docs/design/screens && find . -name '*.png' | sort) > "$RUNNER_TEMP/committed.txt"
+          (cd "$out" && find . -name '*.png' | sort) > "$RUNNER_TEMP/rendered.txt"
+          n=$(wc -l < "$RUNNER_TEMP/rendered.txt" | tr -d ' ')
+          echo "$n screenshots in $out"
+          if [ "$n" = 0 ]; then
+            echo "::error::The renders wrote no screenshots"
+            exit 1
+          fi
+          if ! diff "$RUNNER_TEMP/committed.txt" "$RUNNER_TEMP/rendered.txt"; then
+            echo "::warning::The renders are not the committed set (above: < committed only, > rendered only)"
+          fi
+
+      # Also after a failed render, with the shots taken before it. No shots at all only warns
+      # here: the render step has failed the job already, with its own error.
+      # Only the Apple silicon leg keeps its shots, for 3 days. The Intel leg renders the same
+      # screens with the same renderer and fonts; its render still fails the job when it fails.
+      # Each set is about 25 MB, and every artifact counts against the account's artifact
+      # storage: once that is full, every upload fails, the release builds' included.
+      - name: Keep the screenshots
+        if: ${{ !cancelled() && steps.screens.outcome != 'skipped' && matrix.arch == 'arm64' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-macos-15-${{ matrix.arch }}
+          path: ${{ runner.temp }}/screens
+          retention-days: 3
+          # PNG files are compressed already
+          compression-level: 0
+          if-no-files-found: warn

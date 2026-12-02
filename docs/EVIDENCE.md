@@ -652,7 +652,7 @@ multi-page TIFF fix of §3.1 had already landed).
 | CR-05 | The README said "design phase" and explained nothing | A user guide: build, grade with or without a key, review, release, the desktop app | `README.md` |
 | CR-06, CR-08, CR-14, CR-15 | Evidence gaps: open privacy controls not disclosed, A11 not run, A4 measured without the save, real-data scoring shown beside "Pass" rows | This document: §2.4, §2.11, §7, and the real-data row of §1 | — |
 | CR-07 | No release step; the Blackboard upload was written for unreleased results | `omr release` and *Release results…*: refused while anything blocks release; the upload exists only for released results and is removed when a later change supersedes the release | `project_actions.rs::c8_blackboard_grade_center_upload_holds_only_what_it_needs`; `omr-cli/tests/real_world.rs` |
-| CR-09 | Launching the app without a display printed a raw error | The error says what to do (desktop session, `--screenshot`, or the CLI); the Windows release build, which has no console, shows it in a window of its own, or in the system's message box when no window of the app can open. A real window, this launch error on Windows and the native file dialogs remain untested (§7) | — |
+| CR-09 | Launching the app without a display printed a raw error | The error says what to do (desktop session, `--screenshot`, or the CLI); the Windows release build, which has no console, shows it in a window of its own, or in the system's message box when no window of the app can open. Since the acceptance run, a macOS release build does the same when its error output is not a terminal (started from Finder, the Dock or Launchpad), and only prints it when that output is a terminal; this has not been run on a Mac. A real window, this launch error on Windows and the native file dialogs remain untested (§7) | The Mac rule, added after the acceptance run: `omr-desktop` unit test `a_mac_release_build_says_why_it_cannot_start_in_a_window` |
 | CR-10 | The section and exam type read from the IAU sheet were discarded | Carried into the exports; a sheet whose section disagrees with the roster is IDN-004 `cross_section` (INFO) | `c13_sheet_section_is_carried_and_checked_against_the_roster` |
 | CR-11 | No teacher-filled key sheet | Built after the acceptance run: key sheets named (`--key-sheet`, `omr key read`) or found in the stack (student number all 0 or all 9; on a two-version exam a key sheet must also show its version, else it is refused with what to do), never graded as students, the run held (SCO-003 BLOCKER) until the instructor confirms the rendered key summary; rows that are not one confident mark block the confirmation, and erased-and-changed rows and rows a key file contradicts are highlighted; a key sheet showing no marker is refused, never read; a correction after confirmation survives a later rescan of the key sheet (§3.1.1, §4.1) | `omr-app/tests/key_sheets.rs` (8 tests), `omr-cli/tests/key_sheets.rs`; real: `real_iau_scored.rs`, `omr-cli/tests/real_key_read.rs`, `omr-recog/tests/real_key_sheets.rs` |
 | CR-13 | A failed grade left a half-made project that every command then refused differently | The folder is removed when grading fails; an unfinished one is named with what to do | `c14_an_unfinished_grading_run_is_named_with_its_remedy` |
@@ -894,7 +894,13 @@ These limits apply to the MVP as measured here.
     this covers the `scripts/check.sh` gate only: not the acceptance run, the long `#[ignore]`d
     rows or the real-data rows, and not yet a Windows 10 or 11 PC. Identical decisions across
     operating systems are not proven yet (§9.4, `docs/IMPLEMENTATION.md`).
-  - **Not built:** macOS. There is no installer (spec §24).
+  - **Not measured yet:** macOS. CI is set up to build and test it (the `scripts/check.sh`
+    gate, on macOS 15 on Apple silicon and on Intel), and the release workflow to package a
+    universal test build (signed ad hoc, not notarized), but no Mac result is recorded yet, and
+    no one has used Mizan on a real Mac. Not implemented on macOS yet
+    (`docs/IMPLEMENTATION.md`): refusing network volumes, detecting Desktop and Documents
+    kept in iCloud, and the other Mac gaps listed there. There is no installer on any system
+    (spec §24).
   - **Not implemented on Windows yet** (`docs/IMPLEMENTATION.md`): the Windows signals of §14.2
     (mapped network drives, the file-system type, OneDrive and other Cloud Files sync roots; UNC
     paths and sync-client marker files are refused on every OS), owner-only ACLs, DPAPI key

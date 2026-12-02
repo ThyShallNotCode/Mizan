@@ -4,7 +4,7 @@
 |---|---|
 | **Document** | Technical design description for a native, local-first OMR exam-correction and outcome-analytics platform, built by a Saudi university for its own use |
 | **Version / status** | Draft v0.2, for review: revision of 2026-10-16 for a Saudi university owner (own use; NCAAA and ABET; development solely by AI agents) |
-| **Facts verified as of** | 2026-10-15 for crate, model and standard versions (crates.io, Hugging Face, project documentation, standards bodies); 2026-10-16 for Saudi regulatory, accreditation, deployment and agent-development facts (NCA, SDAIA, CST, DGA, ETEC, ABET and primary provider sources) |
+| **Facts verified as of** | 2026-10-15 for crate, model and standard versions (crates.io, Hugging Face, project documentation, standards bodies), with Slint and the MSRV rechecked on 2026-12-02; 2026-10-16 for Saudi regulatory, accreditation, deployment and agent-development facts (NCA, SDAIA, CST, DGA, ETEC, ABET and primary provider sources) |
 | **Audience** | The university's product owner and the named institutional roles (§25.5), and the AI agents that build the platform from per-section specification files derived from this document (§25.3) |
 | **Name** | Mizan (ميزان), formerly the codename "OMR Correction". Rust crates keep the `omr-` prefix. Projects are `*.omrproj/` packages and `*.omrx` archives. |
 
@@ -281,10 +281,10 @@ The real competition is: **never silently wrong** (calibrated abstention, fast r
 
 ### 1.4 Stack at a glance
 
-| Layer | Choice (verified 2026-10-15) |
+| Layer | Choice (verified 2026-10-15; Slint version and MSRV checked 2026-12-02) |
 |---|---|
-| Language | Rust, edition 2024, MSRV 1.92. A headless core workspace with a thin UI shell |
-| Desktop UI | **Slint 1.18** decided, subject to spike S1 (ADR-001), including agent operability via the testing backend and `mcp` (test builds only). **Qt 6.12 via cxx-qt 0.10** only if S1 fails (§5.2). English UI with Arabic data entry; mirrored Arabic UI P3 (§20.2) |
+| Language | Rust, edition 2024, MSRV 1.95. A headless core workspace with a thin UI shell |
+| Desktop UI | **Slint 1.19** decided, subject to spike S1 (ADR-001), including agent operability via the testing backend and `mcp` (test builds only). **Qt 6.12 via cxx-qt 0.10** only if S1 fails (§5.2). English UI with Arabic data entry; mirrored Arabic UI P3 (§20.2) |
 | Imaging and CV | Pure Rust: `image`/`zune-jpeg`/`tiff`/`hayro-*`, `fast_image_resize`, `imageproc`, `kornia-rs` (AprilTag, RANSAC), `faer`; runtime-dispatched SIMD; no OpenCV |
 | ML | `tract-onnx` for decision-path tiny CNNs (deterministic FP32). `ort` (ONNX Runtime 1.31) for HTR/OCR (PP-OCRv6, fine-tuned Arabic PP-OCRv5) under a fixed-batch, single-thread rule. AI pack (P3, local, DMO-approved models): llama.cpp and mistral.rs with Apache-2.0 models |
 | PDF and DOCX | Native image extraction; PDFium workers; **Typst 0.15** for sheets, fillable PDFs and PDF/A + PDF/UA reports. NCAAA forms filled into the pinned official DOCX blank (`zip` + `quick-xml`) |
@@ -821,12 +821,12 @@ Key sources: https://github.com/ajrcarey/pdfium-render · https://www.sqlite.org
 
 ### 5.2 ADR-001 GUI shell
 
-**Status:** decided: Slint 1.18, subject to spike S1 (§25.1).
+**Status:** decided: Slint 1.19, subject to spike S1 (§25.1).
 
 **Context:** Electron is forbidden. The shell needs screen readers on three operating systems, Arabic data entry and display inside an English UI, 60 fps over 600-dpi scans, 100k-row grids and an RDP/VDI fallback. Agents alone build and test it (§25.3), so every control must also be operable headless by an agent.
 
 **Decision:**
-- **Slint 1.18.x** (1.18.1, released 2026-09-21), under the Royalty-free License 2.0: Skia renderer, with the software renderer for RDP/VDI (adopt `renderer-skia-software` when 1.19 ships); AccessKit, parley shaping, IME, virtualized ListView/TableView, deterministic generated code, and a headless testing backend plus an embedded MCP server (since 1.17) for agent operation.
+- **Slint 1.19.x** (1.19.1, released 2026-11-24), under the Royalty-free License 2.0: Skia renderer, with the software renderer for RDP/VDI (adopt `renderer-skia-software`, available since 1.19; not adopted yet as of 2026-12-02); AccessKit, parley shaping, IME, virtualized ListView/TableView, deterministic generated code, and a headless testing backend plus an embedded MCP server (since 1.17) for agent operation.
 - **GA UI language: English**, with Arabic data entry and display (names, notes, labels, roster fields; bidi isolates; physical-key review shortcuts). Reports and student-facing outputs are Arabic or English per programme (§17, §20). A translated, mirrored Arabic UI is P3, gated on Slint RTL mirroring (#2294, open since 2023) and bidi editing (#7841), or on a shell decision at P2 exit (R-05).
 - **Fallback, only if S1 fails: Qt 6.12 Qt Quick via cxx-qt 0.10**, under LGPLv3 with dynamic linking. It meets every hard UI criterion today (native UIA/NSAccessibility/AT-SPI, `LayoutMirroring`, HarfBuzz with bidi editing, a virtualized `TableView`; agent operation through Qt Quick Test on the `offscreen` platform plugin), at the cost of a C++ toolchain, cxx-qt churn and roughly 30–80 MB of deployment payload (estimate).
 
@@ -865,12 +865,12 @@ Key sources: https://github.com/ajrcarey/pdfium-render · https://www.sqlite.org
 
 ### 5.3 Stack decision table
 
-This is the authoritative stack for the whole document: every crate pinned in another section MUST also appear here, at least in the supporting-crates row. Versions verified on 2026-10-15. Licences are as declared upstream; the cargo-deny gate (§5.4) is the enforcement source of truth.
+This is the authoritative stack for the whole document: every crate pinned in another section MUST also appear here, at least in the supporting-crates row. Versions verified on 2026-10-15; the Slint version and the MSRV were checked on 2026-12-02. Licences are as declared upstream; the cargo-deny gate (§5.4) is the enforcement source of truth.
 
 | Concern | Choice (version) | Licence | Why | Rejected (reason) |
 |---|---|---|---|---|
-| Language | Rust stable, edition 2024, MSRV 1.92. `Cargo.lock` committed; `cargo vendor` for offline builds | MIT/Apache-2.0 | Memory safety; one codebase across five targets | C++ (unsafe parsers); C#/Go (runtime; weaker SIMD and WASM story) |
-| Desktop GUI | Slint 1.18.x (Skia renderer; software fallback) | Royalty-free 2.0 | §5.2 | §5.2 |
+| Language | Rust stable, edition 2024, MSRV 1.95. `Cargo.lock` committed; `cargo vendor` for offline builds | MIT/Apache-2.0 | Memory safety; one codebase across five targets | C++ (unsafe parsers); C#/Go (runtime; weaker SIMD and WASM story) |
+| Desktop GUI | Slint 1.19.x (Skia renderer; software fallback) | Royalty-free 2.0 | §5.2 | §5.2 |
 | GUI fallback (only if spike S1 fails) | Qt 6.12 Qt Quick + cxx-qt 0.10.0 | LGPLv3 (dynamic); MIT/Apache-2.0 | RTL, bidi and accessibility today | — |
 | Mobile | SwiftUI and Jetpack Compose over UniFFI 0.32; `crux_core` 0.20 as reference pattern | MPL-2.0 (UniFFI) | Native accessibility; core runs on device | Slint mobile (AccessKit iOS adapter immature, unverified); Qt on iOS (LGPL static-linking problem) |
 | Compositor, hit-testing | tiny-skia 0.12 or vello_cpu 0.3; rstar 0.13; fast_image_resize 6.1 | BSD-3; MIT/Apache-2.0 | CPU-deterministic; same code for screen and exports | GPU-only canvas on wgpu 30 (iGPU/RDP variance); Slint `unstable-wgpu-30` kept as a later optimisation |
@@ -4629,7 +4629,7 @@ The design assumes a **public** university, the stricter case (Q-25). These regi
 | Dependency list in binaries; SBOM | `cargo-auditable` 0.7.7; `cargo-cyclonedx` 0.5.9 plus the non-Rust parts (PDFium, ORT, llama.cpp, fonts, models). Which CycloneDX version it emits is unverified; a receiving university (§24.4) may require 1.6+ or SPDX 3.0 |
 | Notices | `cargo-about` 0.9 and model NOTICE files. PDFium is bblanchon's non-V8, non-XFA package (never `pdfium-v8-*`), with its chromium build recorded; its notices are generated from that build's bundled licence files, not hand-listed. FreeType is used under the FTL, with its required credit line |
 | Licence contamination | ScanCode-style scan of agent-written code for copied third-party code and licence texts, on every PR; a hit blocks the merge (R-08) and protects the sharing options (§24.3, R-40) |
-| Provenance | Commit trailers: spec ID, WP, model ID, harness version, prompt hash. Commits signed under per-role agent workload identities; reviews recorded; SLSA v1 provenance from isolated self-hosted builders: ephemeral single-use build VMs with egress only to the mirror, provenance generated and signed outside the build VM by the build platform's HSM-held key. Build L3 for this setup is unverified (GitHub's documented L3 route uses its hosted runners and a Sigstore instance outside the Kingdom); a P0 check confirms the isolation controls, and until then release dossiers claim Build L2. The release enclave rebuilds and compares (Slint 1.18 generates deterministic code) |
+| Provenance | Commit trailers: spec ID, WP, model ID, harness version, prompt hash. Commits signed under per-role agent workload identities; reviews recorded; SLSA v1 provenance from isolated self-hosted builders: ephemeral single-use build VMs with egress only to the mirror, provenance generated and signed outside the build VM by the build platform's HSM-held key. Build L3 for this setup is unverified (GitHub's documented L3 route uses its hosted runners and a Sigstore instance outside the Kingdom); a P0 check confirms the isolation controls, and until then release dossiers claim Build L2. The release enclave rebuilds and compares (Slint 1.19 generates deterministic code) |
 | Transparency log | No public Rekor (it runs outside the Kingdom): cosign v3 with HSM-held keys and a signing config without transparency-log services, or a private Sigstore instance (`--tlog-upload=false` is deprecated) |
 | Model-licence register | Hash and licence per model; excluded licences per §5.4; downloads only through signed manifests (§18.2) |
 | Code signing | Release enclave per §24.2: in-Kingdom HSM, self-hosted runner, protected tag approved by two named release approvers (§25.5). Enterprise PKI for managed Windows (App Control or AppLocker signer rules); one public OV certificate (≤ 460 days) only for unmanaged devices, or managed ones without enterprise PKI (Q-29); Developer ID and notarization if macOS ships (notarization uploads the Public-classified binary to Apple). Azure Artifact Signing: Public Trust is unavailable to Saudi entities, and Private Trust is excluded (keys and timestamps outside the Kingdom). Agents get only a test-signing certificate trusted on CI and test VMs. RFC 3161 timestamps: external TSAs are used only for publicly trusted code signatures, the OV CA's TSA and Apple's timestamp service for Developer ID if macOS ships, and only digests of Public-classified binaries leave the Kingdom; every other signature, checkpoint, evidence or export timestamp uses the internal or in-Kingdom TSA (§24.2, §14.4) |
@@ -4702,7 +4702,7 @@ Key sources: https://sdaia.gov.sa/en/SDAIA/about/Documents/ImplementingRegulatio
 - **Names.** Folding and matching are in §9.3; the display form is never mutated.
 - **XLSX** in Arabic sets the RTL sheet-view flag (`rust_xlsxwriter` 0.99.1); filled DOCX keeps the blank's bidi paragraph settings.
 - **Shaping.** Typst shapes Arabic via rustybuzz; kashida justification is unverified, so test it.
-- **GA scope and toolkit** (PAR-10). ADR-001 is decided: Slint 1.18, subject to spike S1 (§5.2). GA: an English UI with Arabic **data entry and display inside it** (names, notes, labels and roster fields display and edit with bidi isolates; review shortcuts on physical keys, criterion S4) and Arabic (ar-SA) and English reports and exports (Remark's parity is RTL PDF export). The mirrored UI is P3, gated on Slint #2294 (RTL mirroring) and #7841 (bidi editing) or a shell decision at P2 exit (R-05).
+- **GA scope and toolkit** (PAR-10). ADR-001 is decided: Slint 1.19, subject to spike S1 (§5.2). GA: an English UI with Arabic **data entry and display inside it** (names, notes, labels and roster fields display and edit with bidi isolates; review shortcuts on physical keys, criterion S4) and Arabic (ar-SA) and English reports and exports (Remark's parity is RTL PDF export). The mirrored UI is P3, gated on Slint #2294 (RTL mirroring) and #7841 (bidi editing) or a shell decision at P2 exit (R-05).
 
 ### 20.3 Accessibility of the app
 
@@ -5349,7 +5349,7 @@ All spikes run in parallel in P0. S1, S2 and S5 gate P1 scope; S9 gates any proc
 
 | ID | Spike | Weeks | Go criteria | If no-go |
 |---|---|---|---|---|
-| S1 | GUI shell (ADR-001, Slint 1.18) | 3 | All ADR-001 criteria S1–S7 (§5.2): 60 fps canvas with 5k overlays (2019 iGPU, RDP); 100k-row sort < 100 ms; the screen-reader task flow (criterion S3); Arabic display and editing inside the English UI, with physical-key (scan-code) events reaching the shell (unverified for Slint); cold start < 1 s on the 8-core reference laptop; installer < 60 MB; **agent operability (criterion S7):** every control found and operated headless through accessible labels and element IDs on Windows, macOS and Linux, via the Slint testing backend (`i-slint-backend-testing`, pinned `=x.y.z`) and the `mcp` feature | If criterion S1, S2, S3, S4 or S7 fails and cannot be fixed within the spike: Qt 6.12 via cxx-qt 0.10 (§5.2), and the Qt scope figures of §25.3 apply. A miss on S5 or S6: keep Slint, targeted fix, P2 performance item |
+| S1 | GUI shell (ADR-001, Slint 1.19) | 3 | All ADR-001 criteria S1–S7 (§5.2): 60 fps canvas with 5k overlays (2019 iGPU, RDP); 100k-row sort < 100 ms; the screen-reader task flow (criterion S3); Arabic display and editing inside the English UI, with physical-key (scan-code) events reaching the shell (unverified for Slint); cold start < 1 s on the 8-core reference laptop; installer < 60 MB; **agent operability (criterion S7):** every control found and operated headless through accessible labels and element IDs on Windows, macOS and Linux, via the Slint testing backend (`i-slint-backend-testing`, pinned `=x.y.z`) and the `mcp` feature | If criterion S1, S2, S3, S4 or S7 fails and cannot be fixed within the spike: Qt 6.12 via cxx-qt 0.10 (§5.2), and the Qt scope figures of §25.3 apply. A miss on S5 or S6: keep Slint, targeted fix, P2 performance item |
 | S2 | Recognition on a 1,000-page corpus: robot-rig pages (truth by construction) plus, if the pre-finals gate passed (§25.2), consented first-semester-final scans processed in the enclave, where the course instructors (touchpoint 10, §25.5) adjudicate every disagreement with the incumbent's results; agreement is not a label, so only rig pages enter the reported bound and field pages report adjudicated errors (§23.2). If the gate is missed, S2 runs on rig pages only and its field leg moves to the P1 midterm shadow run (gray JPEG, colour JPEG, phone) | 4 | *(proposed)* 0 silent errors on the scanner slices at AR ≤ 1%, with the achieved one-sided bound reported per §23.1 (n_eff = n ÷ DEFF), rig and field pages reported separately; ≥ 100 pages/s on 4 cores | Force 300 dpi gray; widen hysteresis; invest in the CNN; re-plan P1 |
 | S3 | `kornia-apriltag` 0.2.0 vs C `apriltag` 0.4 | 2 | Recall ≥ the C library at 3–4 px/module on photocopied 8 mm tags and blurred phone frames | C binding behind the same trait |
 | S4 | PDF ingest | 2 | *(proposed)* ≥ 95% of MFP pages (HIL lab and pilot-college MFPs) through image-XObject extraction; ≥ 100 pages/s; zero host crashes on fuzzed PDFs | More PDFium rasterization; `hayro` fallback |

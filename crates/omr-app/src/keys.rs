@@ -7,7 +7,8 @@
 //! UUID>.json`), outside the package: a chain cut short or rewritten behind the app's back no
 //! longer verifies on open (SYS-011), even when the checkpoints stored in the package were
 //! removed with it. The folder is `OMR_KEY_DIR` when set, else the platform data folder
-//! (`$XDG_DATA_HOME/omr` or `~/.local/share/omr`; `%APPDATA%\omr` on Windows).
+//! (`$XDG_DATA_HOME/omr` or `~/.local/share/omr`; `~/Library/Application Support/omr` on
+//! macOS; `%APPDATA%\omr` on Windows): see [`key_dir_for`].
 //!
 //! Deferred (§19.2): the OS key store or TPM, rotation, and certification of device keys by
 //! the institution. A checkpoint signed on another device is checked for a consistent
@@ -17,6 +18,7 @@ use crate::AppError;
 use omr_store::{
     ChainError, Checkpoint, CheckpointSigner, CheckpointVerifier, EcdsaP384Signer, TrustedKeys,
 };
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// File name of the device key (hex of the 48-byte secret scalar).
@@ -26,30 +28,72 @@ pub const DEVICE_KEY_FILE: &str = "device-key.p384";
 const REMEDY_KEY_DIR: &str = "make the folder writable by this user only, or set OMR_KEY_DIR \
                               to a private local folder (not a sync or network folder)";
 
-/// The folder holding the device key and the external checkpoints.
+/// The systems whose per-user data folders differ (see [`key_dir_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    /// Windows: `%APPDATA%`.
+    Windows,
+    /// macOS: `~/Library/Application Support`.
+    MacOs,
+    /// Linux and every other system: `$XDG_DATA_HOME`, else `~/.local/share`.
+    Linux,
+}
+
+impl Platform {
+    /// The system this program was built for.
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+
+    /// The environment variable the data folder needs when `OMR_KEY_DIR` is not set (on Linux,
+    /// when `XDG_DATA_HOME` is not set either): the one an error names when [`key_dir_for`]
+    /// finds no folder.
+    pub const fn data_var(self) -> &'static str {
+        match self {
+            Self::Windows => "APPDATA",
+            Self::MacOs | Self::Linux => "HOME",
+        }
+    }
+}
+
+/// The folder holding the device key and the external checkpoints on this computer (see
+/// [`key_dir_for`]).
 pub fn key_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("OMR_KEY_DIR").filter(|d| !d.is_empty()) {
-        return Some(PathBuf::from(d));
+    key_dir_for(Platform::current(), |name| std::env::var_os(name))
+}
+
+/// The folder holding the device key and the external checkpoints on `platform`, with `var`
+/// reading the environment (an empty variable counts as unset): `OMR_KEY_DIR` when set, else
+/// `omr` in the user's data folder: `%APPDATA%` on Windows; `$HOME/Library/Application
+/// Support` on macOS, where `XDG_DATA_HOME` is ignored, as Mac apps ignore it; elsewhere
+/// `$XDG_DATA_HOME`, else `$HOME/.local/share`. `None` when [`Platform::data_var`] is not set
+/// either.
+pub fn key_dir_for(platform: Platform, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(d) = var("OMR_KEY_DIR") {
+        return Some(d);
     }
-    if cfg!(windows) {
-        return std::env::var_os("APPDATA")
-            .filter(|d| !d.is_empty())
-            .map(|d| PathBuf::from(d).join("omr"));
-    }
-    std::env::var_os("XDG_DATA_HOME")
-        .filter(|d| !d.is_empty())
-        .map(|d| PathBuf::from(d).join("omr"))
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|d| !d.is_empty())
-                .map(|h| PathBuf::from(h).join(".local").join("share").join("omr"))
-        })
+    let data = match platform {
+        Platform::Windows => var("APPDATA"),
+        Platform::MacOs => var("HOME").map(|h| h.join("Library").join("Application Support")),
+        Platform::Linux => {
+            var("XDG_DATA_HOME").or_else(|| var("HOME").map(|h| h.join(".local").join("share")))
+        }
+    };
+    data.map(|d| d.join("omr"))
 }
 
 fn dir_or_err() -> Result<PathBuf, AppError> {
     key_dir().ok_or_else(|| {
         AppError::Store(format!(
-            "no folder for the device's checkpoint key (HOME is not set): {REMEDY_KEY_DIR}"
+            "no folder for the device's checkpoint key ({} is not set): {REMEDY_KEY_DIR}",
+            Platform::current().data_var()
         ))
     })
 }
@@ -310,4 +354,106 @@ pub fn export_dir(dir: &Path) -> Result<(), AppError> {
         create_private_dir(dir)?;
     }
     omr_store::location::check_location(dir).map_err(crate::store::store_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An environment that holds `vars` and nothing else.
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name: &str| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| OsString::from(v))
+        }
+    }
+
+    /// A Mac keeps the key folder in Application Support, where Mac apps keep their data, and
+    /// does not read XDG_DATA_HOME, as Mac apps do not.
+    #[test]
+    fn a_mac_keeps_the_key_folder_in_application_support() {
+        let support = Some(PathBuf::from("/Users/a/Library/Application Support/omr"));
+        let home = [("HOME", "/Users/a")];
+        assert_eq!(key_dir_for(Platform::MacOs, env(&home)), support);
+        let xdg = [("HOME", "/Users/a"), ("XDG_DATA_HOME", "/Users/a/.data")];
+        assert_eq!(key_dir_for(Platform::MacOs, env(&xdg)), support);
+        // without a home folder there is no key folder, and the error names HOME
+        assert_eq!(key_dir_for(Platform::MacOs, env(&xdg[1..])), None);
+        assert_eq!(key_dir_for(Platform::MacOs, env(&[("HOME", "")])), None);
+        assert_eq!(Platform::MacOs.data_var(), "HOME");
+    }
+
+    /// Windows and Linux keep the key folders they had; on Windows a missing folder names
+    /// APPDATA, the variable it comes from.
+    #[test]
+    fn windows_and_linux_keep_their_key_folders() {
+        let win = [
+            ("APPDATA", "C:/Users/a/AppData/Roaming"),
+            ("HOME", "C:/Users/a"),
+        ];
+        assert_eq!(
+            key_dir_for(Platform::Windows, env(&win)),
+            Some(PathBuf::from("C:/Users/a/AppData/Roaming/omr"))
+        );
+        assert_eq!(key_dir_for(Platform::Windows, env(&win[1..])), None);
+        assert_eq!(Platform::Windows.data_var(), "APPDATA");
+
+        let linux = [("HOME", "/home/a"), ("XDG_DATA_HOME", "/data/a")];
+        assert_eq!(
+            key_dir_for(Platform::Linux, env(&linux)),
+            Some(PathBuf::from("/data/a/omr"))
+        );
+        assert_eq!(
+            key_dir_for(Platform::Linux, env(&linux[..1])),
+            Some(PathBuf::from("/home/a/.local/share/omr"))
+        );
+        let empty_xdg = [("HOME", "/home/a"), ("XDG_DATA_HOME", "")];
+        assert_eq!(
+            key_dir_for(Platform::Linux, env(&empty_xdg)),
+            Some(PathBuf::from("/home/a/.local/share/omr"))
+        );
+        assert_eq!(
+            key_dir_for(Platform::Linux, env(&linux[1..])),
+            Some(PathBuf::from("/data/a/omr"))
+        );
+        assert_eq!(key_dir_for(Platform::Linux, env(&[])), None);
+        assert_eq!(Platform::Linux.data_var(), "HOME");
+    }
+
+    /// OMR_KEY_DIR names the key folder on every platform; set but empty, it counts as unset.
+    #[test]
+    fn omr_key_dir_names_the_folder_on_every_platform() {
+        let set = [
+            ("OMR_KEY_DIR", "/keys"),
+            ("HOME", "/home/a"),
+            ("APPDATA", "/roaming"),
+            ("XDG_DATA_HOME", "/data"),
+        ];
+        let empty = [
+            ("OMR_KEY_DIR", ""),
+            ("HOME", "/home/a"),
+            ("APPDATA", "/roaming"),
+            ("XDG_DATA_HOME", "/data"),
+        ];
+        for p in [Platform::Windows, Platform::MacOs, Platform::Linux] {
+            assert_eq!(
+                key_dir_for(p, env(&set)),
+                Some(PathBuf::from("/keys")),
+                "{p:?}"
+            );
+            let data = key_dir_for(p, env(&empty[1..]));
+            assert!(data.as_ref().is_some_and(|d| d.ends_with("omr")), "{p:?}");
+            assert_eq!(key_dir_for(p, env(&empty)), data, "{p:?}");
+        }
+    }
+
+    /// The platform is the system the program was built for: a Mac build reads the Mac's
+    /// folder.
+    #[test]
+    fn the_platform_is_the_system_built_for() {
+        let p = Platform::current();
+        assert_eq!(p == Platform::MacOs, cfg!(target_os = "macos"), "{p:?}");
+        assert_eq!(p == Platform::Windows, cfg!(windows), "{p:?}");
+    }
 }

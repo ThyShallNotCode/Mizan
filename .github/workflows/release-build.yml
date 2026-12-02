@@ -1,10 +1,16 @@
-# Unsigned release builds of `omr` and `omr-desktop` for Linux and Windows, kept as workflow
-# artifacts for 7 days (artifact storage on a private repository is limited). A manual run on
-# main with a release tag also publishes them as a GitHub pre-release. These are CI builds, not
-# production releases: a production release is built from a protected tag on the university's
-# self-hosted runner, signed in the in-Kingdom release enclave and approved by two release
-# approvers, and that build is compared with these (spec §24.2). So the pre-release tags carry a
-# suffix (v0.1.0-preview.1) and leave the plain v0.1.0 to the enclave (scripts/release-tag.sh).
+# Release builds of `omr` and `omr-desktop` (Linux, Windows, macOS) that carry no publisher's
+# signature, kept as workflow artifacts for 7 days (artifact storage on a private repository is
+# limited). A manual run on main with a release tag also publishes them as a GitHub pre-release.
+# These are CI builds, not production releases: a production release is built from a protected
+# tag on the university's self-hosted runner, signed in the in-Kingdom release enclave and
+# approved by two release approvers, and that build is compared with these (spec §24.2). So the
+# pre-release tags carry a suffix (v0.1.0-preview.1) and leave the plain v0.1.0 to the enclave
+# (scripts/release-tag.sh).
+# The Mac build is universal (Apple silicon and Intel): Mizan.app in a disk image and `omr` in a
+# .tar.gz, both made final on the Mac (packaging/macos/build-app.sh) with ad-hoc signatures (no
+# developer certificate), and not notarized. While it is new, a failed Mac build does not stop
+# the others: the pre-release then has the Windows and Linux downloads only, and its notes say
+# so. A failed Windows or Linux build still stops the release.
 name: Release builds
 
 on:
@@ -24,6 +30,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - scripts/release-tag.sh
+      - packaging/**
 
 permissions:
   contents: read
@@ -44,7 +51,17 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: windows-2025
             target: x86_64-pc-windows-msvc
+          # Apple silicon. It builds both Mac architectures and joins them into universal
+          # programs. Pinned to an image, not macos-latest, so a new runner image never changes
+          # the Mac build by itself; bump it deliberately.
+          - os: macos-15
+            target: universal-apple-darwin
     runs-on: ${{ matrix.os }}
+    # A failed Mac build does not fail the run. Whatever becomes of the Mac leg (failed, timed
+    # out, runner lost), the release assets job runs (its if: below) and publishes without the
+    # Mac downloads, as the top of this file says. Once the Mac build has proven itself, remove
+    # this line and make the release assets job require the Mac downloads.
+    continue-on-error: ${{ matrix.target == 'universal-apple-darwin' }}
     timeout-minutes: 150
     env:
       CARGO_INCREMENTAL: "0"
@@ -76,6 +93,13 @@ jobs:
           Get-CimInstance Win32_PageFileUsage | Format-List Name,AllocatedBaseSize,CurrentUsage
           Get-PSDrive -PSProvider FileSystem | Format-Table Name,Used,Free
 
+      # macOS grows its swap by itself, on the free disk; shown before the build and after it.
+      - name: Show memory, swap and free disk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sysctl hw.ncpu hw.memsize vm.swapusage
+          df -h "$GITHUB_WORKSPACE"
+
       - uses: actions/checkout@v4
 
       # Before the long build, so a mistyped tag fails in seconds.
@@ -100,14 +124,67 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.97.0
+          # Both Mac architectures on the Mac; no extra target elsewhere.
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin, x86_64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
 
       - name: Build
+        if: runner.os != 'macOS'
         shell: bash
         run: cargo build --release --locked -p omr-cli -p shell-slint
+
+      # One build per Mac architecture, one after the other (the desktop UI module alone takes
+      # about 6 GB to compile). Each program's two halves lose their debug information, as the
+      # Linux programs do (strip -S, on copies), then lipo joins them into one universal program,
+      # signed ad hoc after the join: strip changed what the linker had signed, and Apple silicon
+      # runs no code without a valid signature (build-app.sh signs the copies it packs again).
+      # macOS 11 is the oldest the app supports (LSMinimumSystemVersion in Info.plist).
+      - name: Build both Mac architectures and join them (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$triple" -p omr-cli -p shell-slint
+          done
+          mkdir -p target/universal-apple-darwin/release "$RUNNER_TEMP/thin"
+          for bin in omr omr-desktop; do
+            out="target/universal-apple-darwin/release/$bin"
+            for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+              strip -S -o "$RUNNER_TEMP/thin/$bin-$triple" "target/$triple/release/$bin"
+            done
+            lipo -create -output "$out" \
+              "$RUNNER_TEMP/thin/$bin-aarch64-apple-darwin" "$RUNNER_TEMP/thin/$bin-x86_64-apple-darwin"
+            codesign --force --sign - --timestamp=none "$out"
+            codesign --verify --strict --verbose=2 "$out"
+            archs=$(lipo -archs "$out")
+            echo "$out: $archs"
+            for arch in arm64 x86_64; do
+              case " $archs " in
+                *" $arch "*) ;;
+                *) echo "::error::$out has no $arch code"; exit 1 ;;
+              esac
+            done
+          done
+          sysctl vm.swapusage
+          df -h .
+
+      - name: The universal command line starts (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          omr=target/universal-apple-darwin/release/omr
+          "$omr" --version
+          # The Intel half runs on this Apple silicon runner only through Rosetta.
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 "$omr" --version
+          else
+            echo "Rosetta is not available on this runner, so the Intel half was not run."
+          fi
 
       - name: The executables need no Visual C++ runtime (Windows)
         if: runner.os == 'Windows'
@@ -143,7 +220,43 @@ jobs:
             if ($info.ProductName -ne "Mizan") { throw "$exe ProductName is '$($info.ProductName)'" }
           }
 
+      # The notes that travel in every download; the Mac adds a paragraph of its own.
+      - name: Write BUILD.txt
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/BUILD.txt" <<EOF
+          Mizan ${GITHUB_SHA:0:7} for ${{ matrix.target }}: CI test build, not signed by the university
+          Commit ${GITHUB_SHA}, built by GitHub Actions run ${GITHUB_RUN_ID} with Rust 1.97.0.
+
+          This is a test build, not a production release. Production releases will be built
+          and signed in the university's release enclave (spec 24.2). Windows SmartScreen
+          warns about unsigned programs.
+
+          On Windows, do not grade real exams with this build yet: these Windows protections are
+          not built (docs/IMPLEMENTATION.md):
+          - refusing OneDrive and other sync folders;
+          - owner-only file permissions;
+          - DPAPI-protected keys.
+          EOF
+          if [ "$RUNNER_OS" = macOS ]; then
+            cat >> "$RUNNER_TEMP/BUILD.txt" <<'EOF'
+
+          On macOS: Mizan.app and omr are universal programs: each runs natively on both Apple
+          silicon and Intel Macs, with macOS 11 or later. Their only signature is one the build
+          made itself (an ad-hoc signature, which names no developer), and Apple has not checked
+          them (they are not notarized). So macOS blocks the first launch: open the app once, then
+          go to System Settings, Privacy & Security, and click Open Anyway (on macOS 11 and 12:
+          System Preferences, Security & Privacy, General). If macOS blocks omr the first time it
+          runs, allow it in the same place.
+
+          On macOS, do not grade real exams with this build yet: exam folders on network volumes
+          (SMB, AFP, NFS) are not refused, and iCloud Drive and other sync folders are recognised
+          only in their usual places.
+          EOF
+          fi
+
       - name: Package
+        if: runner.os != 'macOS'
         shell: bash
         run: |
           name="omr-${GITHUB_SHA::7}-${{ matrix.target }}"
@@ -160,21 +273,32 @@ jobs:
           fi
           # The embedded IBM Plex fonts are under the SIL Open Font License, which travels with them.
           cp crates/shell-slint/ui/assets/fonts/OFL.txt "dist/$name/OFL.txt"
-          cat > "dist/$name/BUILD.txt" <<EOF
-          Mizan ${GITHUB_SHA::7} for ${{ matrix.target }}: unsigned CI build
-          Commit ${GITHUB_SHA}, built by GitHub Actions run ${GITHUB_RUN_ID} with Rust 1.97.0.
-
-          This is a test build, not a production release. Production releases will be built
-          and signed in the university's release enclave (spec 24.2). Windows SmartScreen
-          warns about unsigned programs.
-
-          On Windows, do not grade real exams with this build yet: these Windows protections are
-          not built (docs/IMPLEMENTATION.md):
-          - refusing OneDrive and other sync folders;
-          - owner-only file permissions;
-          - DPAPI-protected keys.
-          EOF
+          cp "$RUNNER_TEMP/BUILD.txt" "dist/$name/BUILD.txt"
           (cd "dist/$name" && sha256sum "omr$ext" "omr-desktop$ext" > SHA256SUMS && cat SHA256SUMS)
+
+      # The Mac downloads leave the Mac final, because codesign and hdiutil exist only on macOS and
+      # artifacts lose file modes; the release assets job passes them through as they are.
+      - name: Package the app and the command line (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          # Named as the release assets job names the other downloads.
+          if [ -n "$TAG" ]; then
+            version=$(bash scripts/release-tag.sh "$TAG")
+          else
+            version="ci-${GITHUB_SHA:0:7}"
+          fi
+          name="omr-${GITHUB_SHA:0:7}-${{ matrix.target }}"
+          app="mizan-$version-${{ matrix.target }}.dmg"
+          cli="omr-$version-${{ matrix.target }}.tar.gz"
+          mkdir -p "dist/$name"
+          bash packaging/macos/build-app.sh target/universal-apple-darwin/release/omr-desktop \
+            target/universal-apple-darwin/release/omr "$RUNNER_TEMP/BUILD.txt" \
+            "dist/$name/$app" "dist/$name/$cli"
+          # shasum, which every macOS has, writes the "HASH  NAME" lines that sha256sum -c reads.
+          (cd "dist/$name" && shasum -a 256 "$app" "$cli" > SHA256SUMS && cat SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -183,11 +307,18 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # Archives the two builds and writes the release notes. Runs after every build, so pull
-  # requests check it too; only a run with a release tag keeps the result for publishing.
+  # Archives the Linux and Windows builds, passes the Mac downloads through as the Mac made them,
+  # and writes the release notes. Runs after every build, so pull requests check it too; only a
+  # run with a release tag keeps the result for publishing. Without the Mac downloads (a failed
+  # Mac build), it releases the others and the notes say so; without the Windows or the Linux
+  # build, nothing: its archive step stops with an error.
   assets:
     name: release assets
     needs: build
+    # Runs whatever the builds' result, unless the run itself was cancelled. The default, every
+    # build a success, would skip it when the Mac leg times out or loses its runner, which GitHub
+    # may count as cancelled rather than failed, beyond the reach of continue-on-error.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -218,6 +349,17 @@ jobs:
         run: |
           linux="mizan-$VERSION-x86_64-unknown-linux-gnu"
           windows="mizan-$VERSION-x86_64-pc-windows-msvc"
+          # The Mac downloads arrive final: signed, imaged and named on the Mac.
+          mac="artifacts/omr-universal-apple-darwin/omr-${GITHUB_SHA::7}-universal-apple-darwin"
+          mac_app="mizan-$VERSION-universal-apple-darwin.dmg"
+          mac_cli="omr-$VERSION-universal-apple-darwin.tar.gz"
+          # Without the Windows or the Linux build, nothing is released.
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            if [ ! -d "artifacts/omr-$target/omr-${GITHUB_SHA::7}-$target" ]; then
+              echo "::error::The $target build is missing, so nothing is released"
+              exit 1
+            fi
+          done
           mkdir -p staging release
           mv "artifacts/omr-x86_64-unknown-linux-gnu/omr-${GITHUB_SHA::7}-x86_64-unknown-linux-gnu" "staging/$linux"
           mv "artifacts/omr-x86_64-pc-windows-msvc/omr-${GITHUB_SHA::7}-x86_64-pc-windows-msvc" "staging/$windows"
@@ -227,27 +369,52 @@ jobs:
           (cd "staging/$windows" && sha256sum -c SHA256SUMS)
           tar -C staging --owner=0 --group=0 --numeric-owner -czf "release/$linux.tar.gz" "$linux"
           (cd staging && zip -qr "../release/$windows.zip" "$windows")
-          (cd release && sha256sum "$linux.tar.gz" "$windows.zip" > SHA256SUMS && cat SHA256SUMS)
+          # The two Mac downloads go out together and checked, or not at all. A failed Mac build
+          # uploads nothing (the build job lets it fail while it is new).
+          mac_missing=
+          if [ ! -d "$mac" ]; then
+            mac_missing="the Mac build did not finish in this run"
+          elif ! (cd "$mac" && [ -f "$mac_app" ] && [ -f "$mac_cli" ] && sha256sum -c SHA256SUMS); then
+            mac_missing="the Mac downloads did not pass their checks in this run"
+          else
+            cp "$mac/$mac_app" "$mac/$mac_cli" release/
+          fi
+          if [ -n "$mac_missing" ]; then
+            echo "::warning::No macOS downloads in this release: $mac_missing"
+          fi
+          # A line for each file published (release/*), and none other.
+          (cd release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           glibc=$(objdump -T "staging/$linux/omr" "staging/$linux/omr-desktop" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
-          cat > notes.md <<EOF
-          Unsigned test build of Mizan from commit $GITHUB_SHA, built by GitHub Actions run $GITHUB_RUN_ID with Rust 1.97.0.
+          # Lines marked "mac:" are about the Mac downloads, lines marked "no-mac:" about their
+          # absence; sed keeps the set that fits this run, without its marks.
+          if [ -n "$mac_missing" ]; then keep=no-mac drop=mac; else keep=mac drop=no-mac; fi
+          sed -e "/^$drop:/d" -e "s/^$keep: *//" > notes.md <<EOF
+          Test build of Mizan from commit $GITHUB_SHA, built by GitHub Actions run $GITHUB_RUN_ID with Rust 1.97.0.
 
-          **This is not a production release.** Production releases will be built and signed in the university's release enclave, from a tag that both release approvers approve (spec §24.2). These programs are unsigned: Windows SmartScreen warns about them, and devices that enforce App Control or AppLocker may block them.
+          **This is not a production release.** Production releases will be built and signed in the university's release enclave, from a tag that both release approvers approve (spec §24.2). No program here carries a publisher's signature. The Windows and Linux programs are unsigned: Windows SmartScreen warns about them, and devices that enforce App Control or AppLocker may block them.
+          mac: The Mac programs carry only an ad-hoc signature, which names no developer, and Apple has not notarized them.
 
           ## Downloads
 
+          no-mac: **This build has no macOS downloads:** $mac_missing. The Mac build is new, so for now it does not hold back the Windows and Linux downloads.
+          no-mac:
           | File | For |
           |---|---|
           | \`$windows.zip\` | x86-64 Windows 10 or 11 (CI runs on Windows Server 2025 only) |
           | \`$linux.tar.gz\` | x86-64 Linux with glibc ${glibc#GLIBC_} or newer (built on Ubuntu 24.04) |
+          mac: | \`$mac_app\` | macOS 11 or later, on Apple silicon or Intel: the desktop app |
+          mac: | \`$mac_cli\` | macOS 11 or later, on Apple silicon or Intel: the command line only |
 
-          Each archive holds \`omr\` (the command line) and \`omr-desktop\` (the desktop app), with \`BUILD.txt\`, the font licence \`OFL.txt\` and a \`SHA256SUMS\` of the two programs; the Linux one also holds \`install-desktop-entry.sh\`, which adds Mizan with its icon to your applications menu. The \`SHA256SUMS\` attached here covers the two archives.
+          The Windows and Linux archives each hold \`omr\` (the command line) and \`omr-desktop\` (the desktop app), with \`BUILD.txt\`, the font licence \`OFL.txt\` and a \`SHA256SUMS\` of the two programs; the Linux one also holds \`install-desktop-entry.sh\`, which adds Mizan with its icon to your applications menu.
+          mac: The Mac disk image holds the desktop app, \`Mizan.app\`, to drag into Applications, with \`BUILD.txt\` and \`OFL.txt\`; the Mac \`.tar.gz\` holds \`omr\` with the same two files. The \`SHA256SUMS\` attached here covers the four downloads.
+          no-mac: The \`SHA256SUMS\` attached here covers the two downloads.
 
           ## Before you use it
 
           - **Windows:** do not grade real exams with this build yet. These protections are not built: refusing OneDrive and other sync folders, owner-only file permissions and DPAPI-protected keys. On Windows, CI runs the \`scripts/check.sh\` gate (formatting, clippy and the workspace tests, without the Unix-only checks); the acceptance run, the long ignored tests and the real-data tests run on Linux only.
           - **Linux:** the desktop app expects fontconfig and libxkbcommon-x11 (on Debian or Ubuntu: \`sudo apt install libfontconfig1 libxkbcommon-x11-0\`).
-          - **Both:** the tests ran on separate builds of the same code, not on these binaries. The desktop app has only run headless (Slint's testing backend and software-rendered screenshots), never in a real window, on Linux or Windows.
+          mac: - **macOS:** a test build for macOS 11 or later, on Apple silicon and Intel Macs, with an ad-hoc signature only (no developer certificate), not notarized. Do not grade real exams with this build yet: on a Mac, exam folders on network volumes (SMB, AFP, NFS) are not refused, and iCloud Drive and other sync folders are recognised only in their usual places. macOS blocks the first launch: open the app once, then go to System Settings, Privacy & Security, and click Open Anyway (on macOS 11 and 12: System Preferences, Security & Privacy, General). The desktop app has never run in a real window on a Mac.
+          - **Windows and Linux:** the tests ran on separate builds of the same code, not on these binaries. The desktop app has only run headless (Slint's testing backend and software-rendered screenshots), never in a real window, on Linux or Windows.
           - Keep exam folders on university devices, never in a synced cloud folder (see the README).
           EOF
           cat notes.md
@@ -263,11 +430,13 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # The only job that may write to the repository: it creates the tag and the pre-release.
+  # The only job that may write to the repository: it creates the tag and the pre-release. It goes
+  # by the release assets job's own result: the default check would also look at the builds
+  # before it, the Mac leg among them.
   publish:
     name: publish the pre-release
     needs: assets
-    if: github.event_name == 'workflow_dispatch' && inputs.release_tag && github.ref == 'refs/heads/main'
+    if: ${{ !cancelled() && needs.assets.result == 'success' && github.event_name == 'workflow_dispatch' && inputs.release_tag && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -288,4 +457,4 @@ jobs:
             exit 1
           fi
           gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --prerelease --title "Mizan $VERSION (unsigned test build)" --notes-file notes.md
+            --prerelease --title "Mizan $VERSION (test build)" --notes-file notes.md

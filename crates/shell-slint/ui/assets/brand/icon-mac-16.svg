@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <title>Mizan</title>
+  <!-- macOS 16 px: the plate on the macOS 11 icon grid, 14 px with a 1 px transparent margin,
+       drawn on the pixel grid (no star, lattice or shadow) for a crisp small icon. 64 px and up
+       put ../icon.svg on the same grid. -->
+  <defs>
+    <linearGradient id="bgMac16" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14735F"/>
+      <stop offset="1" stop-color="#0C463F"/>
+    </linearGradient>
+    <radialGradient id="glowMac16" cx="0.3" cy="0.12" r="0.75">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="goldMac16" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#EDC979"/>
+      <stop offset="1" stop-color="#C38F3A"/>
+    </linearGradient>
+    <radialGradient id="panMac16" cx="0.36" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#F6DA97"/>
+      <stop offset="0.55" stop-color="#EDC979"/>
+      <stop offset="1" stop-color="#C38F3A"/>
+    </radialGradient>
+  </defs>
+  <rect x="1" y="1" width="14" height="14" rx="3.0" fill="url(#bgMac16)"/>
+  <rect x="1" y="1" width="14" height="14" rx="3.0" fill="url(#glowMac16)"/>
+  <rect x="1.5" y="1.5" width="13" height="13" rx="2.5" fill="none" stroke="#2A8A7C" stroke-width="1"/>
+  <rect x="3.0" y="5.0" width="10.0" height="1.5" rx="0.75" fill="url(#goldMac16)"/>
+  <rect x="7.0" y="5.0" width="2" height="6.5" fill="url(#goldMac16)"/>
+  <rect x="5.0" y="11.5" width="6.0" height="1.5" rx="0.75" fill="url(#goldMac16)"/>
+  <rect x="4.0" y="5.0" width="1" height="2.5" fill="url(#goldMac16)"/>
+  <rect x="11.0" y="5.0" width="1" height="2.5" fill="url(#goldMac16)"/>
+  <circle cx="4.5" cy="9.0" r="2.0" fill="url(#panMac16)"/>
+  <circle cx="11.5" cy="9.0" r="2.0" fill="url(#panMac16)"/>
+</svg>

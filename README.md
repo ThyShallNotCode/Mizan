@@ -46,6 +46,10 @@ line and from the desktop app `omr-desktop`, on Linux.
 
   The desktop app has not yet run in a real window, nor shown its file dialogs on a real display
   (see [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md)).
+- On macOS, CI is set up to run the same gate on macOS 15, on Apple silicon and on Intel, and the
+  release workflow to make a universal test build. No one has used it on a real Mac yet. Still to
+  build for macOS: refusal of network volumes, and of Desktop and Documents kept in iCloud (see
+  [Where exams are kept](#where-exams-are-kept)).
 - Identity against a real roster is not proven yet.
 - What the MVP covers and what it defers: [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md). The
   full design: [`docs/TECHNICAL_DESIGN.md`](docs/TECHNICAL_DESIGN.md).
@@ -109,17 +113,21 @@ Every decision is recorded in the exam's audit log.
 > [!IMPORTANT]
 > Scans of real exams are restricted personal data (PDPL). Keep the exam folders on university
 > devices, never in a synced cloud folder. The program refuses sync folders such as OneDrive,
-> Dropbox, Nextcloud and iCloud, and network shares (SYS-015). On Windows, so far only network
-> (UNC) paths and the Dropbox-style marker files are refused (see
-> [Where it stands](#where-it-stands)).
+> Dropbox, Nextcloud and iCloud Drive, and network shares (SYS-015), but not yet on every system.
+> On Windows, so far only network (UNC) paths and the Dropbox-style marker files are refused (see
+> [Where it stands](#where-it-stands)). On a Mac, sync folders are refused only in their usual
+> places (iCloud Drive, `~/Library/CloudStorage`, `~/Dropbox` and the like): Desktop and
+> Documents kept in iCloud are not detected yet, and network volumes (SMB, AFP, NFS) are not
+> refused yet. Keep exam folders on the Mac's own disk, outside Desktop and Documents, where the
+> default `~/OMR Exams` already is.
 
 - The exam folder (`--out`, or a folder below your exams folder) holds the exports and
   `project.omrproj`, the audited store of every page, decision and key version. Back up the whole
   folder.
-- Your private key folder is `~/.local/share/omr` on Linux (`%APPDATA%\omr` on Windows, or
-  `OMR_KEY_DIR`). It holds this computer's signing key, the checkpoints that detect an older copy
-  of a project put back in place, and the secret keys of the university's own sheets. Back it up
-  separately and keep it private.
+- Your private key folder is `~/.local/share/omr` on Linux, `~/Library/Application Support/omr`
+  on macOS and `%APPDATA%\omr` on Windows (or `OMR_KEY_DIR`). It holds this computer's signing
+  key, the checkpoints that detect an older copy of a project put back in place, and the secret
+  keys of the university's own sheets. Back it up separately and keep it private.
 
 ## Quick start
 
@@ -131,7 +139,7 @@ settings), so existing projects and scripts keep working.
 
 You need:
 
-- Rust 1.92 or newer (tested with 1.97), installed with [rustup](https://rustup.rs).
+- Rust 1.95 or newer (tested with 1.97), installed with [rustup](https://rustup.rs).
 - On Linux, a C compiler, `pkg-config` and the fontconfig headers to build the desktop app, and
   libxkbcommon-x11 to open its window. On Debian or Ubuntu:
   `sudo apt install build-essential pkg-config libfontconfig1-dev libxkbcommon-x11-0`.
@@ -139,7 +147,11 @@ You need:
   development with C++" workload, for the MSVC linker and the bundled SQLite). CI builds and tests
   it on Windows Server 2025. Read [Known limits](#known-limits) before grading real exams on
   Windows.
-- macOS is not built or tested yet.
+- On macOS, the Xcode Command Line Tools (`xcode-select --install`), for the C compiler and the
+  linker, and Rust from rustup as above (CI pins 1.97.0). Nothing from Homebrew: CI installs no
+  package, and checks that the programs link only libraries every Mac has. CI is set up to build
+  and test it on macOS 15, on Apple silicon and on Intel; no one has used it on a real Mac yet.
+  Read [Known limits](#known-limits) before grading real exams on a Mac.
 
 ```sh
 git clone <this repository> omr-correction
@@ -151,13 +163,49 @@ This makes two programs: `target/release/omr` (the command line) and
 `target/release/omr-desktop` (the desktop app). Copy them to a folder on your `PATH`, or call them
 by their full path. `omr --help` and `omr <command> --help` list every option.
 
+On a Mac, `packaging/macos/build-app.sh` makes the same two downloads as the release workflow:
+`Mizan.app` in a disk image (`.dmg`) and `omr` in a `.tar.gz`, for macOS 11 or later, with an
+ad-hoc signature only (it names no developer) and not notarized. It takes universal programs
+(Apple silicon and Intel), so build both architectures first and join them:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+export MACOSX_DEPLOYMENT_TARGET=11.0       # the oldest macOS the app supports
+for t in aarch64-apple-darwin x86_64-apple-darwin; do
+  cargo build --release --target "$t" -p omr-cli -p shell-slint
+done
+mkdir -p target/universal dist
+for bin in omr omr-desktop; do
+  lipo -create -output "target/universal/$bin" \
+      "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
+done
+echo "Mizan, built from source" > dist/BUILD.txt   # the note both downloads carry
+bash packaging/macos/build-app.sh target/universal/omr-desktop target/universal/omr \
+    dist/BUILD.txt dist/Mizan.dmg dist/omr-macos.tar.gz
+```
+
 ### Or take a test build
 
-The repository's [Releases](https://github.com/ThyShallNotCode/Mizan/releases) page has unsigned
+The repository's [Releases](https://github.com/ThyShallNotCode/Mizan/releases) page has
 pre-releases (`v0.1.0-preview.1` and later) for x86-64 Windows (a zip) and Linux (a tar.gz), each
-with both programs. They are test builds. Production releases will be built and signed in the
-university's release enclave (spec §24.2). Windows SmartScreen warns about unsigned programs; read
+with both programs. Those made since the Mac build was added also have, for macOS 11 or later on
+Apple silicon or Intel, a disk image (`.dmg`) with `Mizan.app` and a `.tar.gz` with `omr`, unless
+the Mac build failed (the release notes then say so). They are test builds: the Windows and Linux
+programs are unsigned, and the Mac ones carry only an ad-hoc signature (it names no developer) and
+are not notarized. Production releases will be built and signed in the university's release
+enclave (spec §24.2). Windows SmartScreen warns about unsigned programs; read
 [Known limits](#known-limits) before grading real exams on Windows.
+
+On a Mac, drag `Mizan.app` from the disk image into Applications. macOS blocks the first launch
+of an app Apple has not notarized: open it once, then go to System Settings › Privacy & Security
+and click Open Anyway (on macOS 11 and 12: System Preferences › Security & Privacy › General).
+If macOS blocks `omr` the first time it runs, allow it in the same place. macOS also asks the
+first time Mizan reads files in Desktop, Documents or Downloads, on a USB stick or an external
+disk, or on a network volume, even when you picked the exam in a dialog, because Mizan looks for
+sync clients in every folder that holds an exam: allow it. With Don't Allow, Mizan cannot look
+for sync clients in those folders, and does not say so. A test build is signed ad hoc, so macOS
+takes each update for a new app and asks again. Read [Known limits](#known-limits) before grading
+real exams on a Mac.
 
 ### Open the desktop app
 
@@ -168,16 +216,22 @@ omr-desktop --project "$HOME/OMR Exams/cs211-midterm-1"
 omr-desktop --demo                            # invented demo data, marked DEMO on every screen
 ```
 
-On Linux the app needs a desktop session (X11 or Wayland). On a server, use the `omr` command
-line, or render the screens to PNG files with `omr-desktop --screenshot DIR`. The full guide
-below walks through [a first exam, step by step](#a-first-exam-step-by-step), under *The desktop
-app*.
+On Linux the app needs a desktop session (X11 or Wayland). On a Mac, open `Mizan.app` from
+Applications; its program, `Mizan.app/Contents/MacOS/Mizan`, takes the same options from a
+terminal. The window writes its shortcuts as a Mac does (⌘N where this guide says Ctrl+N), and F1
+and F5 may need the fn key there. On a server, use the `omr` command line, or render the screens
+to PNG files with `omr-desktop --screenshot DIR`. The full guide below walks through
+[a first exam, step by step](#a-first-exam-step-by-step), under *The desktop app*.
 
 ### Grade a folder from the command line
 
 Scan each exam into one folder: PDF or TIFF straight from the scanner (600 dpi black and white, or
 200 to 300 dpi gray), or JPEG/PNG files. Blank backs from duplex scanning are dropped, turned pages
-are read upright, and a file added twice is ignored.
+are read upright, and a file added twice is ignored. Subfolders are read too, except hidden ones
+(a name that starts with a dot, such as a Mac's `.Trashes`) and Windows' `$RECYCLE.BIN`,
+`RECYCLER` and `System Volume Information`. The `._` files a Mac writes beside the files it copies
+to a USB stick or a network share are left out as well. So the root of a stick can be given, and
+scans deleted from it are not graded. A folder you name is read even when it is hidden.
 
 ```sh
 omr grade scans/cs211-midterm/ --template iau-ccsit-v1 --questions 30 \
@@ -558,12 +612,15 @@ scripts/check.sh        # formatting, clippy, every test, architecture rules
 scripts/acceptance.sh   # the MVP acceptance rows A1–A11 in release; writes docs/evidence/acceptance.json
 ```
 
-CI runs the same `scripts/check.sh` gate on Linux and on Windows. Tests that need real exam data
-skip unless their environment variables point at the data. CI never sets them, and the restricted
-data stays on the evaluation machine.
+CI runs the same `scripts/check.sh` gate on Linux and on Windows, and is set up to run it on macOS
+(Apple silicon and Intel), where each leg also renders the screenshots; only the Apple silicon leg
+keeps them, for 3 days, as a workflow artifact. Tests that need real exam data skip unless their
+environment variables point at the data. CI never sets them, and the restricted data stays on the
+evaluation machine.
 
 To publish the next test build, run the *Release builds* workflow on main with a new tag;
-`scripts/release-tag.sh` checks it.
+`scripts/release-tag.sh` checks it. A failed Mac build does not hold back the Windows and Linux
+downloads: the pre-release then says it has no macOS downloads.
 
 The crates and the engineering rules are in [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md)
 §3 and §4; each crate has its own README. The technical design
@@ -575,8 +632,20 @@ obligations, quality assurance and the delivery plan.
 
 ## Known limits
 
-macOS is not built or tested. Windows is built and tested in CI only, without its platform layer
-(sync-folder refusal, owner-only permissions, DPAPI keys), and there is no installer yet.
+Windows is built and tested in CI only, without its platform layer (sync-folder refusal,
+owner-only permissions, DPAPI keys), and there is no installer yet. CI is set up to build and
+test macOS as well, on Apple silicon and Intel, but no one has used it on a real Mac yet. On a Mac:
+
+- network volumes (SMB, AFP, NFS) are not refused as exam folders yet;
+- sync folders are refused only in their usual places (iCloud Drive, `~/Library/CloudStorage`):
+  Desktop and Documents kept in iCloud are not, so keep exam folders outside them, where the
+  default `~/OMR Exams` already is;
+- the test builds carry only an ad-hoc signature and are not notarized; Developer ID signing and
+  notarization would come only if macOS ships (Q-29), with production releases from the
+  university's release enclave (spec §24.1, §24.2).
+
+What is built and what is deferred on each system:
+[`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) §2.
 
 <details>
 <summary><b>The other limits</b> (hot folder, phone photos, encryption, file size, migration from Remark)</summary>

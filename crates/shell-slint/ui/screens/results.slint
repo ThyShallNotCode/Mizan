@@ -5,7 +5,7 @@ import {
     StatusPill, Tag, Breadcrumb, TableRow, TableHeaderCell, TableCell, SeverityGlyph, Keycap,
     GhostButton,
 } from "../theme.slint";
-import { App, ResultsVM, ItemRow, Page, SetupVM, RemarkVM } from "../state.slint";
+import { App, Shortcuts, ResultsVM, ItemRow, Page, SetupVM, RemarkVM } from "../state.slint";
 import { ParallelRunView, CompareBar } from "remark.slint";
 import {
     Icons, ThemeToggle, Centered, SectionLabel, StatusText, Hatch, StepMeter, ShareSpark, EmptyState,
@@ -646,7 +646,7 @@ export component ResultsScreen inherits Rectangle {
                 if App.demo: Centered {
                     SecondaryButton {
                         text: "What-if preview";
-                        key-hint: "Ctrl+P";
+                        key-hint: Shortcuts.ctrl-p;
                         enabled: ResultsVM.available;
                         clicked => {
                             ResultsVM.what-if();

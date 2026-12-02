@@ -5,7 +5,7 @@ import {
     SecondaryButton, GhostButton, IconButton, Chip, StatusPill, Tag, ProgressBar, TableRow,
     TableHeaderCell, TableCell, SeverityGlyph,
 } from "../theme.slint";
-import { App, ExamsVM, ExamRow, Page, RemarkVM, CardValue, CardIssue } from "../state.slint";
+import { App, Shortcuts, ExamsVM, ExamRow, Page, RemarkVM, CardValue, CardIssue } from "../state.slint";
 import { RemarkFields, RemarkRefusal, RemarkImportCard, RemarkSideCard } from "remark.slint";
 import {
     Icons, ThemeToggle, Centered, KVLine, SectionLabel, StatusText, SeverityStack, SeverityCount,
@@ -309,7 +309,7 @@ component Drawer inherits Rectangle {
                         if ExamsVM.drawer.can-review && !ExamsVM.drawer.to-setup: PrimaryButton {
                             text: ExamsVM.drawer.review-label;
                             icon: Icons.review;
-                            key-hint: "Ctrl+4";
+                            key-hint: Shortcuts.ctrl-4;
                             clicked => {
                                 ExamsVM.open(Page.review);
                             }
@@ -317,7 +317,7 @@ component Drawer inherits Rectangle {
                         if ExamsVM.drawer.can-review && ExamsVM.drawer.to-setup: SecondaryButton {
                             text: ExamsVM.drawer.review-label;
                             icon: Icons.review;
-                            key-hint: "Ctrl+4";
+                            key-hint: Shortcuts.ctrl-4;
                             clicked => {
                                 ExamsVM.open(Page.review);
                             }
@@ -1294,7 +1294,7 @@ export component ExamsScreen inherits Rectangle {
                 Centered {
                     search := SearchField {
                         placeholder: "Search exams and courses";
-                        key-hint: "Ctrl+K";
+                        key-hint: Shortcuts.ctrl-k;
                         width: root.narrow ? 220px : 280px;
                         text <=> ExamsVM.search-text;
                         accepted(t) => {
@@ -1306,7 +1306,7 @@ export component ExamsScreen inherits Rectangle {
                 if ExamsVM.can-open-workspace && App.can-browse: Centered {
                     SecondaryButton {
                         text: "Open folder…";
-                        key-hint: "Ctrl+O";
+                        key-hint: Shortcuts.ctrl-o;
                         clicked => {
                             App.open-workspace();
                         }
@@ -1325,7 +1325,7 @@ export component ExamsScreen inherits Rectangle {
                     PrimaryButton {
                         text: "New exam";
                         icon: Icons.plus;
-                        key-hint: "Ctrl+N";
+                        key-hint: Shortcuts.ctrl-n;
                         clicked => {
                             App.request("New exam");
                         }
@@ -1475,7 +1475,9 @@ export component ExamsScreen inherits Rectangle {
                         table-keys := FocusScope {
                             vertical-stretch: ExamsVM.rows.length == 0 ? 0 : 1;
                             key-pressed(event) => {
-                                if (event.modifiers.control || event.modifiers.alt) {
+                                // a key pressed with Ctrl, Alt or Meta (on a Mac the Control
+                                // key) is no table key: it goes on to the window
+                                if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
                                     return reject;
                                 }
                                 if (event.text == Key.DownArrow) {

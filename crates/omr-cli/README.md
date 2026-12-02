@@ -35,6 +35,9 @@ cargo run --release -p omr-cli -- --help
 | `omr clo approve --project DIR --approver NAME [--note TEXT]` | Approves the imported CLO mapping rows (`imported, needs review`, §11.2) after review: an audited `MappingApproved` naming the approver; the TP-154 tables leave the draft watermark; nothing is graded again |
 | `omr clo replace --project DIR --clo FILE` | Replaces the exam's CLOs and item → CLO mapping with a CLO file (e.g. the imported `clo.csv` with its domains corrected): audited (`MappingReplaced`), the outcomes recompute from the same scores; imported rows stay proposed until approved |
 
+On Windows and macOS, SYS-015 refuses fewer sync and network folders than on Linux so far: see
+*Where exams are kept* in the top `README.md`.
+
 **Inputs.** Key file (CSV, semicolon or tab separated; UTF-8 with or without BOM, UTF-16,
 Windows-1256; CRLF or LF) in the long layout `question,A,B[,points]` (one column per form, and
 `points_A`, `points_B` … when the versions carry different points; a
@@ -55,10 +58,11 @@ spec's forms for own sheets.
 
 **Device key and checkpoints.** Every command that changes a project signs a checkpoint of
 its audit chain with this computer's ECDSA P-384 key and keeps a copy outside the project, in
-the private key folder (`$OMR_KEY_DIR`, else `$XDG_DATA_HOME/omr` or `~/.local/share/omr`;
+the private key folder (`$OMR_KEY_DIR`, else `$XDG_DATA_HOME/omr` or `~/.local/share/omr` on
+Linux, `~/Library/Application Support/omr` on macOS, where `XDG_DATA_HOME` is not read, and
 `%APPDATA%\omr` on Windows). An older copy of a project put back in place, a truncated or
-re-chained log, or a session snapshot edited outside the program is refused with SYS-011 and
-what to do. `manifest.json` carries the signature of the exports.
+re-chained log, or a session snapshot edited outside the program is refused with SYS-011 and what
+to do. `manifest.json` carries the signature of the exports.
 
 **Exit codes.** 0 success (open review items are not an error: the summary line and
 `summary.json` say whether release is blocked); 2 usage or exam definition; 3 input (missing
@@ -111,7 +115,10 @@ the summary names the file, the reason and the remedy),
 `own_form_first_use_with_default_flags`: `templates --example-spec` (a fresh exam UUID each
 run), `sheet render` keeping the key in the private key folder (a second render refused
 without `--new-key`), grading with the default ID scheme, and a second project of the same
-exam refused unless `--reuse-exam-id`. Each test uses its own `OMR_KEY_DIR`.
+exam refused unless `--reuse-exam-id`; `render_without_a_key_folder_names_the_missing_variable`:
+with no private key folder (`OMR_KEY_DIR` and the data folder's variable unset), a bare spec is
+refused before anything is written (exit 2), naming that variable (`APPDATA` on Windows, `HOME`
+elsewhere) and `--key-out`. Every other test uses its own `OMR_KEY_DIR`.
 
 ## Real-data runs (not committed)
 

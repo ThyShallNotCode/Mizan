@@ -20,12 +20,15 @@
 //! binaries may); the library only describes them (`shell_slint::host`).
 #![forbid(unsafe_code)]
 // Windows release builds are GUI programs: no console window opens behind the app. Messages a
-// user must see also go to a small window (`tell`); debug builds keep the console.
+// user must see also go to a small window (`tell`), as they do in a macOS release build that
+// Finder, the Dock or Launchpad started, with no terminal; debug builds, and a macOS release
+// build started from a terminal, print them only.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use omr_app::GradeOptions;
 use omr_app::define;
 use omr_app::exam::ExamDefinition;
+use omr_app::keys::Platform;
 use shell_slint::app_backend::{AppBackend, GradeRequest, JobEvent, Spawn, run_grading};
 use shell_slint::backend::Backend;
 use shell_slint::bind::Shell;
@@ -35,6 +38,8 @@ use shell_slint::screenshot;
 use shell_slint::ui::{AppWindow, Page, Theme};
 use slint::ComponentHandle;
 use std::cell::RefCell;
+use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::rc::Rc;
@@ -126,8 +131,19 @@ fn parse_size(s: &str) -> Option<(u32, u32)> {
     (w >= 320 && h >= 240 && w <= 7680 && h <= 4320).then_some((w, h))
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut args = args.peekable();
+/// Whether `arg`, on `platform`, is the process serial number (`-psn_0_123456`) that macOS can
+/// add when Finder, the Dock or Launchpad start the app, notably at its first start after the
+/// prompt about an app downloaded from the internet. Nobody typed it: [`parse`] passes over it.
+/// Elsewhere it is an unknown argument, refused like any other.
+fn is_process_serial_number(arg: &str, platform: Platform) -> bool {
+    platform == Platform::MacOs && arg.starts_with("-psn_")
+}
+
+/// The start options in `args` (the program's name left out) on `platform`.
+fn parse(args: impl Iterator<Item = String>, platform: Platform) -> Result<Args, String> {
+    let mut args = args
+        .filter(|a| !is_process_serial_number(a, platform))
+        .peekable();
     let mut out = Args {
         source: Source::Default,
         operator: None,
@@ -536,14 +552,36 @@ fn backend(a: &Args, prefs: &mut Prefs) -> Result<(Built, bool), StartError> {
     })
 }
 
-/// Prints `text` to stderr and, in a Windows release build (no console), also shows it in a
-/// window, so a user who started Mizan from the Start menu or Explorer sees why it stopped.
-/// When no window of the app can open (often the very reason it stopped), the system's own
-/// message box shows it. `console` adds what only a command line can use (its flags), printed
-/// after `text` and never shown in the window.
+/// Whether [`tell`] also shows its message in a window on `platform`, in a release build when
+/// `release`, with stderr a terminal when `stderr_is_terminal`. On Windows always: its release
+/// build is a GUI program, with no console to print to. On macOS only when stderr is no
+/// terminal: what an app started from Finder, the Dock or Launchpad prints goes to /dev/null
+/// and reaches no one, while from a terminal the user reads it there, and a window would only
+/// repeat it and keep the terminal waiting until it is closed. Debug builds, run from a
+/// terminal, and Linux builds print it only.
+fn tells_in_a_window(platform: Platform, release: bool, stderr_is_terminal: bool) -> bool {
+    release
+        && match platform {
+            Platform::Windows => true,
+            Platform::MacOs => !stderr_is_terminal,
+            Platform::Linux => false,
+        }
+}
+
+/// Prints `text` to stderr and, where nobody would read it there ([`tells_in_a_window`]: a
+/// Windows release build, or a macOS release build whose stderr is no terminal), also shows it
+/// in a window, so a user who started Mizan from the Start menu, Explorer, Finder, the Dock or
+/// Launchpad sees why it stopped. When no window of the app can open (often the very reason it
+/// stopped), the system's own message box shows it. `console` adds what only a command line can
+/// use (its flags), printed after `text` and never shown in the window.
 fn tell(heading: &str, text: &str, console: &str) {
     eprintln!("{text}{console}");
-    if cfg!(all(windows, not(debug_assertions))) {
+    let window = tells_in_a_window(
+        Platform::current(),
+        !cfg!(debug_assertions),
+        std::io::stderr().is_terminal(),
+    );
+    if window {
         let Ok(w) = shell_slint::ui::ErrorWindow::new() else {
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
@@ -566,7 +604,7 @@ fn tell(heading: &str, text: &str, console: &str) {
 }
 
 fn main() -> ExitCode {
-    let args = match parse(std::env::args().skip(1)) {
+    let args = match parse(std::env::args().skip(1), Platform::current()) {
         Ok(a) => a,
         Err(e) if e.is_empty() => {
             tell("Mizan", USAGE, "");
@@ -690,7 +728,7 @@ fn screenshots(args: &Args, dir: &Path, built: &Built) -> ExitCode {
 }
 
 /// The workbooks of `--remark`: files as given, a folder's `.xlsx` files in name order (the
-/// binary lists the folder, R4).
+/// binary lists the folder, R4) without a Mac's `._` companions (`ingest::is_appledouble`).
 fn workbooks(given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for p in given {
@@ -708,6 +746,7 @@ fn workbooks(given: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
                     f.extension()
                         .and_then(|x| x.to_str())
                         .is_some_and(|x| x.eq_ignore_ascii_case("xlsx"))
+                        && !omr_app::ingest::is_appledouble(f)
                 })
                 .collect();
             files.sort();
@@ -773,6 +812,24 @@ fn picker(ui: &AppWindow) -> Pick {
     })
 }
 
+/// The program that shows a folder in the file manager on `platform`. Where the system keeps
+/// it in a fixed place it is named by its full path, never looked up on PATH, which differs
+/// with how the app was started (a start from Finder or the Dock has a minimal one): Explorer
+/// in `system_root` (the Windows folder, `SystemRoot`) on Windows, `/usr/bin/open` on macOS;
+/// elsewhere `xdg-open`, wherever PATH finds it.
+fn file_manager(platform: Platform, system_root: Option<OsString>) -> Result<PathBuf, String> {
+    Ok(match platform {
+        Platform::Windows => {
+            let root = system_root
+                .filter(|r| !r.is_empty())
+                .ok_or("cannot find Windows Explorer (SystemRoot is not set)")?;
+            PathBuf::from(root).join("explorer.exe")
+        }
+        Platform::MacOs => PathBuf::from("/usr/bin/open"),
+        Platform::Linux => PathBuf::from("xdg-open"),
+    })
+}
+
 /// Shows `dir`, an existing folder, in the system's file manager. Never a file: the file
 /// manager would open it, or run it.
 fn reveal(dir: &Path) -> Result<(), String> {
@@ -780,17 +837,7 @@ fn reveal(dir: &Path) -> Result<(), String> {
         return Err(format!("{}: no such folder", dir.display()));
     }
     let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let program = if cfg!(windows) {
-        // by its full path, never looked up on PATH (its exit code is 1 even when it worked)
-        let root = std::env::var_os("SystemRoot")
-            .filter(|r| !r.is_empty())
-            .ok_or("cannot find Windows Explorer (SystemRoot is not set)")?;
-        PathBuf::from(root).join("explorer.exe")
-    } else if cfg!(target_os = "macos") {
-        PathBuf::from("open")
-    } else {
-        PathBuf::from("xdg-open")
-    };
+    let program = file_manager(Platform::current(), std::env::var_os("SystemRoot"))?;
     let mut child = std::process::Command::new(program)
         .arg(&dir)
         .stdin(Stdio::null())
@@ -798,7 +845,8 @@ fn reveal(dir: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot open the file manager ({e})"))?;
-    // waited for on a thread of its own, so no finished process is left behind
+    // waited for on a thread of its own, so no finished process is left behind; its exit code
+    // says nothing (Explorer's is 1 even when it worked)
     std::thread::Builder::new()
         .name("omr-reveal".into())
         .spawn(move || {
@@ -930,12 +978,126 @@ mod tests {
     /// exams folder's own refusals.
     #[test]
     fn only_the_exams_folder_refusals_hint_at_its_flag() {
-        let a = parse(["--operator", "a:b"].map(String::from).into_iter()).expect("parsed");
+        let a = parse(
+            ["--operator", "a:b"].map(String::from).into_iter(),
+            Platform::current(),
+        )
+        .expect("parsed");
         assert!(matches!(a.source, Source::Default));
         let Err(e) = backend(&a, &mut Prefs::default()) else {
             panic!("a mistyped operator is refused");
         };
         assert!(e.text.starts_with("--operator: "), "{}", e.text);
         assert_eq!(e.console, "", "{}", e.text);
+    }
+
+    /// A folder of Remark's workbooks copied by a Mac holds a `._` companion beside each
+    /// workbook, ending in `.xlsx` too: only the workbooks are listed.
+    #[test]
+    fn a_folder_of_workbooks_leaves_out_the_companions_a_mac_writes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for name in [
+            "section-1.xlsx",
+            "._section-1.xlsx",
+            "section-2.XLSX",
+            "._section-2.XLSX",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.path().join(name), b"PK").expect("write");
+        }
+        assert_eq!(
+            workbooks(&[dir.path().to_path_buf()]).expect("listed"),
+            [
+                dir.path().join("section-1.xlsx"),
+                dir.path().join("section-2.XLSX")
+            ]
+        );
+    }
+
+    /// Started from Finder, the Dock or Launchpad, a Mac app can be given a process serial
+    /// number (`-psn_0_…`, notably at its first start after the prompt about an app downloaded
+    /// from the internet): Mizan starts as if it had been given nothing, wherever the number
+    /// stands. On Windows and Linux it is an unknown argument, as any other is on a Mac.
+    #[test]
+    fn a_mac_passes_over_the_process_serial_number_it_adds() {
+        let args = |a: &[&str]| {
+            a.iter()
+                .map(|&s| String::from(s))
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        let a = parse(args(&["-psn_0_1234567"]), Platform::MacOs).expect("started");
+        assert!(matches!(a.source, Source::Default) && a.screenshot.is_none());
+        let a = parse(args(&["-psn_0_1", "--demo"]), Platform::MacOs).expect("started");
+        assert!(matches!(a.source, Source::Demo));
+        let a = parse(args(&["--grade", "scans", "-psn_0_1"]), Platform::MacOs).expect("parsed");
+        let Source::Grade(g) = a.source else {
+            panic!("--grade grades");
+        };
+        assert_eq!(g.inputs, [PathBuf::from("scans")]);
+        for (arg, platform) in [
+            ("-psn_0_1234567", Platform::Windows),
+            ("-psn_0_1234567", Platform::Linux),
+            ("-x", Platform::MacOs),
+        ] {
+            let Err(e) = parse(args(&[arg]), platform) else {
+                panic!("{platform:?}: {arg} is refused");
+            };
+            assert!(e.starts_with("unknown argument"), "{platform:?}: {e}");
+        }
+    }
+
+    /// A Mac release build started from Finder, the Dock or Launchpad prints to no one (its
+    /// stderr is no terminal): it says why it cannot start in a window, as the Windows release
+    /// build does. Started from a terminal, it prints there only, with no window that repeats
+    /// the text and keeps the terminal waiting. The Windows release build, a GUI program, always
+    /// shows the window; debug builds, run from a terminal, and Linux builds print it only.
+    #[test]
+    fn a_mac_release_build_says_why_it_cannot_start_in_a_window() {
+        use Platform::{Linux, MacOs, Windows};
+        // platform, release build, stderr a terminal: shown in a window
+        for (platform, release, terminal, window) in [
+            (MacOs, true, false, true),
+            (MacOs, true, true, false),
+            (Windows, true, false, true),
+            (Windows, true, true, true),
+            (MacOs, false, false, false),
+            (MacOs, false, true, false),
+            (Windows, false, false, false),
+            (Windows, false, true, false),
+            (Linux, true, false, false),
+            (Linux, true, true, false),
+            (Linux, false, false, false),
+            (Linux, false, true, false),
+        ] {
+            assert_eq!(
+                tells_in_a_window(platform, release, terminal),
+                window,
+                "{platform:?}, release {release}, stderr a terminal {terminal}"
+            );
+        }
+    }
+
+    /// The file manager is named by its full path where the system keeps it in a fixed place,
+    /// so PATH (a minimal one when Finder or the Dock started the app) never decides what runs.
+    #[test]
+    fn the_file_manager_is_named_by_its_full_path() {
+        assert_eq!(
+            file_manager(Platform::MacOs, None),
+            Ok(PathBuf::from("/usr/bin/open"))
+        );
+        let root = OsString::from(r"C:\Windows");
+        assert_eq!(
+            file_manager(Platform::Windows, Some(root.clone())),
+            Ok(PathBuf::from(&root).join("explorer.exe"))
+        );
+        for unset in [None, Some(OsString::new())] {
+            let e = file_manager(Platform::Windows, unset).unwrap_err();
+            assert!(e.contains("Windows Explorer"), "{e}");
+        }
+        assert_eq!(
+            file_manager(Platform::Linux, None),
+            Ok(PathBuf::from("xdg-open"))
+        );
     }
 }
