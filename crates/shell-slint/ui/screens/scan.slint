@@ -856,18 +856,26 @@ export component ScanScreen inherits Rectangle {
             }
         }
     }
-    // the bar floats over the screen, so opening it never pushes the status bar out of a
-    // 1280 × 800 window
-    if ScanVM.available && ScanVM.add-open: AddScansBar {
-        x: Theme.space-lg;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: root.width - 2 * Theme.space-lg;
-        height: self.preferred-height;
-    }
-    if ScanVM.can-cancel && ScanVM.cancel-confirm: CancelBar {
-        x: Theme.space-lg;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: root.width - 2 * Theme.space-lg;
-        height: self.preferred-height;
+    // The floating bars lie between the top bar and the status bar, and so do their shadows:
+    // the clip keeps them off the chrome, as if the chrome lay over them.
+    Rectangle {
+        y: Theme.top-bar-height;
+        width: root.width;
+        height: root.height - Theme.top-bar-height - Theme.status-bar-height;
+        clip: true;
+        // the bar floats over the screen, so opening it never pushes the status bar out of a
+        // 1280 × 800 window
+        if ScanVM.available && ScanVM.add-open: AddScansBar {
+            x: Theme.space-lg;
+            y: Theme.space-sm;
+            width: root.width - 2 * Theme.space-lg;
+            height: self.preferred-height;
+        }
+        if ScanVM.can-cancel && ScanVM.cancel-confirm: CancelBar {
+            x: Theme.space-lg;
+            y: Theme.space-sm;
+            width: root.width - 2 * Theme.space-lg;
+            height: self.preferred-height;
+        }
     }
 }

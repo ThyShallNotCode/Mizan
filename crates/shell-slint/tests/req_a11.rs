@@ -2548,3 +2548,300 @@ fn req_a11_a_click_on_a_bar_leaves_the_keyboard_in_its_field() {
     special(ui, Key::Escape);
     assert!(!ex.get_new_open());
 }
+
+// ------------------------------------------------------------------- shadows, columns, ends
+
+/// The bars' pixels a floating surface's shadow could reach (shadow-2 blurs 24 px) and nothing
+/// else changes: the top bar's lowest 8 rows (its buttons end above them, and an opening bar
+/// takes the focus ring off them), the status bar's top 8 rows (its text lies lower) and the
+/// nav rail's right 8 columns. Names each bar where `shown` differs from `closed`, and by how
+/// many pixels.
+fn shadow_on_the_bars(
+    closed: &[slint::Rgb8Pixel],
+    shown: &[slint::Rgb8Pixel],
+    w: usize,
+    h: usize,
+) -> Vec<String> {
+    // Theme.nav-rail-width, Theme.top-bar-height, Theme.status-bar-height
+    let (rail, top, status) = (72, 56, 28);
+    [
+        ("top bar", rail..w, top - 8..top),
+        ("status bar", rail..w, h - status..h - status + 8),
+        ("nav rail", rail - 8..rail, top..h - status),
+    ]
+    .into_iter()
+    .filter_map(|(bar, xs, ys)| {
+        let n = ys
+            .flat_map(|y| xs.clone().map(move |x| y * w + x))
+            .filter(|&i| closed[i] != shown[i])
+            .count();
+        (n > 0).then(|| format!("{bar}: {n} px"))
+    })
+    .collect()
+}
+
+/// Opens each floating surface of the demo in turn, in a `width` × `height` window drawn by the
+/// software renderer, and lists the bars its shadow darkens.
+fn shadows_on_the_bars(width: u32, height: u32) -> Vec<String> {
+    use shell_slint::ui::RemarkVM;
+    let window = screenshot::install_platform().expect("headless platform");
+    window.set_size(slint::PhysicalSize::new(width, height));
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Theme>().set_reduce_motion(true);
+    let demo = Rc::new(RefCell::new(DemoBackend::new()));
+    let dynamic: Rc<RefCell<dyn Backend>> = demo.clone();
+    let shell = Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    let (app, ex, rs, rm, sc) = (
+        ui.global::<App>(),
+        ui.global::<ExamsVM>(),
+        ui.global::<ResultsVM>(),
+        ui.global::<RemarkVM>(),
+        ui.global::<ScanVM>(),
+    );
+    type Surface<'a> = (&'a str, Page, Box<dyn Fn(bool) + 'a>);
+    let surfaces: Vec<Surface> = vec![
+        (
+            "the exam drawer",
+            Page::Exams,
+            Box::new(|v| ex.set_drawer_open(v)),
+        ),
+        (
+            "the New-exam card",
+            Page::Exams,
+            Box::new(|v| ex.set_new_open(v)),
+        ),
+        (
+            "the Remark import panel",
+            Page::Exams,
+            Box::new(|v| {
+                ex.set_new_open(v);
+                rm.set_new_panel(v);
+            }),
+        ),
+        (
+            "the add-scans card",
+            Page::Scan,
+            Box::new(|v| {
+                // the demo adds no scans
+                sc.set_can_add(true);
+                sc.set_add_open(v);
+            }),
+        ),
+        (
+            "the cancel bar",
+            Page::Scan,
+            Box::new(|v| {
+                // as if a run were going
+                sc.set_can_cancel(true);
+                sc.set_cancel_confirm(v);
+            }),
+        ),
+        (
+            "the export card",
+            Page::Results,
+            Box::new(|v| rs.set_export_open(v)),
+        ),
+        (
+            "the release bar",
+            Page::Results,
+            Box::new(|v| rs.set_release_open(v)),
+        ),
+        (
+            "the compare bar",
+            Page::Results,
+            Box::new(|v| rm.set_cmp_bar(v)),
+        ),
+        (
+            "a run's notice",
+            Page::Exams,
+            Box::new(|v| {
+                app.set_notice_title("Graded 24 sheets".into());
+                app.set_notice_text("Every sheet was read; 3 answers wait for review.".into());
+                app.set_notice_open(v);
+            }),
+        ),
+    ];
+    let (w, h) = (width as usize, height as usize);
+    let mut found = Vec::new();
+    for (name, page, open) in &surfaces {
+        shell.navigate(*page);
+        open(false);
+        let closed = screenshot::capture(&window);
+        open(true);
+        let shown = screenshot::capture(&window);
+        open(false);
+        assert!(
+            closed != shown,
+            "{name} shows in a {width} × {height} window"
+        );
+        found.extend(
+            shadow_on_the_bars(&closed, &shown, w, h)
+                .into_iter()
+                .map(|bar| format!("{name} at {width} × {height}: {bar}")),
+        );
+    }
+    found
+}
+
+#[test]
+fn req_a11_floating_surfaces_cast_no_shadow_on_the_bars() {
+    // Slint 1.19's software renderer draws the shadows the floating cards, the Exams drawer and
+    // a run's notice declare. Each screen draws its top bar and status bar before its cards, so
+    // the shadows darkened both bars and the nav rail until the cards were clipped to the band
+    // between the bars: opening one leaves the bars as they were.
+    let found = shadows_on_the_bars(screenshot::WIDTH, screenshot::HEIGHT);
+    assert!(
+        found.is_empty(),
+        "shadows on the bars:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn req_a11_floating_surfaces_cast_no_shadow_on_the_bars_of_the_smallest_window() {
+    // below 1420 px the drawer floats over the dashboard: another drawer, in the same clip
+    let found = shadows_on_the_bars(screenshot::MIN_WIDTH, screenshot::MIN_HEIGHT);
+    assert!(
+        found.is_empty(),
+        "shadows on the bars:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn req_a11_outcomes_columns_hold_their_widest_texts() {
+    // The B1 table's PLO header carries the Arabic subtitle رمز مخرج البرنامج, 76.1 px wide in
+    // IBM Plex Sans Arabic at 12 px. A 96 px column left its text 72 px, so it was elided in
+    // the middle of a word; the column is 12 px wider now and the target column gave them up.
+    // Each text box holds its column's widest text (measured in the app's fonts): the subtitle,
+    // and the demo's target "70 % of students ≥ 60 %" (133 px), on one line.
+    let h = harness();
+    let ui = &h.ui;
+    h.shell.navigate(Page::Outcomes);
+    for (text, natural) in [
+        ("رمز مخرج البرنامج", 76.1_f32),
+        ("70 % of students ≥ 60 %", 133.0),
+    ] {
+        let boxes = by_label(ui, text);
+        assert!(!boxes.is_empty(), "{text} shows");
+        for b in boxes {
+            let width = b.size().width;
+            assert!(
+                width >= natural.ceil(),
+                "{text}: a {width} px box for {natural} px of text"
+            );
+        }
+    }
+}
+
+#[test]
+fn req_a11_the_parallel_run_list_ends_in_a_fade() {
+    // The parallel run's Identity card ends its list wherever the card's height runs out, often
+    // inside an entry: at 1280 × 800 a cut-off heading showed as a 2 px strip. The list's last
+    // 16 px fade into the card, the lowest 4 wholly, so wherever it is scrolled no line shows in
+    // its last rows; its bottom padding lets the last entry scroll clear of the fade.
+    use shell_slint::screenshot::{MIN_HEIGHT, MIN_WIDTH};
+    use shell_slint::ui::{CmpLine, RemarkVM, Tone};
+    use slint::{ModelRc, VecModel};
+    let window = screenshot::install_platform().expect("headless platform");
+    window.set_size(slint::PhysicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Theme>().set_reduce_motion(true);
+    let demo = Rc::new(RefCell::new(DemoBackend::new()));
+    let dynamic: Rc<RefCell<dyn Backend>> = demo.clone();
+    let shell = Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    shell.navigate(Page::Results);
+    // the demo compares with no Remark export: the view gets the lines a comparison writes
+    let line = |i: usize| CmpLine {
+        title: format!("booklet {i:04} with no row in Remark").into(),
+        detail: format!(
+            "Booklet {i:04} (scan-{i:03}.jpg page 1) · ours •••••••{i:03} · Remark no row - no \
+             Remark row with this ID, and none whose answers match"
+        )
+        .into(),
+        tone: Tone::Warning,
+    };
+    let rm = ui.global::<RemarkVM>();
+    rm.set_identity(ModelRc::new(VecModel::from(
+        (1..=12).map(line).collect::<Vec<_>>(),
+    )));
+    rm.set_cmp_key_sheets(ModelRc::new(VecModel::from(vec![line(13)])));
+    rm.set_cmp_open(true);
+    screenshot::capture(&window);
+    let entries = || {
+        ElementQuery::from_root(&ui)
+            .match_descendants()
+            .find_all()
+            .into_iter()
+            .filter(|e| {
+                e.accessible_label().is_some_and(|l| {
+                    ["Identity difference: ", "Total: ", "Key sheets: "]
+                        .iter()
+                        .any(|k| l.starts_with(k))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = || entries()[0].absolute_position().y;
+    // the list: the innermost scroll view that holds the first entry
+    let top = entries()[0].absolute_position();
+    let list = ElementHandle::find_by_element_type_name(&ui, "ScrollView")
+        .filter(|e| {
+            let (p, s) = (e.absolute_position(), e.size());
+            (p.x..p.x + s.width).contains(&(top.x + 1.0))
+                && (p.y..p.y + s.height).contains(&(top.y + 1.0))
+        })
+        .min_by(|a, b| a.size().height.total_cmp(&b.size().height))
+        .expect("the parallel run's list");
+    let (p, s) = (list.absolute_position(), list.size());
+    let bottom = p.y + s.height;
+    let wheel = |dy: f32| {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0),
+            delta_x: 0.0,
+            delta_y: dy,
+        })
+    };
+    // a pixel at a time through more than one entry: the list's lowest 3 rows, left of the
+    // scroll bar's 14 px lane, keep the card's one colour
+    let w = MIN_WIDTH as usize;
+    let (x0, x1) = (p.x.ceil() as usize, (p.x + s.width - 14.0).floor() as usize);
+    let rows = bottom.floor() as usize - 3..bottom.floor() as usize;
+    let start = first();
+    let mut shown = Vec::new();
+    for step in 0..48 {
+        let px = screenshot::capture(&window);
+        let card = px[rows.start * w + x0];
+        let ink = rows
+            .clone()
+            .flat_map(|y| (x0..x1).map(move |x| y * w + x))
+            .filter(|&i| px[i] != card)
+            .count();
+        if ink > 0 {
+            shown.push(format!("scrolled {step} px: {ink} px"));
+        }
+        wheel(-1.0);
+    }
+    screenshot::capture(&window);
+    assert_eq!(start - first(), 48.0, "the list scrolls a pixel at a time");
+    assert!(
+        shown.is_empty(),
+        "a line shows in the list's last rows:\n{}",
+        shown.join("\n")
+    );
+    // at its end, the last entry ends above the fade
+    for _ in 0..60 {
+        wheel(-40.0);
+    }
+    screenshot::capture(&window);
+    let end = entries()
+        .iter()
+        .map(|e| e.absolute_position().y + e.size().height)
+        .fold(f32::MIN, f32::max);
+    assert!(
+        end <= bottom - 16.0 + 0.5,
+        "the last entry ends at {end}, in the fade above {bottom}"
+    );
+}

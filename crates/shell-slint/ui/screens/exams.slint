@@ -1364,6 +1364,8 @@ export component ExamsScreen inherits Rectangle {
         }
         Rectangle {
             vertical-stretch: 1;
+            // the drawer's shadow stays inside the content, off the top bar and the status bar
+            clip: true;
         HorizontalLayout {
             VerticalLayout {
                 horizontal-stretch: 1;
@@ -1594,22 +1596,30 @@ export component ExamsScreen inherits Rectangle {
             }
         }
     }
-    // the form floats over the dashboard, so opening it never pushes the status bar out of a
-    // 1280 × 800 window
-    if ExamsVM.new-open && !RemarkVM.new-panel: NewExamBar {
-        x: (root.width - self.width) / 2;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: min(root.width - 2 * Theme.space-lg, 1240px);
-        height: self.preferred-height;
-        // the status bar stays in view (it says why a click did nothing), and so does a run's
-        // notice above it
-        max-h: root.height - Theme.top-bar-height - Theme.status-bar-height - App.notice-room - 2 * Theme.space-sm;
-    }
-    if ExamsVM.new-open && RemarkVM.new-panel: RemarkNewPanel {
-        x: (root.width - self.width) / 2;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: min(root.width - 2 * Theme.space-lg, 1120px);
-        height: self.preferred-height;
-        summary-h: min(400px, root.height - Theme.top-bar-height - 330px);
+    // The floating cards lie between the top bar and the status bar, and so do their shadows:
+    // the clip keeps them off the chrome, as if the bars lay over them.
+    Rectangle {
+        y: Theme.top-bar-height;
+        width: root.width;
+        height: root.height - Theme.top-bar-height - Theme.status-bar-height;
+        clip: true;
+        // the form floats over the dashboard, so opening it never pushes the status bar out of a
+        // 1280 × 800 window
+        if ExamsVM.new-open && !RemarkVM.new-panel: NewExamBar {
+            x: (root.width - self.width) / 2;
+            y: Theme.space-sm;
+            width: min(root.width - 2 * Theme.space-lg, 1240px);
+            height: self.preferred-height;
+            // the status bar stays in view (it says why a click did nothing), and so does a run's
+            // notice above it
+            max-h: root.height - Theme.top-bar-height - Theme.status-bar-height - App.notice-room - 2 * Theme.space-sm;
+        }
+        if ExamsVM.new-open && RemarkVM.new-panel: RemarkNewPanel {
+            x: (root.width - self.width) / 2;
+            y: Theme.space-sm;
+            width: min(root.width - 2 * Theme.space-lg, 1120px);
+            height: self.preferred-height;
+            summary-h: min(400px, root.height - Theme.top-bar-height - 330px);
+        }
     }
 }
