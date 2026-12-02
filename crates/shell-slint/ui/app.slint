@@ -410,21 +410,29 @@ export component AppWindow inherits Window {
                 win-h: root.win-h;
             }
         }
-        // inside the window's key scope, so the keys keep working after a click on it
-        if App.notice-open: Notice {
-            x: Theme.nav-rail-width + Theme.space-xl;
-            width: root.win-w - Theme.nav-rail-width - 2 * Theme.space-xl;
-            height: self.preferred-height;
-            y: root.win-h - Theme.status-bar-height - Theme.space-md - self.height;
-            // the screens give up its height and the gaps around it
-            init => {
-                App.notice-room = self.height + 2 * Theme.space-md;
-            }
-            changed height => {
-                App.notice-room = self.height + 2 * Theme.space-md;
-            }
-            stepping => {
-                root.keys-back();
+        // the clip keeps the notice's shadow off the status bar
+        Rectangle {
+            x: Theme.nav-rail-width;
+            y: 0;
+            width: root.win-w - Theme.nav-rail-width;
+            height: root.win-h - Theme.status-bar-height;
+            clip: true;
+            // inside the window's key scope, so the keys keep working after a click on it
+            if App.notice-open: Notice {
+                x: Theme.space-xl;
+                width: root.win-w - Theme.nav-rail-width - 2 * Theme.space-xl;
+                height: self.preferred-height;
+                y: root.win-h - Theme.status-bar-height - Theme.space-md - self.height;
+                // the screens give up its height and the gaps around it
+                init => {
+                    App.notice-room = self.height + 2 * Theme.space-md;
+                }
+                changed height => {
+                    App.notice-room = self.height + 2 * Theme.space-md;
+                }
+                stepping => {
+                    root.keys-back();
+                }
             }
         }
         if App.close-open: CloseConfirm {
