@@ -539,6 +539,10 @@ real export.
 | `req_a11_blind_items_never_show_a_leaked_engine_reading` (demo file) | a backend that sends the engine's reading with blind items: the frame, the sparkline and Enter never show or commit it |
 | `req_a11_a_clock_that_runs_backwards_never_stops_the_window` (demo file) | a platform clock that jumps back two seconds, as on some Apple silicon Macs: the window keeps drawing the same frame until the clock passes its last tick, then draws the next screen (Slint 1.18 panicked at the first frame after the jump) |
 | `req_a11_setup_checks_scroll_to_the_last_finding` (demo file) | at 1280 × 800 Setup's Checks list scrolls (a real wheel) until its last finding is wholly in view: the list measures each wrapped message at its width |
+| `req_a11_floating_surfaces_cast_no_shadow_on_the_bars` (demo file) | drawn by the software renderer at 1440 × 900, each floating surface opened in turn (the Exams drawer; the New-exam, Remark-import, add-scans and export cards; the cancel, release and compare bars; a run's notice) leaves the top bar's lowest rows, the status bar's top rows and the nav rail's edge as they were: its shadow stays in the band between the bars |
+| `req_a11_floating_surfaces_cast_no_shadow_on_the_bars_of_the_smallest_window` (demo file) | the same at 1280 × 800, where the Exams drawer floats over the dashboard |
+| `req_a11_outcomes_columns_hold_their_widest_texts` (demo file) | the Outcomes B1 table's Related PLO subtitle (رمز مخرج البرنامج, 76 px) and the demo's widest target ("70 % of students ≥ 60 %", 133 px) each fit their column's text box, on one line |
+| `req_a11_the_parallel_run_list_ends_in_a_fade` (demo file) | at 1280 × 800 the parallel run's Identity list, 13 synthetic entries scrolled a pixel at a time, keeps its lowest rows the card's colour across its whole width, the scroll bar's lane too, so no cut-off line shows as a strip; scrolled to its end, its last entry ends above the fade |
 | `req_a11.rs` (demo) | the review flow, keyboard paths, labels, layouts and screens on the demo backend |
 
 The review-flow test also checks the item analysis: form A Q12 (the planted mis-key) is flagged
