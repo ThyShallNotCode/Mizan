@@ -698,7 +698,8 @@ pub fn render_all_at(
 }
 
 /// Renders `shots` of any backend (the demo's [`SHOTS`], or [`real_shots`]); `only` keeps the
-/// shots with these names. The headless platform is installed here, once per process.
+/// shots with these names. It installs the headless platform, and Slint keeps one platform per
+/// thread: call this once per thread.
 pub fn render_shots(
     dir: &Path,
     themes: &[bool],
