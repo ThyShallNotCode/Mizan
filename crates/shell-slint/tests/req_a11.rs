@@ -2,8 +2,9 @@
 //! through accessible labels and the keyboard, every screen renders in both themes, and every
 //! interactive control carries a unique accessible label (DESIGN §8, §10).
 //!
-//! Each test runs on its own thread with its own Slint platform (the testing backend, or the
-//! software-renderer platform for the render test).
+//! Each test runs on its own thread with its own Slint platform (the testing backend, or a
+//! software-renderer platform for the tests that look at pixels: the render, clock, shadow and
+//! fade tests).
 
 mod support;
 
@@ -23,8 +24,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use support::a11::{
-    by_label, chord, click, click_at, key, one, press_at, release_at, selected_queue_row, special,
-    tab, type_text, with_prefix,
+    by_label, chord, chord_with, click, click_at, key, one, press_at, release_at,
+    selected_queue_row, settle, special, tab, type_text, undo_label, with_prefix,
 };
 
 struct Harness {
@@ -135,7 +136,7 @@ fn req_a11_review_flow_through_accessible_labels() {
     ));
 
     // undo through its button re-opens the item (a compensating event)
-    one(ui, "Undo last decision (Ctrl+Z)").invoke_accessible_default_action();
+    one(ui, &undo_label()).invoke_accessible_default_action();
     assert!(last_action(&h).2, "the last event is marked undone");
     assert_eq!(selected_queue_row(ui), "Q17 Form B, booklet 0377, MRK-001");
 
@@ -666,6 +667,98 @@ fn req_a11_a_pointer_that_moves_during_a_click_still_replaces_the_weight() {
     assert_eq!(ui.global::<App>().get_message(), "Weight Q02 × CLO1: 0.5");
 }
 
+/// Shift+Tab as a keyboard sends it: Tab pressed while Shift is held.
+fn shift_tab(ui: &AppWindow) {
+    chord(ui, Key::Shift, &char::from(Key::Tab).to_string());
+}
+
+#[test]
+fn req_a11_typing_replaces_a_weight_tabbed_into() {
+    // Slint's text input selects its text when Tab or Shift+Tab gives it the keyboard, but on
+    // Windows and Linux only. On a Mac the caret stayed where it was: 0.5 typed into a cell
+    // that holds 1, tabbed into, saved 0.51, a weight like any other.
+    let h = harness();
+    let ui = &h.ui;
+    let su = ui.global::<SetupVM>();
+    click(ui, &tab(ui, "Setup"));
+    assert_eq!(
+        one(ui, "Q02 CLO1 weight").accessible_value().as_deref(),
+        Some("1")
+    );
+    // Shift+Tab from the empty cell after it
+    click(ui, &one(ui, "Q02 CLO2 weight"));
+    assert_eq!(su.get_sel_title(), "Q02 × CLO2");
+    shift_tab(ui);
+    assert_eq!(su.get_sel_title(), "Q02 × CLO1", "Shift+Tab left the cell");
+    type_text(ui, "0.5");
+    special(ui, Key::Return);
+    assert_eq!(setup_cell(&h, 1, 0).weight, Some(0.5));
+    assert_eq!(
+        one(ui, "Q02 CLO1 weight").accessible_value().as_deref(),
+        Some("0.5")
+    );
+    // Tab leaves the cell too
+    special(ui, Key::Tab);
+    assert_eq!(su.get_sel_title(), "Q02 × CLO2", "Tab left the cell");
+    // Tab from the empty cell before one that holds 1
+    assert_eq!(
+        one(ui, "Q07 CLO2 weight").accessible_value().as_deref(),
+        Some("1")
+    );
+    click(ui, &one(ui, "Q07 CLO1 weight"));
+    special(ui, Key::Tab);
+    assert_eq!(su.get_sel_title(), "Q07 × CLO2");
+    type_text(ui, "0.5");
+    special(ui, Key::Return);
+    assert_eq!(setup_cell(&h, 6, 1).weight, Some(0.5));
+    assert_eq!(ui.global::<App>().get_message(), "Weight Q07 × CLO2: 0.5");
+}
+
+#[test]
+fn req_a11_typing_replaces_the_text_of_a_field_tabbed_into() {
+    // As the weight cells: on a Mac a text field or the search field that Tab or Shift+Tab
+    // gave the keyboard kept the caret where it was, and what was typed went into the old text.
+    let h = harness();
+    let ui = &h.ui;
+    // a text field: the name in the audit trail, between Reduce motion and its Save button
+    click(ui, &tab(ui, "Settings"));
+    let app = ui.global::<App>();
+    let name = || app.get_operator_name().to_string();
+    // Save saves the name as it is, and has the keyboard
+    click(ui, &one(ui, "Save your name"));
+    shift_tab(ui);
+    type_text(ui, "first");
+    assert_eq!(name(), "first");
+    // out of the field and back in, the other way
+    shift_tab(ui);
+    special(ui, Key::Tab);
+    type_text(ui, "second");
+    assert_eq!(name(), "second");
+    // Tab leaves the field: Space presses Save, never replaces the name
+    special(ui, Key::Tab);
+    key(ui, " ");
+    assert_eq!(name(), "second");
+    // the search field, both ways
+    click(ui, &tab(ui, "Exams"));
+    let ex = ui.global::<ExamsVM>();
+    let search = || ex.get_search_text().to_string();
+    click(ui, &one(ui, "Search exams and courses"));
+    type_text(ui, "cs");
+    assert_eq!(search(), "cs");
+    special(ui, Key::Tab);
+    shift_tab(ui);
+    type_text(ui, "ma");
+    assert_eq!(search(), "ma");
+    shift_tab(ui);
+    special(ui, Key::Tab);
+    type_text(ui, "x");
+    assert_eq!(search(), "x");
+    // Tab leaves it: Space presses the button after it, never replaces the search
+    special(ui, Key::Tab);
+    key(ui, " ");
+    assert_eq!(search(), "x");
+}
+
 #[test]
 fn req_a11_the_cell_editor_shows_a_weight_saved_as_it_took_the_focus() {
     // The matrix cell left behind saves its weight after the editor beside the matrix has the
@@ -1155,6 +1248,64 @@ fn req_a11_every_screen_renders_in_both_themes() {
     );
 }
 
+/// Some Apple Silicon Macs report a clock that now and then runs backwards. Slint 1.18 asserted
+/// that the clock never does, so the next frame panicked and closed the app; Slint 1.19 ignores
+/// a tick earlier than the last one. The window keeps drawing: time stands still while the
+/// clock is behind, then runs on.
+#[test]
+fn req_a11_a_clock_that_runs_backwards_never_stops_the_window() {
+    use shell_slint::screenshot::{self, HEIGHT, WIDTH};
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Platform, WindowAdapter};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// The software-renderer platform, on a clock the test sets.
+    struct Clock {
+        window: Rc<MinimalSoftwareWindow>,
+        now: Rc<Cell<Duration>>,
+    }
+    impl Platform for Clock {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.window.clone())
+        }
+        fn duration_since_start(&self) -> Duration {
+            self.now.get()
+        }
+    }
+
+    let now = Rc::new(Cell::new(Duration::from_secs(10)));
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Clock {
+        window: window.clone(),
+        now: now.clone(),
+    }))
+    .expect("platform");
+    window.set_size(slint::PhysicalSize::new(WIDTH, HEIGHT));
+    // motion stays on: animated colours read the clock
+    let ui = AppWindow::new().expect("window");
+    let demo = Rc::new(RefCell::new(DemoBackend::new()));
+    let dynamic: Rc<RefCell<dyn Backend>> = demo.clone();
+    let shell = Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    let before = screenshot::capture(&window);
+    // the clock jumps back two seconds: each capture updates the timers and animations first
+    now.set(Duration::from_secs(8));
+    let behind = screenshot::capture(&window);
+    assert!(
+        behind == before,
+        "the frame stays as it was while the clock is behind"
+    );
+    // then runs on past its last tick, and the window still answers
+    now.set(Duration::from_secs(12));
+    shell.navigate(Page::Review);
+    let after = screenshot::capture(&window);
+    assert!(
+        after != before,
+        "the review screen is drawn once the clock runs on"
+    );
+}
+
 #[test]
 fn req_a11_notice_lane_clears_and_escape_closes_the_drawer() {
     let h = harness();
@@ -1343,6 +1494,130 @@ fn req_a11_exams_table_and_screen_shortcuts_work_from_the_keyboard() {
     assert_eq!(ui.global::<App>().get_page(), Page::Results);
     chord(ui, Key::Control, "p");
     assert!(ui.global::<App>().get_message().starts_with("What-if"));
+}
+
+// Slint's Meta is the Windows key, Super on Linux and, on a Mac, the Control key (Slint gives
+// the Command key as Ctrl there, so the Ctrl shortcuts are Command shortcuts). The key handlers
+// refused Alt but let Meta through; now they refuse Meta as they refuse Alt, and the Ctrl
+// shortcuts are unchanged. The tests send the Meta press itself: on a Mac, Slint's window
+// receives the Control key as that same press.
+
+#[test]
+fn req_a11_a_review_key_pressed_with_meta_does_nothing() {
+    // On a Mac, Control+D, pressed by a reviewer used to Ctrl+D (defer), chose answer D.
+    let h = harness();
+    let ui = &h.ui;
+    chord(ui, Key::Control, "4");
+    assert_eq!(ui.global::<App>().get_page(), Page::Review);
+    let first = "Q17 Form B, booklet 0412, MRK-001";
+    assert_eq!(selected_queue_row(ui), first);
+    let decisions = h.demo.borrow().review_history(&cs211()).len();
+    settle();
+    // an option letter, a digit, an Arabic option letter and Backspace (blank) choose nothing
+    let backspace = char::from(Key::Backspace).to_string();
+    for text in ["d", "2", "ج", backspace.as_str()] {
+        chord(ui, Key::Meta, text);
+        assert_eq!(h.shell.pending(), None, "Meta+{text:?} chose an answer");
+    }
+    // J moves nowhere, Enter accepts nothing
+    chord(ui, Key::Meta, "j");
+    assert_eq!(selected_queue_row(ui), first, "Meta+J moved");
+    chord(ui, Key::Meta, &char::from(Key::Return).to_string());
+    // Meta stops a Ctrl chord as Alt does: Ctrl+Meta+M and Ctrl+Meta+U mark nothing
+    chord_with(ui, &[Key::Control, Key::Meta], "m");
+    chord_with(ui, &[Key::Control, Key::Meta], "u");
+    assert_eq!(h.shell.pending(), None, "Ctrl+Meta chose a mark");
+    assert_eq!(selected_queue_row(ui), first);
+    assert_eq!(
+        h.demo.borrow().review_history(&cs211()).len(),
+        decisions,
+        "nothing is recorded"
+    );
+
+    // without Meta the same keys work: D chooses, Ctrl+D (Command+D on a Mac) defers
+    key(ui, "d");
+    assert_eq!(h.shell.pending(), Some(Decision::Option(3)));
+    chord(ui, Key::Control, "d");
+    assert_eq!(last_action(&h).0, ReviewAction::Defer);
+
+    // identity items: N (not on roster), D (duplicate) and the candidate digits
+    click(ui, &one(ui, "Identity, 5"));
+    assert_eq!(h.shell.lane(), Lane::Identity);
+    settle();
+    for text in ["n", "d", "1"] {
+        chord(ui, Key::Meta, text);
+        assert_eq!(h.shell.pending(), None, "Meta+{text:?} decided");
+    }
+    key(ui, "n");
+    assert_eq!(h.shell.pending(), Some(Decision::NotOnRoster));
+}
+
+#[test]
+fn req_a11_a_letter_pressed_with_meta_never_sets_the_key() {
+    // On a Mac, Control+D in a key cell set the key to D.
+    let h = harness();
+    let ui = &h.ui;
+    click(ui, &tab(ui, "Setup"));
+    click(ui, &one(ui, "Q02 CLO5 weight"));
+    special(ui, Key::Tab);
+    type_text(ui, "c");
+    assert_eq!(key_answers(&h, 2)[0], "C");
+    settle();
+    chord(ui, Key::Meta, "d");
+    assert_eq!(key_answers(&h, 2)[0], "C", "Meta+D set the key");
+    assert_eq!(ui.global::<SetupVM>().get_error(), "");
+    // Shift is the one key a key letter may carry
+    chord(ui, Key::Shift, "d");
+    assert_eq!(key_answers(&h, 2)[0], "D");
+}
+
+#[test]
+fn req_a11_the_exams_table_takes_no_key_pressed_with_meta() {
+    // On a Mac, Control+↓ moved the selection and Control+Return opened the drawer.
+    let h = harness();
+    let ui = &h.ui;
+    let ex = ui.global::<ExamsVM>();
+    let course = || ui.global::<App>().get_course().to_string();
+    let math = with_prefix(ui, "MATH 101 ");
+    assert_eq!(math.len(), 1);
+    let (x, y) = left_of(&math[0].1);
+    click_at(ui, x, y);
+    assert!(course().starts_with("MATH 101"), "{}", course());
+    special(ui, Key::Escape);
+    assert!(!ex.get_drawer_open());
+    settle();
+    for k in [Key::DownArrow, Key::UpArrow, Key::Return] {
+        chord(ui, Key::Meta, &char::from(k).to_string());
+        assert!(course().starts_with("MATH 101"), "Meta+{k:?}: {}", course());
+        assert!(!ex.get_drawer_open(), "Meta+{k:?} opened the drawer");
+    }
+    chord(ui, Key::Meta, " ");
+    assert!(!ex.get_drawer_open(), "Meta+Space opened the drawer");
+    // without Meta the table keys work
+    special(ui, Key::DownArrow);
+    assert!(course().starts_with("PHYS 110"), "{}", course());
+    special(ui, Key::Return);
+    assert!(ex.get_drawer_open());
+}
+
+#[test]
+fn req_a11_the_window_keys_take_no_key_pressed_with_meta() {
+    // Meta+Escape closed the exams drawer, and Ctrl+Meta+4 (Command+Control+4 on a Mac) opened
+    // Review.
+    let h = harness();
+    let ui = &h.ui;
+    let ex = ui.global::<ExamsVM>();
+    assert!(ex.get_drawer_open());
+    settle();
+    chord(ui, Key::Meta, &char::from(Key::Escape).to_string());
+    assert!(ex.get_drawer_open(), "Meta+Escape closed the drawer");
+    chord_with(ui, &[Key::Control, Key::Meta], "4");
+    assert_eq!(ui.global::<App>().get_page(), Page::Exams);
+    // without Meta: Escape closes the drawer, Ctrl+4 (Command+4 on a Mac) opens Review
+    special(ui, Key::Escape);
+    assert!(!ex.get_drawer_open());
+    chord(ui, Key::Control, "4");
+    assert_eq!(ui.global::<App>().get_page(), Page::Review);
 }
 
 #[test]
@@ -2273,4 +2548,315 @@ fn req_a11_a_click_on_a_bar_leaves_the_keyboard_in_its_field() {
     assert_eq!(ex.get_new_scans(), "");
     special(ui, Key::Escape);
     assert!(!ex.get_new_open());
+}
+
+// ------------------------------------------------------------------- shadows, columns, ends
+
+/// The bars' pixels a floating surface's shadow could reach (shadow-2 blurs 24 px) and nothing
+/// else changes: the top bar's lowest 6 rows (2 px below its buttons' focus rings, as an opening
+/// bar takes the focus ring off a button), the status bar's top 8 rows (its text lies lower) and
+/// the nav rail's right 8 columns, in a `w` × `h` frame whose nav rail is `rail` wide and whose
+/// top and status bars are `top` and `status` high. Names each bar where `shown` differs from
+/// `closed`, and by how many pixels.
+fn shadow_on_the_bars(
+    closed: &[slint::Rgb8Pixel],
+    shown: &[slint::Rgb8Pixel],
+    (w, h): (usize, usize),
+    (rail, top, status): (usize, usize, usize),
+) -> Vec<String> {
+    [
+        ("top bar", rail..w, top - 6..top),
+        ("status bar", rail..w, h - status..h - status + 8),
+        ("nav rail", rail - 8..rail, top..h - status),
+    ]
+    .into_iter()
+    .filter_map(|(bar, xs, ys)| {
+        let n = ys
+            .flat_map(|y| xs.clone().map(move |x| y * w + x))
+            .filter(|&i| closed[i] != shown[i])
+            .count();
+        (n > 0).then(|| format!("{bar}: {n} px"))
+    })
+    .collect()
+}
+
+/// Opens each floating surface of the demo in turn, in a `width` × `height` window drawn by the
+/// software renderer, and lists the bars its shadow darkens.
+fn shadows_on_the_bars(width: u32, height: u32) -> Vec<String> {
+    use shell_slint::ui::RemarkVM;
+    let window = screenshot::install_platform().expect("headless platform");
+    window.set_size(slint::PhysicalSize::new(width, height));
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Theme>().set_reduce_motion(true);
+    let demo = Rc::new(RefCell::new(DemoBackend::new()));
+    let dynamic: Rc<RefCell<dyn Backend>> = demo.clone();
+    let shell = Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    let (app, ex, rs, rm, sc) = (
+        ui.global::<App>(),
+        ui.global::<ExamsVM>(),
+        ui.global::<ResultsVM>(),
+        ui.global::<RemarkVM>(),
+        ui.global::<ScanVM>(),
+    );
+    type Surface<'a> = (&'a str, Page, Box<dyn Fn(bool) + 'a>);
+    let surfaces: Vec<Surface> = vec![
+        (
+            "the exam drawer",
+            Page::Exams,
+            Box::new(|v| ex.set_drawer_open(v)),
+        ),
+        (
+            "the New-exam card",
+            Page::Exams,
+            Box::new(|v| ex.set_new_open(v)),
+        ),
+        (
+            "the Remark import panel",
+            Page::Exams,
+            Box::new(|v| {
+                ex.set_new_open(v);
+                rm.set_new_panel(v);
+            }),
+        ),
+        (
+            "the add-scans card",
+            Page::Scan,
+            Box::new(|v| {
+                // the demo adds no scans
+                sc.set_can_add(true);
+                sc.set_add_open(v);
+            }),
+        ),
+        (
+            "the cancel bar",
+            Page::Scan,
+            Box::new(|v| {
+                // as if a run were going
+                sc.set_can_cancel(true);
+                sc.set_cancel_confirm(v);
+            }),
+        ),
+        (
+            "the export card",
+            Page::Results,
+            Box::new(|v| rs.set_export_open(v)),
+        ),
+        (
+            "the release bar",
+            Page::Results,
+            Box::new(|v| rs.set_release_open(v)),
+        ),
+        (
+            "the compare bar",
+            Page::Results,
+            Box::new(|v| rm.set_cmp_bar(v)),
+        ),
+        (
+            "a run's notice",
+            Page::Exams,
+            Box::new(|v| {
+                app.set_notice_title("Graded 24 sheets".into());
+                app.set_notice_text("Every sheet was read; 3 answers wait for review.".into());
+                app.set_notice_open(v);
+            }),
+        ),
+    ];
+    let frame = (width as usize, height as usize);
+    let theme = ui.global::<Theme>();
+    let bars = (
+        theme.get_nav_rail_width() as usize,
+        theme.get_top_bar_height() as usize,
+        theme.get_status_bar_height() as usize,
+    );
+    let mut found = Vec::new();
+    for (name, page, open) in &surfaces {
+        shell.navigate(*page);
+        open(false);
+        let closed = screenshot::capture(&window);
+        open(true);
+        let shown = screenshot::capture(&window);
+        open(false);
+        assert!(
+            closed != shown,
+            "{name} shows in a {width} × {height} window"
+        );
+        found.extend(
+            shadow_on_the_bars(&closed, &shown, frame, bars)
+                .into_iter()
+                .map(|bar| format!("{name} at {width} × {height}: {bar}")),
+        );
+    }
+    found
+}
+
+#[test]
+fn req_a11_floating_surfaces_cast_no_shadow_on_the_bars() {
+    // Slint 1.19's software renderer draws the shadows the floating cards, the Exams drawer and
+    // a run's notice declare. Each screen draws its top bar and status bar before its cards, so
+    // the shadows darkened both bars and the nav rail until the cards were clipped to the band
+    // between the bars: opening one leaves the bars as they were.
+    let found = shadows_on_the_bars(screenshot::WIDTH, screenshot::HEIGHT);
+    assert!(
+        found.is_empty(),
+        "shadows on the bars:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn req_a11_floating_surfaces_cast_no_shadow_on_the_bars_of_the_smallest_window() {
+    // below 1420 px the drawer floats over the dashboard: another drawer, in the same clip
+    let found = shadows_on_the_bars(screenshot::MIN_WIDTH, screenshot::MIN_HEIGHT);
+    assert!(
+        found.is_empty(),
+        "shadows on the bars:\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn req_a11_outcomes_columns_hold_their_widest_texts() {
+    // The B1 table's PLO header carries the Arabic subtitle رمز مخرج البرنامج, 76.1 px wide in
+    // IBM Plex Sans Arabic at 12 px. A 96 px column left its text 72 px, so it was elided in
+    // the middle of a word; the column is 12 px wider now and the target column gave them up.
+    // Each text box holds its column's widest text (measured in the app's fonts): the subtitle,
+    // and the demo's target "70 % of students ≥ 60 %" (133 px), on one line.
+    let h = harness();
+    let ui = &h.ui;
+    h.shell.navigate(Page::Outcomes);
+    for (text, natural) in [
+        ("رمز مخرج البرنامج", 76.1_f32),
+        ("70 % of students ≥ 60 %", 133.0),
+    ] {
+        let boxes = by_label(ui, text);
+        assert!(!boxes.is_empty(), "{text} shows");
+        for b in boxes {
+            let width = b.size().width;
+            assert!(
+                width >= natural.ceil(),
+                "{text}: a {width} px box for {natural} px of text"
+            );
+        }
+    }
+}
+
+#[test]
+fn req_a11_the_parallel_run_list_ends_in_a_fade() {
+    // The parallel run's Identity card ends its list wherever the card's height runs out, often
+    // inside an entry: at 1280 × 800 a cut-off heading showed as a 2 px strip. The list's last
+    // 16 px fade into the card, the lowest 4 wholly, and its entries keep out of the scroll bar's
+    // lane, where the fade stops, so wherever it is scrolled no line shows in its last rows; its
+    // bottom padding lets the last entry scroll clear of the fade.
+    use shell_slint::screenshot::{MIN_HEIGHT, MIN_WIDTH};
+    use shell_slint::ui::{CmpLine, RemarkVM, Tone};
+    use slint::{ModelRc, VecModel};
+    let window = screenshot::install_platform().expect("headless platform");
+    window.set_size(slint::PhysicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+    let ui = AppWindow::new().expect("window");
+    ui.global::<Theme>().set_reduce_motion(true);
+    let demo = Rc::new(RefCell::new(DemoBackend::new()));
+    let dynamic: Rc<RefCell<dyn Backend>> = demo.clone();
+    let shell = Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    shell.navigate(Page::Results);
+    // the demo compares with no Remark export: the view gets the lines a comparison writes
+    let line = |i: usize| CmpLine {
+        title: format!("booklet {i:04} with no row in Remark").into(),
+        detail: format!(
+            "Booklet {i:04} (scan-{i:03}.jpg page 1) · ours •••••••{i:03} · Remark no row - no \
+             Remark row with this ID, and none whose answers match"
+        )
+        .into(),
+        tone: Tone::Warning,
+    };
+    let rm = ui.global::<RemarkVM>();
+    rm.set_identity(ModelRc::new(VecModel::from(
+        (1..=12).map(line).collect::<Vec<_>>(),
+    )));
+    rm.set_cmp_key_sheets(ModelRc::new(VecModel::from(vec![line(13)])));
+    rm.set_cmp_open(true);
+    screenshot::capture(&window);
+    let entries = || {
+        ElementQuery::from_root(&ui)
+            .match_descendants()
+            .find_all()
+            .into_iter()
+            .filter(|e| {
+                e.accessible_label().is_some_and(|l| {
+                    ["Identity difference: ", "Total: ", "Key sheets: "]
+                        .iter()
+                        .any(|k| l.starts_with(k))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = || entries()[0].absolute_position().y;
+    // the list: the innermost scroll view that holds the first entry
+    let top = entries()[0].absolute_position();
+    let list = ElementHandle::find_by_element_type_name(&ui, "ScrollView")
+        .filter(|e| {
+            let (p, s) = (e.absolute_position(), e.size());
+            (p.x..p.x + s.width).contains(&(top.x + 1.0))
+                && (p.y..p.y + s.height).contains(&(top.y + 1.0))
+        })
+        .min_by(|a, b| a.size().height.total_cmp(&b.size().height))
+        .expect("the parallel run's list");
+    let (p, s) = (list.absolute_position(), list.size());
+    let bottom = p.y + s.height;
+    let wheel = |dy: f32| {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new(p.x + s.width / 2.0, p.y + s.height / 2.0),
+            delta_x: 0.0,
+            delta_y: dy,
+        })
+    };
+    // a pixel at a time through more than one entry: the list's lowest 3 rows keep the card's
+    // colour across the list's whole width, the scroll bar's lane too; the colour is taken in
+    // the card's 16 px inset below the list
+    let w = MIN_WIDTH as usize;
+    let (x0, x1) = (p.x.ceil() as usize, (p.x + s.width).floor() as usize);
+    let rows = bottom.floor() as usize - 3..bottom.floor() as usize;
+    let inset = (bottom + 8.0) as usize * w + (p.x + s.width / 2.0) as usize;
+    let surface = ui.global::<Theme>().get_surface();
+    let start = first();
+    let mut shown = Vec::new();
+    for step in 0..48 {
+        let px = screenshot::capture(&window);
+        let card = px[inset];
+        assert_eq!(
+            (card.r, card.g, card.b),
+            (surface.red(), surface.green(), surface.blue()),
+            "the card's inset below the list is the card's colour"
+        );
+        let ink = rows
+            .clone()
+            .flat_map(|y| (x0..x1).map(move |x| y * w + x))
+            .filter(|&i| px[i] != card)
+            .count();
+        if ink > 0 {
+            shown.push(format!("scrolled {step} px: {ink} px"));
+        }
+        wheel(-1.0);
+    }
+    screenshot::capture(&window);
+    assert_eq!(start - first(), 48.0, "the list scrolls a pixel at a time");
+    assert!(
+        shown.is_empty(),
+        "a line shows in the list's last rows:\n{}",
+        shown.join("\n")
+    );
+    // at its end, the last entry ends above the fade
+    for _ in 0..60 {
+        wheel(-40.0);
+    }
+    screenshot::capture(&window);
+    let end = entries()
+        .iter()
+        .map(|e| e.absolute_position().y + e.size().height)
+        .fold(f32::MIN, f32::max);
+    assert!(
+        end <= bottom - 16.0 + 0.5,
+        "the last entry ends at {end}, in the fade above {bottom}"
+    );
 }

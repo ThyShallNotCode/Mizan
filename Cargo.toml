@@ -23,7 +23,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/thyshallnotcode/omr-correction-"
 publish = false
@@ -99,12 +99,12 @@ clap = { version = "4.6.7", features = ["derive"] }
 # gui
 # `raw-window-handle-06`: the main window's handle, so the native file dialogs (rfd) open as its
 # children. A stable feature (not `unstable-*`).
-slint = { version = "1.18.1", features = ["raw-window-handle-06"] }
+slint = { version = "1.19.1", features = ["raw-window-handle-06"] }
 # Native file and folder dialogs (MIT). No default features: no GTK; on Linux the XDG desktop
 # portal over D-Bus (libdbus loaded at run time, zenity as fallback), with Wayland parenting.
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal", "wayland"] }
-slint-build = "1.18.1"
-i-slint-backend-testing = "=1.18.1"
+slint-build = "1.19.1"
+i-slint-backend-testing = "=1.19.1"
 # testing
 proptest = "1.12.0"
 

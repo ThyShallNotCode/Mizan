@@ -1,6 +1,6 @@
 # Mizan design system
 
-This is the visual and interaction system for the Mizan desktop app (Rust + Slint 1.18). It turns the design concepts in `concepts/` into one set of tokens and component rules. `crates/shell-slint/ui/theme.slint` implements them.
+This is the visual and interaction system for the Mizan desktop app (Rust + Slint 1.19). It turns the design concepts in `concepts/` into one set of tokens and component rules. `crates/shell-slint/ui/theme.slint` implements them.
 
 - **Spec sections served.** §5.2 (ADR-001 shell), §13.3 (review UI), §20.2 (RTL and Arabic), §20.3 (app accessibility), §10.6 (Saudi grade scale), §11.3 (CLO attainment display), §12.1–12.2 (item analysis flags) and Appendix A (severity, exception codes).
 - **Plan of record.** A11 in `docs/IMPLEMENTATION.md` (screens render headlessly; review flow driven through accessible labels).
@@ -23,7 +23,7 @@ This is the visual and interaction system for the Mizan desktop app (Rust + Slin
 | Exams dashboard | AIDesigner `generate_design` (classic, desktop) | `concepts/exams-dashboard.{html,png}` |
 | Results and outcomes | Hand-authored after the AIDesigner credits ran out, already on the final tokens | `concepts/results-outcomes.{html,png}`, `results-outcomes-dark.png` |
 | Scan and recognise (live batch) | Hand-authored, same reason | `concepts/scan-live.{html,png}` |
-| App icon | Four concepts generated with Figma AI (gpt-image), then the chosen direction hand-built as vectors; `examples/brand_icons.rs` renders it with resvg | `assets/icon.svg` (48 px and up), `assets/brand/icon-<n>.svg` (16–40 px), `assets/brand/glyph.svg` (rail logo), `omr-winres/assets/mizan.ico` |
+| App icon | Four concepts generated with Figma AI, then the chosen direction hand-built as vectors; `examples/brand_icons.rs` renders it with resvg | `assets/icon.svg` (48 px and up), `assets/brand/icon-<n>.svg` (16–40 px), `assets/brand/icon-mac-<n>.svg` (macOS, 16 and 32 px), `assets/brand/glyph.svg` (rail logo), `omr-winres/assets/mizan.ico`, `packaging/macos/Mizan.icns` (16 and 32 px at 1x as ARGB, the rest PNG) |
 
 The account had 5 AIDesigner credits. They went as follows:
 - one credit was lost to a client-side 60 s timeout before an editor session existed, so its result could not be retrieved;
@@ -264,7 +264,7 @@ The weights are `weight-regular` 400, `weight-medium` 500 and `weight-semibold` 
 |---|---|
 | Spacing (4 px grid) | `space-2xs` 2 · `space-xs` 4 · `space-sm` 8 · `space-md` 12 · `space-lg` 16 · `space-xl` 24 · `space-2xl` 32 · `space-3xl` 48 |
 | Radii | `radius-xs` 3 (keycaps, tags) · `radius-sm` 4 (bars, swatches) · `radius-md` 6 (buttons, inputs) · `radius-lg` 8 (cards, tiles, option chips) · `radius-xl` 12 (drawers, dialogs) · `radius-full` (pills) |
-| Elevation | `shadow-1`: blur 8, y 2, `#1C243014` / `#00000066` (cards, tiles). `shadow-2`: blur 24, y 8, `#1C24301F` / `#0000008C` (drawers, popovers). Nothing else casts a shadow |
+| Elevation | `shadow-1`: blur 8, y 2, `#1C243014` / `#00000066` (cards, tiles). `shadow-2`: blur 24, y 8, `#1C24301F` / `#0000008C` (drawers, popovers). Nothing else casts a shadow. A drawer, card or bar over a screen is clipped to the band between the top bar and the status bar, right of the nav rail, so its shadow never falls on the bars or the rail. A run's notice is clipped above the status bar and right of the rail, and sits at the window's foot, clear of the top bar. The *Close Mizan?* card sits over a scrim and is not clipped |
 | Layout sizes | `nav-rail-width` 72 · `top-bar-height` 56 · `status-bar-height` 28 · `list-pane-width` 300 · `decision-pane-width` 340 · `drawer-width` 360 · `control-height` 32 / `-lg` 40 · `row-height` 36 / `-compact` 28 · `target-min` 24 (WCAG 2.5.8) · icons 16 / 20 / 24 · `focus-width` 2, `focus-offset` 2 |
 | Motion | `duration-fast` 120 ms (hover, press) · `duration-base` 180 ms (selection, toggles) · `duration-slow` 260 ms (progress, drawers), ease-out |
 
@@ -289,6 +289,11 @@ The weights are `weight-regular` 400, `weight-medium` 500 and `weight-semibold` 
     (the sizes Windows asks for at 100–200 % scaling), embedded in both executables by `omr-winres`;
     Linux gets 256 and 512 px PNGs and a desktop entry (`packaging/linux`).
   - Checked at every size on light (`#F3F3F3`) and dark (`#202020`) taskbars and on `nav-bg`.
+  - macOS gets `packaging/macos/Mizan.icns` (16–1024 px), with the plate on the macOS 11 icon grid
+    (at 1024 px a centred 824 px rounded square, 100 px from each edge): 16 and 32 px are drawn
+    for that grid (`assets/brand/icon-mac-<n>.svg`), 64 px and up place `icon.svg` on it. The 16
+    and 32 px images at 1x are ARGB (`ic04`, `ic05`), because macOS can draw a PNG in those small
+    slots of an app's icon scrambled; the rest are PNG. Not yet checked on a Mac.
 - **UI icons** (`assets/icons/*.svg`, 25 icons).
   - Drawn for this product on a 24 px grid: 1.75 px stroke, round caps and joins, single colour.
   - Applied with `colorize` in Slint.
@@ -342,6 +347,7 @@ The behaviour shared by all components:
 | `SeverityGlyph`, `MarkGlyph` | 10–14 px vector shapes (§7) | — | image role with the severity word |
 | `GirihDivider` | 10 px tiled strip in `border` colour under page titles | — | Hidden |
 | `FocusRing` | 2 px ring, 2 px outside the parent, radius + 4 | `ring-color` defaults to `focus` | — |
+| `TabStop` | A `FocusScope` that fills its parent and draws nothing; one just before and one just after a single-line `TextInput` (in `SearchField`, and in the shell's `TextField` and `EditCell`) | Tab reaches the first stop and Shift+Tab the second; either hands the keyboard to the input with all its text selected, so typing replaces the value on every system (Slint's `TextInput` selects on Tab by itself only on Windows and Linux). A click goes through to what lies under it. While the input has the keyboard both stops stand aside, so Tab and Shift+Tab leave it; a disabled input's stops are skipped with it | No role: the field stays one text-input node |
 
 **Not in `theme.slint` yet.** These belong in the shell, built from these tokens:
 - dropdowns or selects;
@@ -363,6 +369,8 @@ All screens are 1440×900 nominal and work down to 1280×800. The frame is:
 Nav order: **Exams, Setup, Scan, Review, Results, Outcomes, Export**, then Settings at the bottom. `Ctrl+1`…`Ctrl+7` jump between them; these chords do not collide with review keys (§13.3).
 
 The built shell has no Export screen: exports are written when a run ends and from Results' **Export…** bar, so `Ctrl+1`…`Ctrl+6` reach Exams to Outcomes. Screenshots of every built screen, rendered headless from synthetic data, are in `screens/` (demo data) and `screens/real/` (synthetic exams graded through the core), light, dark and 1280×800.
+
+**Keys on a Mac.** This section writes keys as Windows and Linux show them. On a Mac, where Slint reports the Command key as Ctrl, the window writes the modifiers of every shortcut as Apple does, as symbols in Apple's order with nothing between them (`⌘4`, `⇧Enter`, and `⌘,` for Settings). The shell writes each one for the system it runs on (`platform::shortcut`): the markup's through the `Shortcuts` global, Review's decision chips through their view-model. No shortcut uses Alt or Meta, and these keys do nothing with either held: Review's keys, the window's shortcuts and screen chords, the Exams table's keys and a letter typed into a Setup key cell. On a Mac, Meta is the Control key, so Control+D never chooses answer D. Space and Return on a focused control, Escape in an open card or bar, and Delete or Backspace in a key cell still act with them held.
 
 **Completion notice** (on every screen; `screens/real/scan-notice-light.png`). When a background run ends (a new exam graded, scans added, a roster given), a `surface-raised` card with `shadow-2` and `radius-lg` sits 12 px above the `StatusBar`, across the content column (24 px in from each side), in room every screen gives up for it while it shows (`App.notice-room`), so it never lies over a control, the New-exam card's Grade exam included. A 4 px bar at its start carries the tone (success; warning when a key is inferred or waits for confirmation; info when cancelled), and the words say it too. It shows the title (text-sm/600, "CS 213 Quiz 1 is graded"), one line of what happened and what waits (text-xs, `ink-2`: booklets, items to review, where the exports are, and, once a decision or key change follows, that those exports are older than the exam), the next steps as buttons (the first primary: **Review N items**, **Open results**, **Open exports folder**, **Confirm the key in Setup**, **Replace the key in Setup**, **Edit and grade again**, **Show the Scan log**) and a close `IconButton` "Dismiss the notice" (Escape too; the keyboard goes back to the window). A step that leads to another screen dismisses it, and so do New exam and grading another exam; *Open exports folder* leaves it on show. It is a live region, polite (assertive when the run failed), since it never takes the keyboard.
 
@@ -496,7 +504,7 @@ Codes whose Appendix A severity varies by instance (e.g. MRK-003 INFO/ERROR, REG
   - **No key is ever shown.**
 - **Right pane, 340 px: decision.**
   - Suggestion card (`primary-soft`): the letter at `text-display` in primary, "Engine suggestion", mono "Filled 0.82 · margin 0.51", code `Tag`.
-  - "What is marked?" followed by `OptionChip` A–E (suggested = gold underline; current choice = filled). Chip labels follow the template's label set (A–E, 1–n or أ ب ج د …, §6.5, §20.2); keys bind to physical key positions and also accept typed Arabic option letters (§13.3; physical-key events in Slint are unverified, ADR-001 S4).
+  - "What is marked?" followed by `OptionChip` A–E (suggested = gold underline; current choice = filled). Chip labels follow the template's label set (A–E, 1–n or أ ب ج د …, §6.5, §20.2); keys bind to physical key positions and also accept typed Arabic answer letters (§13.3; physical-key events in Slint are unverified, ADR-001 S4).
   - The special chips Blank (Backspace), Multi (`Ctrl+M`) and Unreadable (`Ctrl+U`).
   - Large primary **Accept suggestion** (`Enter`), then secondary **Apply to group · 40** (`Shift+Enter`, disabled with the reason when §13.2 conditions fail).
   - Ghost rows: Defer (`Ctrl+D`), Escalate to instructor (`Ctrl+E`), Add to rescan list (`Ctrl+R`).
@@ -540,7 +548,7 @@ Two columns of `Card`s.
 - **Left.**
   - **Appearance**: Theme (segments Light · Dark, also the top bars' toggle) and Reduce motion.
   - **Review**: "Your name in the audit trail" (a text field with **Save**; Enter saves too; the status bar says why a name is refused), recorded on every decision from then on; while the field differs from the name recorded, the line under it says it is not saved yet, and Settings shown again shows the name recorded; Single-key shortcuts; Show blank-bubble overlays.
-  - **About**: Engine (mono), Exams folder, **Change…** (the folder dialog) and **Show folder** (*Show in Explorer* on Windows), and the data note.
+  - **About**: Engine (mono), Exams folder, **Change…** (the folder dialog) and the file manager's button (**Show in Explorer** on Windows, **Show in Finder** on a Mac, **Show folder** on Linux), and the data note.
 - **Right.**
   - **Grading**: Write exports after grading (on by default).
   - **Review keymap**: every key with its keycaps and what it does.
@@ -568,7 +576,7 @@ Every setting is kept for the next start.
 
 ## 11. Verification performed
 
-1. **`theme.slint` compiles** with Slint 1.18.1 (slint-build) and renders through the software renderer. `docs/design/slint/harness` is a stand-alone crate outside the workspace. It compiles `docs/design/slint/gallery.slint`, which imports the theme by relative path, and writes `renders/slint-review-{light,dark}.png` and `renders/slint-components-{light,dark}.png` at 1440×900. Every exported component is used in the gallery. To reproduce:
+1. **`theme.slint` compiles** with Slint 1.18.1 (slint-build) and renders through the software renderer. `docs/design/slint/harness` is a stand-alone crate outside the workspace. It compiles `docs/design/slint/gallery.slint`, which imports the theme by relative path, and writes `renders/slint-review-{light,dark}.png` and `renders/slint-components-{light,dark}.png` at 1440×900. Every exported component is used in the gallery (`TabStop` only inside `SearchField`). This harness and the check in item 5 pin Slint 1.18.1. Both were run again on Windows on 2026-12-02, after `TabStop` was added to `theme.slint`: the check passes, and the harness draws the theme from before and after that change to byte-identical images. Those images differ from the committed renders, which were left as they are, because the difference does not come from the change. The app itself, which compiles the same `theme.slint`, now builds and passes its tests with Slint 1.19.1 (on Windows, 2026-12-02). To reproduce the renders:
 
    ```sh
    cd docs/design/slint/harness
@@ -591,9 +599,9 @@ Every setting is kept for the next start.
 - **No `parent` in a component root.** A component's root bindings cannot use `parent`. That is why `FocusRing` fills its parent and draws an inner rectangle.
 - **SVG assets** need Slint's SVG support. The default `slint` features have it. With `EmbedForSoftwareRenderer`, they are rasterised at build time.
 - **`accessible-role` must be a constant.** A binding such as `header ? none : list-item` compiles only while every instance sets the condition to a literal, and breaks as soon as one binds it. `TableRow` therefore always has role `list-item` (header rows are never selectable).
-- **Headless A11 tests.** The `ElementHandle` API needs the compiler's debug info: `CompilerConfiguration::with_debug_info(true)` in `build.rs` (or `SLINT_EMIT_DEBUG_INFO=1`). Use `i-slint-backend-testing = "=1.18.1"` **without** the `internal` feature: with it, the crates.io package fails to build (it `include_bytes!`s test fonts from Slint's repository). An item can be reported once per element of its inheritance chain by `ElementQuery::find_all`; compare by label or type, not by count.
-- **`forbid(unsafe_code)` conflicts with Slint codegen.** Slint 1.18.1 generated code expands `ItemTreeVTable_static!`, which carries `#[allow(unsafe_code)]`. Under a crate-level `#![forbid(unsafe_code)]`, rustc rejects it with E0453. The render harness hit this and therefore omits `forbid`.
-  - **Resolved in the shell:** `crates/shell-slint/src/main.rs` now uses the audited R6 exception (crate-level `#![deny(unsafe_code)]`, generated code only under `#[allow(unsafe_code)] mod ui { slint::include_modules!(); }`), and `cargo check -p shell-slint` passes.
+- **Headless A11 tests.** The `ElementHandle` API needs the compiler's debug info: `CompilerConfiguration::with_debug_info(true)` in `build.rs` (or `SLINT_EMIT_DEBUG_INFO=1`). Use `i-slint-backend-testing = "=1.19.1"` **without** the `internal` feature: with it, the crates.io package fails to build (it `include_bytes!`s test fonts from Slint's repository). An item can be reported once per element of its inheritance chain by `ElementQuery::find_all`; compare by label or type, not by count.
+- **`forbid(unsafe_code)` conflicts with Slint codegen.** Slint 1.19.1 generated code expands `ItemTreeVTable_static!`, which carries `#[allow(unsafe_code)]`. Under a crate-level `#![forbid(unsafe_code)]`, rustc rejects it with E0453. The render harness hit this with Slint 1.18.1 and therefore omits `forbid`.
+  - **Resolved in the shell:** `crates/shell-slint/src/lib.rs` uses the audited R6 exception (crate-level `#![deny(unsafe_code)]`, generated code only under `#[allow(unsafe_code)] mod generated { slint::include_modules!(); }`, re-exported as `ui`), and `cargo check -p shell-slint` passes. `main.rs` holds no generated code and keeps `#![forbid(unsafe_code)]`.
 
 ---
 

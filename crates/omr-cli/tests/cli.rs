@@ -564,3 +564,36 @@ fn own_form_first_use_with_default_flags() {
     assert_eq!(e.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&e.stderr).contains("ID grid has 10 digits"));
 }
+
+/// Without a private key folder (no `OMR_KEY_DIR`, and the variable the user's data folder comes
+/// from not set) a bare spec is refused before anything is written: the refusal names that
+/// variable, `APPDATA` on Windows and `HOME` elsewhere (a Mac included), and says to pass
+/// `--key-out`.
+#[test]
+fn render_without_a_key_folder_names_the_missing_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let bare = d.join("spec.json");
+    std::fs::write(
+        &bare,
+        serde_json::to_vec(&json!({"template": spec()})).unwrap(),
+    )
+    .unwrap();
+    let pdf = d.join("sheets.pdf");
+    let o = Command::new(env!("CARGO_BIN_EXE_omr"))
+        .args(["sheet", "render", "--spec", p(&bare), "--out", p(&pdf)])
+        .env_remove("OMR_KEY_DIR")
+        .env_remove("APPDATA")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("HOME")
+        .output()
+        .expect("run omr");
+    assert_eq!(o.status.code(), Some(2));
+    let msg = String::from_utf8_lossy(&o.stderr);
+    let var = if cfg!(windows) { "APPDATA" } else { "HOME" };
+    assert!(
+        msg.contains(&format!("({var} is not set)")) && msg.contains("--key-out"),
+        "{msg}"
+    );
+    assert!(!pdf.exists());
+}

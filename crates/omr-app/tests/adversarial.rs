@@ -3,6 +3,9 @@
 //! its Appendix A code, never a panic and never a silent wrong score:
 //! - broken files: zero-byte, truncated, encrypted, mislabelled (CAP-001, each naming its file
 //!   and what to do); a multi-page TIFF gives every sheet, a damaged one the rest as CAP-001;
+//! - the `._` companions a Mac writes beside the scans it copies into a folder, and the trash
+//!   and system folders of a USB stick (`.Trashes`, `$RECYCLE.BIN`, `.AppleDouble`), are no
+//!   input: left out unread, nothing held or queued;
 //! - pages turned 90/180/270° (image files and PDF `/Rotate`) read upright; mirrored ones and
 //!   pages that are not this exam's sheet, or of a form it does not declare, or cannot be read
 //!   are held (REG-001/REG-003/IDN-002);
@@ -312,6 +315,63 @@ fn broken_files_are_cap001_naming_the_file_and_the_fix() {
     assert_eq!(p.queue(Some(Lane::Capture)).len(), cases.len());
     assert!(p.session.release_blocked().is_some());
     p.store().unwrap().verify().unwrap();
+}
+
+/// Scans copied by a Mac to a USB stick or a network share come with a `._` companion beside
+/// each file and folder: a few bytes of Mac metadata whose names end like the scans'. They are
+/// no input: only the scans are read and graded, and nothing is held or queued for them.
+#[test]
+fn the_companions_a_mac_writes_beside_copied_scans_are_left_out() {
+    // the start of an AppleDouble header: magic number, version, filler
+    let companion: &[u8] = b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ";
+    let dir = tempfile::tempdir().unwrap();
+    let scans = dir.path().join("scans");
+    let scan = pdf(&[PdfImage::jpeg(&page(1), 200.0)]);
+    write(&scans, "a-s01.pdf", &scan);
+    write(&scans, "._a-s01.pdf", companion);
+    write(&scans, "._day2", companion);
+    write(&scans.join("day2"), "a-s02.png", &png(&page(2)));
+    write(&scans.join("day2"), "._a-s02.png", companion);
+    let p = grade(&definition(), &[scans], &dir.path().join("out"), 2);
+    let mut read: Vec<&str> = p.session.sources.iter().map(|s| s.name.as_str()).collect();
+    read.sort_unstable();
+    assert_eq!(read, ["a-s01.pdf", "a-s02.png"]);
+    assert_eq!(p.session.pages.len(), 2);
+    assert_eq!(p.session.booklets.len(), 2);
+    check_scores(&p);
+    assert!(p.queue(Some(Lane::Capture)).is_empty());
+    assert!(p.session.release_blocked().is_none());
+}
+
+/// The root of a USB stick holds the folders a system keeps there. A Mac moves a deleted file to
+/// `.Trashes/<uid>/` under its own name (readable on a FAT or exFAT stick, unlike on a Mac's own
+/// disks); Windows moves it to `$RECYCLE.BIN\<SID>\` as a `$R` copy beside a `$I` record of a few
+/// bytes; a network share keeps Mac metadata in `.AppleDouble/` under each file's name. Grading
+/// the stick's root reads only the scan: a deleted sheet is never graded, a deleted copy never
+/// taken for the original (CAP-011), and nothing is held or queued.
+#[test]
+fn the_trash_and_system_folders_of_a_stick_are_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let stick = dir.path().join("stick");
+    let scan = pdf(&[PdfImage::jpeg(&page(1), 200.0)]);
+    write(&stick, "a-s01.pdf", &scan);
+    let trash = stick.join(".Trashes").join("501");
+    write(&trash, "a-s01.pdf", &scan);
+    write(&trash, "a-s02.png", &png(&page(2)));
+    // the start of a `$I` record: its version
+    let bin = stick.join("$RECYCLE.BIN").join("S-1-5-21-1");
+    write(&bin, "$I1A2B3C.pdf", b"\x02\0\0\0\0\0\0\0");
+    // the start of an AppleDouble header: magic number, version, filler
+    let header = b"\x00\x05\x16\x07\x00\x02\x00\x00Mac OS X        ";
+    write(&stick.join(".AppleDouble"), "a-s01.pdf", header);
+    let p = grade(&definition(), &[stick], &dir.path().join("out"), 2);
+    let read: Vec<&str> = p.session.sources.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(read, ["a-s01.pdf"]);
+    assert_eq!(p.session.pages.len(), 1);
+    assert_eq!(p.session.booklets.len(), 1);
+    check_scores(&p);
+    assert!(p.queue(Some(Lane::Capture)).is_empty());
+    assert!(p.session.release_blocked().is_none());
 }
 
 #[test]

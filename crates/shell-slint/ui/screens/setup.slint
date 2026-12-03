@@ -55,8 +55,10 @@ component KeyCell inherits Rectangle {
                 root.set("");
                 return accept;
             }
-            // Shift, the arrows and Escape go on to the screen: Rust tells typed text apart
-            if (!event.modifiers.control && !event.modifiers.alt && event.text.character-count == 1 && event.text != Key.Tab) {
+            // Shift, the arrows and Escape go on to the screen: Rust tells typed text apart.
+            // A key letter may carry Shift only: one pressed with Ctrl, Alt or Meta (on a Mac
+            // the Control key) goes on as well
+            if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta && event.text.character-count == 1 && event.text != Key.Tab) {
                 return root.set(event.text) ? accept : reject;
             }
             return reject;

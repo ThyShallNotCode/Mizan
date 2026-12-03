@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>Mizan</title>
+  <!-- macOS 32 px (also 16 pt at 2x): the plate on the macOS 11 icon grid, 26 px with a 3 px
+       transparent margin, drawn on the pixel grid (no lattice or shadow) for a crisp small icon.
+       64 px and up put ../icon.svg on the same grid. -->
+  <defs>
+    <linearGradient id="bgMac32" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#14735F"/>
+      <stop offset="1" stop-color="#0C463F"/>
+    </linearGradient>
+    <radialGradient id="glowMac32" cx="0.3" cy="0.12" r="0.75">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="goldMac32" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#EDC979"/>
+      <stop offset="1" stop-color="#C38F3A"/>
+    </linearGradient>
+    <radialGradient id="panMac32" cx="0.36" cy="0.3" r="0.8">
+      <stop offset="0" stop-color="#F6DA97"/>
+      <stop offset="0.55" stop-color="#EDC979"/>
+      <stop offset="1" stop-color="#C38F3A"/>
+    </radialGradient>
+  </defs>
+  <rect x="3" y="3" width="26" height="26" rx="6.0" fill="url(#bgMac32)"/>
+  <rect x="3" y="3" width="26" height="26" rx="6.0" fill="url(#glowMac32)"/>
+  <rect x="3.5" y="3.5" width="25" height="25" rx="5.5" fill="none" stroke="#2A8A7C" stroke-width="1"/>
+  <rect x="6.0" y="11.0" width="20.0" height="2" rx="1.0" fill="url(#goldMac32)"/>
+  <rect x="15.0" y="11.0" width="2" height="12.0" fill="url(#goldMac32)"/>
+  <rect x="11.0" y="23.0" width="10.0" height="3.0" rx="1.5" fill="url(#goldMac32)"/>
+  <rect x="9.0" y="13.0" width="1" height="1.5" fill="url(#goldMac32)"/>
+  <rect x="22.0" y="13.0" width="1" height="1.5" fill="url(#goldMac32)"/>
+  <circle cx="9.5" cy="18.0" r="4.0" fill="url(#panMac32)"/>
+  <circle cx="22.5" cy="18.0" r="4.0" fill="url(#panMac32)"/>
+  <path d="M16.00,8.00 L17.17,9.17 L18.83,9.17 L18.83,10.83 L20.00,12.00 L18.83,13.17 L18.83,14.83 L17.17,14.83 L16.00,16.00 L14.83,14.83 L13.17,14.83 L13.17,13.17 L12.00,12.00 L13.17,10.83 L13.17,9.17 L14.83,9.17 Z" fill="url(#goldMac32)"/>
+</svg>

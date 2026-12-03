@@ -1,6 +1,6 @@
 # shell-slint: the Mizan desktop shell
 
-Rust + Slint 1.18.1 (spec §5.2, ADR-001). The shell renders and binds; it decides nothing. Every
+Rust + Slint 1.19.1 (spec §5.2, ADR-001). The shell renders and binds; it decides nothing. Every
 value on screen comes from a `Backend` as plain-Rust view-models, and every user decision goes
 back as a typed call. `AppBackend` implements the trait over `omr-app` (real projects, real
 grading); `DemoBackend` serves synthetic data for design work.
@@ -36,7 +36,13 @@ new folder named after the course and title below `--workspace` (or the current 
 `--operator` names the reviewer in the audit events (default: the name saved in Settings, else
 `$USER`, else `USERNAME`), validated by `omr_app::app::operator_principal`. Every failure prints what
 to do (R10), a launch without a display included (run from a desktop session, or use
-`--screenshot`).
+`--screenshot`). Where nobody would read it there, a failure to start is also shown in a window
+(`tell`, `ErrorWindow`; the system's message box when no window of the app can open): always in a
+Windows release build, which has no console, and in a Mac release build whose stderr is not a
+terminal (started from Finder, the Dock or Launchpad). Debug builds, Linux builds and a Mac
+release build started from a terminal print it only. On a Mac, the process serial number
+(`-psn_…`) that Finder, the Dock or Launchpad can add is passed over; elsewhere it is an unknown
+argument.
 
 **First use** (CR-04). Without a source the app opens the workspace used last time (remembered
 in the preferences, `<key dir>/desktop.json`, owner-only), else `~/OMR Exams`, created
@@ -130,7 +136,8 @@ review-override (an answer that overrides the suggestion, waiting for its reason
 results-export (the Exports bar), outcomes, settings, exams-new (the New-exam card as it
 opens), and, when the workspace holds an exam graded with key sheets, setup-keysheet (its key
 summary to confirm) and scan-keysheet (its batch, the key sheets listed as such). With `--remark
-<workbooks or their folder>`: the Remark migration, exams-remark (the New-exam card's import for
+<workbooks or their folder>` (a folder's `.xlsx` files, without the `._` files a Mac writes beside
+them): the Remark migration, exams-remark (the New-exam card's import for
 review) and results-remark (the parallel run) of the default exam, and setup-remark (Setup's
 import, of `--remark-setup` when given, shown for the first exam it applies to). With
 `--new-exam <scans folder>` (`key.csv`, `roster.csv` and `clo.csv` beside it; the example writes
@@ -166,18 +173,21 @@ asserts it.
 | `src/demo.rs` | `DemoBackend`: two fully modelled exams (IAU legacy `iau-ccsit-v1`, 2 versions × 29 questions; a generated 40 × 4 sheet with 4 forms) and six summary-only exams |
 | `src/crops.rs` | Synthetic scans drawn with `tiny-skia` for the demo: answer rows, ID grids, page thumbnails |
 | `src/keymap.rs` | Review and global keys, mapped to physical positions (Arabic 101 layout, abjad letters, Arabic-Indic digits) |
+| `src/platform.rs` | What the window words as its system does: the keys of a shortcut ("Ctrl+D"; "⌘D" on a Mac) and the file manager's name ("Show in Finder" on a Mac) |
 | `src/bind.rs` | `Shell`: fills the Slint globals from the backend, handles every callback |
 | `src/words.rs` | `window_words`: the core's texts in this window's words (its controls, not the command line); `technical`, what the window never shows |
 | `src/screenshot.rs` | Headless platform, capture and PNG encoding; the demo and real shot lists |
 | `src/main.rs` | `omr-desktop`: flags, definition files, the grading worker thread (R4: binaries may) |
 | `ui/theme.slint` | Design tokens and components (DESIGN.md) |
-| `ui/state.slint` | View-model globals (`App`, `ExamsVM`, `SetupVM`, `ScanVM`, `ReviewVM`, `ResultsVM`, `OutcomesVM`) |
+| `ui/state.slint` | View-model globals (`App`, `Shortcuts`, `ExamsVM`, `SetupVM`, `ScanVM`, `ReviewVM`, `ResultsVM`, `OutcomesVM`) |
 | `ui/widgets.slint` | Shell widgets: switch, segments, editable cells, scan paper, fill bars, queue rows |
 | `ui/screens/*.slint` | One file per screen |
 | `tests/req_a11.rs` | A11 acceptance tests on the demo backend |
 | `tests/req_a11_real.rs` | A11 acceptance tests on the real core (synthetic exam) |
 | `tests/support/` | Shared label-driving helpers; `synthetic_exam.rs`, the synthetic IAU exam |
+| `tests/brand_icons.rs` | Runs the checks in `examples/brand_icons.rs`: the `.icns` layout, the macOS icon grid, and that the committed `packaging/macos/Mizan.icns` is what the example draws |
 | `examples/synthetic_exam.rs` | Writes the synthetic workspace the real screenshots use |
+| `examples/brand_icons.rs` | Draws the app icon files from their SVG sources: the Windows `mizan.ico` of `omr-winres`, the Linux `ui/assets/brand/mizan-256.png` and `mizan-512.png`, and the macOS `packaging/macos/Mizan.icns` (from the repository root). The `.icns` puts every image on the macOS 11 icon grid: 16 and 32 px drawn from `ui/assets/brand/icon-mac-16.svg` and `icon-mac-32.svg`, 64 px and up from `icon.svg`; `ic04` and `ic05` (16 and 32 px at 1x) hold ARGB, the other entries PNG. Run it after changing the artwork: `cargo run -p shell-slint --example brand_icons` |
 
 ## The real backend (`AppBackend`)
 
@@ -509,16 +519,30 @@ real export.
 | `screenshots_of_an_empty_folder_show_its_empty_state` | an empty exams folder has one shot, exams-empty, with New exam…, Open another folder… and the Remark import |
 | `the_proposed_report_folder_reads_a_tilde` | the parallel run's proposed report folder below the home folder reads `~/…` and is read back as the same folder (`bind::home_path`) |
 | `settings_keymap_lists_the_folder_keys` | the Settings keymap lists Ctrl+O and F5 where an exams folder can be opened |
+| `reveal_never_receives_a_file_path` | only folders reach the file manager: the exams folder from Settings, never a file, and nothing for an exam still being graded; Settings' button names the file manager, Explorer on Windows and Finder on a Mac (a Mac's words checked on every system) |
 | `req_a11_demo_data_is_marked_on_every_screen` (demo file) | the DEMO DATA mark on every screen, release refused on demo data, and New exam saying how to open real exams (in words, no command line) |
 | `the_demo_says_everything_in_plain_words` (`req_plain_words.rs`) | every screen (opened from the rail) and Review lane of the demo, its own buttons (New exam, Rescan pull list, the queue filter) and its refusals name no section, decision id, command line, flag or crate (`words::technical`), and each refusal says to start Mizan again (the demo opens no exams folder); the status line names Mizan |
 | `an_inferred_key_is_said_in_plain_words` | an exam graded with an inferred key, every screen and lane: the release reason and the Setup findings name *Replace key…*, not the command line |
 | `a_key_from_key_sheets_is_said_in_plain_words` | an exam held for its key sheets: the Setup findings and the other versions' keys say *Key from answer sheets* in Setup; with the grid shown, a key cell clicked and typed into is refused there, without the typing hint, and a batch of scans is refused at once, in words |
-| `a_key_cell_refusal_says_what_the_cell_takes` | a letter the exam does not use and an AND key typed into a key cell: the refusal says what the cell takes and points two accepted answers to *Replace key…*, never the core's key-file remedy |
+| `a_key_cell_refusal_says_what_the_cell_takes` | a letter the exam does not use and an AND key typed into a key cell: the refusal says what the cell takes, "Type an answer letter", and points two accepted answers to *Replace key…*, never the core's key-file remedy; it never says "option letter" or "option key", which a Mac user reads as the Option key (⌥) |
 | `keeping_a_probable_mis_key_asks_for_a_reason_and_a_note` | a confident mis-key (SCO-001): every reason to keep the key needs a note, as the core requires; in the window the item asks "Why keep the key?", *Choose a reason* waits for a reason, Enter asks for one and then for the note, and *Acknowledge* keeps the key with both; its detail names the decisions in words |
 | `a_per_version_mapping_cell_is_refused_in_plain_words` | CLO mappings that differ between versions: a weight typed into a grid cell and a note given in the cell editor are refused naming *Replace CLOs*, and nothing changes |
 | `the_markup_says_everything_in_plain_words` | every string in `ui/**/*.slint` is free of sections, decision ids, command lines and crates |
+| `the_markup_writes_no_modifier_key_itself` | no string in `ui/**/*.slint` writes a modifier key in any system's notation (Ctrl, Shift+, Shift-, Alt+, Cmd, Command, Win+, Super+, ⌘, ⇧, ⌥, ⌃): every shortcut a screen names, keycaps no screen reader reads included, comes from Rust (the `Shortcuts` global, or the view-model of Review's decision chips) |
+| `the_markup_says_answer_letters_not_option_keys` | no string in `ui/**/*.slint` says "option key" or "option letter", which a Mac user reads as the Option key (⌥): the blind-verify help says "the answer (A–E, 1–5, or the Arabic letter)", Settings' switch "Answer letters" and its keymap "Arabic answer letters" |
+| `a_mac_reads_every_shortcut_in_its_own_notation`, `windows_and_linux_read_ctrl_and_shift_as_before` | the demo in each system's words (`Shell::set_platform`), every shot and Review lane: each control's keys (⌘D, ⇧Enter on a Mac; Ctrl+D, Shift+Enter on Windows and Linux, as before), the undo button, the blind-verify help, Settings' switch and keymap note, the `Shortcuts` global, and no text in another system's notation (Ctrl, Shift+, Alt+, Win+ or Super+ on a Mac; ⌘, ⇧, ⌥ or ⌃ elsewhere) |
+| `the_mac_app_says_why_it_asks_for_files_in_plain_words` | the Mac app's Info.plist template (`packaging/macos/Info.plist.in`), read as text without its comments, on every system: each of the five keys under which macOS finds the reason it shows when it asks whether Mizan may read files in Desktop, Documents or Downloads, on a USB stick or an external disk, or on a network volume is there once, with a reason that is not blank, holds no section sign and is in plain words (`words::technical`); `NSSupportsAutomaticGraphicsSwitching` is there once and true, so a Mac with two graphics chips can keep the one that uses less power; `NSSupportsSuddenTermination` and `NSSupportsAutomaticTermination` (macOS could quit Mizan in the middle of grading), `LSUIElement` and `LSBackgroundOnly` (they hide it from the Dock and the menu bar) appear nowhere outside the comments; `build-app.sh` checks the Info.plist it builds, as text and with `plutil` (`check-info-plist.sh`) |
+| `windows_and_linux_name_each_modifier_and_join_them_with_plus`, `a_mac_writes_apples_symbols_in_apples_order`, `the_folder_button_names_the_file_manager` (`platform.rs` unit tests) | a shortcut's keys on each system (on a Mac, Control ⌃, Option ⌥, Shift ⇧, Command ⌘ in that order, "⌘," for Ctrl+comma); the file manager by its name: Explorer, Finder, or "Show folder" on Linux |
+| `req_a11_a_review_key_pressed_with_meta_does_nothing`, `req_a11_a_letter_pressed_with_meta_never_sets_the_key`, `req_a11_the_exams_table_takes_no_key_pressed_with_meta`, `req_a11_the_window_keys_take_no_key_pressed_with_meta` (demo file); `meta_is_no_part_of_any_binding` (`keymap.rs` unit test) | a key pressed with Meta (on a Mac the Control key) is no command: in Review no answer (a letter, a digit, an Arabic letter, Backspace), move, acceptance or mark (Ctrl+Meta+M and Ctrl+Meta+U), nor an identity decision; in a Setup key cell no key letter (Shift+D still gives D); in the Exams table no move and no drawer; no Escape and no Ctrl+Meta+4; without Meta the same keys work (D chooses D, Ctrl+D defers, Ctrl+4 opens Review) |
+| `req_a11_typing_replaces_a_weight_tabbed_into`, `req_a11_typing_replaces_the_text_of_a_field_tabbed_into` (demo file) | Tab or Shift+Tab into a Setup weight cell, Settings' name field or the Exams search selects its text, so what is typed replaces it (0.5 typed into a weight of 1 saves 0.5); Tab leaves each again (after the name and the search, Space presses the next button and the text stays) |
+| `a_mac_passes_over_the_process_serial_number_it_adds`, `a_mac_release_build_says_why_it_cannot_start_in_a_window`, `the_file_manager_is_named_by_its_full_path`, `a_folder_of_workbooks_leaves_out_the_companions_a_mac_writes` (`main.rs` unit tests) | a Mac passes over the `-psn_…` that Finder can add, wherever it stands (alone, Mizan starts as if given nothing; after `--grade scans`, it is no scan); on Windows and Linux it is an unknown argument, as `-x` is on a Mac; a startup failure is shown in a window by a Windows release build always and by a Mac release build whose stderr is not a terminal, never by debug or Linux builds; the file manager by its full path, `/usr/bin/open` on a Mac and `explorer.exe` in `SystemRoot` on Windows (refused when that is not set), and `xdg-open` on Linux; a folder of Remark workbooks lists its `.xlsx` files without their `._` companions |
 | `req_a11_blind_items_never_show_a_leaked_engine_reading` (demo file) | a backend that sends the engine's reading with blind items: the frame, the sparkline and Enter never show or commit it |
+| `req_a11_a_clock_that_runs_backwards_never_stops_the_window` (demo file) | a platform clock that jumps back two seconds, as on some Apple silicon Macs: the window keeps drawing the same frame until the clock passes its last tick, then draws the next screen (Slint 1.18 panicked at the first frame after the jump) |
 | `req_a11_setup_checks_scroll_to_the_last_finding` (demo file) | at 1280 × 800 Setup's Checks list scrolls (a real wheel) until its last finding is wholly in view: the list measures each wrapped message at its width |
+| `req_a11_floating_surfaces_cast_no_shadow_on_the_bars` (demo file) | drawn by the software renderer at 1440 × 900, each floating surface opened in turn (the Exams drawer; the New-exam, Remark-import, add-scans and export cards; the cancel, release and compare bars; a run's notice) leaves the top bar's lowest rows, the status bar's top rows and the nav rail's edge as they were: its shadow stays in the band between the bars |
+| `req_a11_floating_surfaces_cast_no_shadow_on_the_bars_of_the_smallest_window` (demo file) | the same at 1280 × 800, where the Exams drawer floats over the dashboard |
+| `req_a11_outcomes_columns_hold_their_widest_texts` (demo file) | the Outcomes B1 table's Related PLO subtitle (رمز مخرج البرنامج, 76 px) and the demo's widest target ("70 % of students ≥ 60 %", 133 px) each fit their column's text box, on one line |
+| `req_a11_the_parallel_run_list_ends_in_a_fade` (demo file) | at 1280 × 800 the parallel run's Identity list, 13 synthetic entries scrolled a pixel at a time, keeps its lowest rows the card's colour across its whole width, the scroll bar's lane too, so no cut-off line shows as a strip; scrolled to its end, its last entry ends above the fade |
 | `req_a11.rs` (demo) | the review flow, keyboard paths, labels, layouts and screens on the demo backend |
 
 The review-flow test also checks the item analysis: form A Q12 (the planted mis-key) is flagged
@@ -540,14 +564,32 @@ both themes.
 Single-key shortcuts act only while the review canvas has focus and can be switched off in
 Settings (WCAG 2.1.4). Every keycap shown on a button works: Ctrl+1…6 and Ctrl+, everywhere;
 Ctrl+K, Ctrl+N and Ctrl+O on Exams, and F5 there (whose table is one tab stop: ↑/↓ move, Enter
-opens the drawer, Esc closes it); Ctrl+Space and Ctrl+R on Scan; Ctrl+P on Results. A page change hands focus back
-to the window's key scope (Review focuses its canvas). Slint 1.18 reports produced text, not scan codes, so physical positions
-are recovered from the Arabic (101) layout (ADR-001 S4 remains open for true scan codes).
+opens the drawer, Esc closes it); Ctrl+Space and Ctrl+R on Scan; Ctrl+P on Results. A page change
+hands focus back to the window's key scope (Review focuses its canvas). Slint 1.19 reports
+produced text, not scan codes, so physical positions are recovered from the Arabic (101) layout
+(ADR-001 S4 remains open for true scan codes).
+
+On a Mac, where Slint gives the Command key as Ctrl, the keycaps and texts read as a Mac writes
+them: Apple's symbols in Apple's order (⌃⌥⇧⌘), with nothing between them and the key (`⌘4`,
+`⇧Enter`, and `⌘,` for Settings). Every shortcut the window names is written by
+`platform::shortcut` for the system it runs on: the markup's through the `Shortcuts` global,
+which `Shell` fills, and Review's decision chips through their view-model (`ChipVM.key`). Some
+keycaps may not reach the window there: ⌘Space, which macOS keeps for Spotlight unless that
+shortcut is changed, and the F keys (F5, and F1 and F2 in Review), which a Mac keyboard sends only
+with fn held unless it is set to use its F keys as standard function keys. No binding uses Alt
+(Option on a Mac) or Meta, and a key pressed with either gives no answer, mark or move in Review,
+no move in the Exams table, no letter in Setup's key cells and no shortcut of the window
+(`keymap`); Space and Return on a focused control, Escape in an open card or bar, and Delete or
+Backspace in a key cell still act. Slint's Meta is the Windows key, Super on Linux and, on a Mac,
+the Control key, so there Control+D neither defers nor chooses answer D. On every system, Tab or
+Shift+Tab into a text field (every `TextField`, `SearchField` and `EditCell`) selects its text, so
+what is typed replaces it: a `TabStop` on either side of the input (`theme.slint`) hands it the
+keyboard with its text selected, as Slint's own text input does on Windows and Linux only.
 
 ## Rules
 
 - R1: only this crate depends on Slint. R8: `i-slint-backend-testing` is a dev-dependency
-  (pinned `=1.18.1`, no features).
+  (pinned `=1.19.1`, no features).
 - R6: `#![deny(unsafe_code)]`; the only `allow(unsafe_code)` sits on the private
   `mod generated { slint::include_modules!(); }`, re-exported as `shell_slint::ui`.
 - R4: the library creates no thread, and its only file I/O is writing screenshot PNGs;

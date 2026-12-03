@@ -4,7 +4,7 @@ import {
     Theme, Tone, Severity, Card, StatTile, TopBar, StatusBar, PrimaryButton, SecondaryButton,
     GhostButton, DangerButton, StatusPill, Tag, Gauge, SeverityGlyph, Breadcrumb, FocusRing, Keycap,
 } from "../theme.slint";
-import { App, ScanVM, Thumb } from "../state.slint";
+import { App, Shortcuts, ScanVM, Thumb } from "../state.slint";
 import {
     Icons, ThemeToggle, Centered, StatusText, KVLine, EmptyState, NoExamState, MessageText, PathField,
 } from "../widgets.slint";
@@ -452,7 +452,7 @@ export component ScanScreen inherits Rectangle {
                     SecondaryButton {
                         text: ScanVM.running ? "Pause" : "Resume";
                         icon: ScanVM.running ? Icons.pause : Icons.play;
-                        key-hint: "Ctrl+Space";
+                        key-hint: Shortcuts.ctrl-space;
                         enabled: ScanVM.available && ScanVM.done-frac < 1;
                         clicked => {
                             ScanVM.toggle-pause();
@@ -498,7 +498,7 @@ export component ScanScreen inherits Rectangle {
                 if App.has-exam: Centered {
                     PrimaryButton {
                         text: "Open review · " + ScanVM.review-open;
-                        key-hint: "Ctrl+4";
+                        key-hint: Shortcuts.ctrl-4;
                         clicked => {
                             ScanVM.open-review();
                         }
@@ -785,7 +785,7 @@ export component ScanScreen inherits Rectangle {
                             alignment: start;
                             SecondaryButton {
                                 text: "Rescan pull list";
-                                key-hint: "Ctrl+R";
+                                key-hint: Shortcuts.ctrl-r;
                                 clicked => {
                                     App.request("Rescan pull list");
                                 }
@@ -856,18 +856,26 @@ export component ScanScreen inherits Rectangle {
             }
         }
     }
-    // the bar floats over the screen, so opening it never pushes the status bar out of a
-    // 1280 × 800 window
-    if ScanVM.available && ScanVM.add-open: AddScansBar {
-        x: Theme.space-lg;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: root.width - 2 * Theme.space-lg;
-        height: self.preferred-height;
-    }
-    if ScanVM.can-cancel && ScanVM.cancel-confirm: CancelBar {
-        x: Theme.space-lg;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: root.width - 2 * Theme.space-lg;
-        height: self.preferred-height;
+    // The floating bars lie between the top bar and the status bar, and so do their shadows:
+    // the clip keeps them off the chrome, as if the chrome lay over them.
+    Rectangle {
+        y: Theme.top-bar-height;
+        width: root.width;
+        height: root.height - Theme.top-bar-height - Theme.status-bar-height;
+        clip: true;
+        // the bar floats over the screen, so opening it never pushes the status bar out of a
+        // 1280 × 800 window
+        if ScanVM.available && ScanVM.add-open: AddScansBar {
+            x: Theme.space-lg;
+            y: Theme.space-sm;
+            width: root.width - 2 * Theme.space-lg;
+            height: self.preferred-height;
+        }
+        if ScanVM.can-cancel && ScanVM.cancel-confirm: CancelBar {
+            x: Theme.space-lg;
+            y: Theme.space-sm;
+            width: root.width - 2 * Theme.space-lg;
+            height: self.preferred-height;
+        }
     }
 }

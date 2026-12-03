@@ -272,6 +272,41 @@ export component FocusRing inherits Rectangle {
     }
 }
 
+// A Tab stop of a single-line text input: one goes just before the input and one just after
+// it, in the same parent (a stop fills its parent and draws nothing). Tab reaches the first and
+// Shift+Tab the second, and either hands the keyboard on to the input with all of its text
+// selected, so what is typed next replaces the value on every platform: Slint's text input
+// selects its text by itself on Windows and Linux only, and on a Mac a weight cell that holds
+// 1, tabbed into, took 0.5 as 0.51. A click goes through a stop to what lies under it. While
+// the input has the keyboard its stops stand aside, so Tab and Shift+Tab leave the input.
+export component TabStop inherits FocusScope {
+    // the input has the keyboard
+    in property <bool> input-has-focus;
+    // the input takes the keyboard: Tab skips a disabled input, and its stops with it
+    in property <bool> input-enabled: true;
+    // give the input the keyboard, and with `select` select all of its text
+    callback entered(select: bool);
+    // `input-has-focus` as the window last settled: the input loses the keyboard before Tab
+    // looks for the next stop, and its own stops must still stand aside then
+    property <bool> had-focus;
+    changed input-has-focus => {
+        self.had-focus = self.input-has-focus;
+    }
+    property <bool> by-tab;
+    focus-on-click: false;
+    enabled: root.input-enabled && !root.had-focus;
+    focus-gained(reason) => {
+        self.by-tab = reason == FocusReason.tab-navigation;
+    }
+    // The keyboard is handed on after the key has moved it here, not from inside that move,
+    // which the window ends by tracking this stop as the control that has the keyboard.
+    changed has-focus => {
+        if (self.has-focus) {
+            root.entered(self.by-tab);
+        }
+    }
+}
+
 // Shape-coded severity glyph: info = ring, warn = triangle, error = diamond,
 // blocker = octagon.
 export component SeverityGlyph inherits Rectangle {
@@ -1107,6 +1142,13 @@ export component SearchField inherits Rectangle {
         root.text = v;
         root.edited(v);
     }
+    // the keyboard comes to the text input through one of its Tab stops
+    function tab-in(select: bool) {
+        input.focus();
+        if (select) {
+            input.select-all();
+        }
+    }
     HorizontalLayout {
         padding-left: Theme.space-sm + Theme.space-2xs;
         padding-right: Theme.space-sm;
@@ -1134,6 +1176,12 @@ export component SearchField inherits Rectangle {
                 overflow: elide;
                 accessible-role: AccessibleRole.none;
             }
+            TabStop {
+                input-has-focus: input.has-focus;
+                entered(select) => {
+                    root.tab-in(select);
+                }
+            }
             input := TextInput {
                 text <=> root.text;
                 font-size: Theme.text-sm;
@@ -1147,6 +1195,12 @@ export component SearchField inherits Rectangle {
                 }
                 edited => {
                     root.edited(self.text);
+                }
+            }
+            TabStop {
+                input-has-focus: input.has-focus;
+                entered(select) => {
+                    root.tab-in(select);
                 }
             }
         }

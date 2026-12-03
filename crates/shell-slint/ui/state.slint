@@ -35,8 +35,9 @@ export global App {
     in property <bool> can-browse;
     // the window can show a folder in the system's file manager
     in property <bool> can-reveal;
-    // the file manager's verb on this system ("Show in Explorer" on Windows)
-    in property <string> reveal-label: "Show folder";
+    // the file manager's verb on this system ("Show in Explorer" on Windows, "Show in Finder" on
+    // a Mac; Rust sets it)
+    in property <string> reveal-label;
     // an exams folder is open (Settings shows it, with Change… and the file manager)
     in property <bool> has-workspace;
     // settings: each applies at once and is saved for the next start
@@ -93,8 +94,36 @@ export global App {
     // a path field's Browse… or Folder… button: opens the file dialog of that field
     // ("new-scans", "setup-key", …); what is picked fills the field
     callback browse(string);
-    // global keys (Ctrl+1..6, Ctrl+0/Ctrl+comma, Escape); returns true when handled
-    callback key(string, bool, bool, bool) -> bool;
+    // global keys (Ctrl+1..6, Ctrl+0/Ctrl+comma, Escape): the text, then Ctrl, Shift, Alt and
+    // Meta held; returns true when handled
+    callback key(string, bool, bool, bool, bool) -> bool;
+}
+
+// ------------------------------------------------------------------------------- shortcuts
+
+// The keys of each shortcut the window names, as this system writes them: "Ctrl+D" on Windows
+// and Linux, "⌘D" on a Mac (where Slint gives the Command key as Ctrl). Rust sets every one at
+// startup, in the words of src/platform.rs; each is named after its keys as Windows writes them.
+// No screen writes a modifier key itself.
+export global Shortcuts {
+    // Ctrl alone, as in "Ctrl chords"
+    in property <string> ctrl;
+    in property <string> ctrl-1;
+    in property <string> ctrl-4;
+    in property <string> ctrl-6;
+    in property <string> ctrl-comma;
+    in property <string> ctrl-d;
+    in property <string> ctrl-e;
+    in property <string> ctrl-k;
+    in property <string> ctrl-m;
+    in property <string> ctrl-n;
+    in property <string> ctrl-o;
+    in property <string> ctrl-p;
+    in property <string> ctrl-r;
+    in property <string> ctrl-space;
+    in property <string> ctrl-u;
+    in property <string> ctrl-z;
+    in property <string> shift-enter;
 }
 
 // ------------------------------------------------------------------------------- exams
@@ -861,7 +890,9 @@ export global ReviewVM {
     callback zoom-by(int);
     callback toggle-help();
     callback search(string);
-    callback key(string, bool, bool, bool) -> bool;
+    // a key on the review canvas: the text, then Ctrl, Shift, Alt and Meta held; returns true
+    // when handled
+    callback key(string, bool, bool, bool, bool) -> bool;
 }
 
 // ------------------------------------------------------------------------------- results

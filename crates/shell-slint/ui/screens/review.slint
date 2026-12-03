@@ -7,7 +7,7 @@ import {
     SecondaryButton, GhostButton, IconButton, Chip, StatusPill, Tag, ProgressBar, OptionChip,
     GroupHeader, SeverityGlyph, Keycap, MarkGlyph, FocusRing, Breadcrumb,
 } from "../theme.slint";
-import { App, ReviewVM, Candidate, ContactTile } from "../state.slint";
+import { App, Shortcuts, ReviewVM, Candidate, ContactTile } from "../state.slint";
 import {
     Icons, ThemeToggle, Centered, SectionLabel, StatusText, QueueRow, ScanPaper, FillBar,
     ShortcutRow, AgreeGlyph, EmptyState, NoExamState, MessageText, KVLine, TextField,
@@ -400,7 +400,7 @@ component ItemCanvas inherits Rectangle {
             title: "Blind verify";
             subtitle: "The engine's reading is withheld: no suggestion, fill bars, threshold or overlays.";
             Text {
-                text: "Enter what is marked: an option key (A–E, 1–5, or the Arabic letter), Backspace for blank, Ctrl+M for multiple marks, Ctrl+U for unreadable. Then press Enter.";
+                text: "Enter what is marked: the answer (A–E, 1–5, or the Arabic letter), Backspace for blank, " + Shortcuts.ctrl-m + " for multiple marks, " + Shortcuts.ctrl-u + " for unreadable. Then press Enter.";
                 font-size: Theme.text-sm;
                 color: Theme.ink;
                 wrap: word-wrap;
@@ -926,9 +926,9 @@ component DecisionPane inherits Rectangle {
         }
         if ReviewVM.kind == 0: SecondaryButton {
             text: ReviewVM.group-label;
-            key-hint: "Shift+Enter";
+            key-hint: Shortcuts.shift-enter;
             enabled: ReviewVM.group-enabled;
-            accessible-description: ReviewVM.group-enabled ? "Shift+Enter" : ReviewVM.group-reason;
+            accessible-description: ReviewVM.group-enabled ? Shortcuts.shift-enter : ReviewVM.group-reason;
             clicked => {
                 ReviewVM.apply-group();
                 root.refocus();
@@ -944,7 +944,7 @@ component DecisionPane inherits Rectangle {
             spacing: 0;
             GhostButton {
                 text: "Defer";
-                key-hint: "Ctrl+D";
+                key-hint: Shortcuts.ctrl-d;
                 icon: Icons.defer;
                 clicked => {
                     ReviewVM.defer();
@@ -953,7 +953,7 @@ component DecisionPane inherits Rectangle {
             }
             GhostButton {
                 text: "Escalate to instructor";
-                key-hint: "Ctrl+E";
+                key-hint: Shortcuts.ctrl-e;
                 icon: Icons.escalate;
                 clicked => {
                     ReviewVM.escalate();
@@ -963,7 +963,7 @@ component DecisionPane inherits Rectangle {
             // a sheet can be rescanned; an exam-level notice has none
             if ReviewVM.has-scan: GhostButton {
                 text: "Add to rescan list";
-                key-hint: "Ctrl+R";
+                key-hint: Shortcuts.ctrl-r;
                 icon: Icons.rescan;
                 clicked => {
                     ReviewVM.rescan();
@@ -1025,7 +1025,7 @@ component DecisionPane inherits Rectangle {
                     action: "Roster search";
                 }
                 ShortcutRow {
-                    keys: "Ctrl+Z";
+                    keys: Shortcuts.ctrl-z;
                     action: "Undo";
                 }
             }
@@ -1122,7 +1122,7 @@ export component ReviewScreen inherits VerticalLayout {
             if App.has-exam: Centered {
                 IconButton {
                     icon: Icons.undo;
-                    label: "Undo last decision (Ctrl+Z)";
+                    label: "Undo last decision (" + Shortcuts.ctrl-z + ")";
                     clicked => {
                         ReviewVM.undo();
                         keys.focus();
@@ -1146,7 +1146,7 @@ export component ReviewScreen inherits VerticalLayout {
         vertical-stretch: 1;
         accessible-role: AccessibleRole.none;
         key-pressed(event) => {
-            if (ReviewVM.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt)) {
+            if (ReviewVM.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt, event.modifiers.meta)) {
                 return accept;
             }
             return reject;

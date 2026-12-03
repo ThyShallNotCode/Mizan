@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+use shell_slint::platform::{self, Modifier, Platform, ShortcutKey};
 use shell_slint::ui::AppWindow;
 use slint::ComponentHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
@@ -35,6 +36,17 @@ pub fn by_label(ui: &AppWindow, label: &str) -> Vec<ElementHandle> {
         seen.entry(key).or_insert(e);
     }
     seen.into_values().collect()
+}
+
+/// The label of Review's undo button, whose shortcut is written as the system running the test
+/// writes it: "Undo last decision (Ctrl+Z)", or "(⌘Z)" on a Mac.
+pub fn undo_label() -> String {
+    let keys = platform::shortcut(
+        Platform::current(),
+        &[Modifier::Ctrl],
+        ShortcutKey::Char('Z'),
+    );
+    format!("Undo last decision ({keys})")
 }
 
 /// The navigation tab with this label (a status pill may carry the same word).
@@ -140,6 +152,22 @@ pub fn chord(ui: &AppWindow, modifier: Key, text: &str) {
     key(ui, text);
     ui.window()
         .dispatch_event(WindowEvent::KeyReleased { text: m.into() });
+}
+
+/// `text` pressed while every key of `held` is held down: they are pressed in order and
+/// released in reverse, as a keyboard sends Ctrl+Meta+M.
+pub fn chord_with(ui: &AppWindow, held: &[Key], text: &str) {
+    for &k in held {
+        ui.window().dispatch_event(WindowEvent::KeyPressed {
+            text: char::from(k).to_string().into(),
+        });
+    }
+    key(ui, text);
+    for &k in held.iter().rev() {
+        ui.window().dispatch_event(WindowEvent::KeyReleased {
+            text: char::from(k).to_string().into(),
+        });
+    }
 }
 
 /// One left click at the centre of `e`, through the window's pointer events (move, press,

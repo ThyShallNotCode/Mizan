@@ -16,6 +16,7 @@ use omr_app::propose::{Answer, Context, Given, propose};
 use shell_slint::app_backend::AppBackend;
 use shell_slint::backend::{Backend, ExamId};
 use shell_slint::host::{PickKind, PickTarget, Prefs};
+use shell_slint::platform::Platform;
 use shell_slint::screenshot;
 use shell_slint::ui::{
     App, AppWindow, ExamsVM, RemarkVM, ResultsVM, ReviewVM, ScanVM, SetupVM, Theme,
@@ -1123,7 +1124,8 @@ fn results_open_exports_folder_reveals_the_folder_with_results_csv() {
 }
 
 /// Only folders reach the file manager: the exams folder from Settings, never a file; an exam
-/// being graded has no folder yet, so nothing is shown for it.
+/// being graded has no folder yet, so nothing is shown for it. Settings' button names the file
+/// manager: Explorer on Windows, Finder on a Mac (checked on every system with a Mac's words).
 #[test]
 fn reveal_never_receives_a_file_path() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1148,14 +1150,21 @@ fn reveal_never_receives_a_file_path() {
     let label = ui.global::<App>().get_reveal_label().to_string();
     let expected = if cfg!(windows) {
         "Show in Explorer"
+    } else if cfg!(target_os = "macos") {
+        "Show in Finder"
     } else {
         "Show folder"
     };
     assert_eq!(label, expected);
     press(ui, &label);
+    // a Mac's words, whatever system runs the test: the button names Finder
+    w.h.shell.set_platform(Platform::MacOs);
+    assert_eq!(ui.global::<App>().get_reveal_label(), "Show in Finder");
+    press(ui, "Show in Finder");
     let shown = host.revealed.borrow().clone();
-    assert_eq!(shown.len(), 2);
+    assert_eq!(shown.len(), 3);
     assert_eq!(shown[1], w.ws, "the exams folder");
+    assert_eq!(shown[2], w.ws, "the exams folder, shown in Finder");
     for p in &shown {
         assert!(p.is_dir(), "{} is a folder", p.display());
     }

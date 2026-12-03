@@ -24,5 +24,6 @@ pub mod crops;
 pub mod demo;
 pub mod host;
 pub mod keymap;
+pub mod platform;
 pub mod screenshot;
 pub mod words;

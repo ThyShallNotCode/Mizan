@@ -5,7 +5,7 @@ import {
     StatusPill, Tag, Breadcrumb, TableRow, TableHeaderCell, TableCell, SeverityGlyph, Keycap,
     GhostButton,
 } from "../theme.slint";
-import { App, ResultsVM, ItemRow, Page, SetupVM, RemarkVM } from "../state.slint";
+import { App, Shortcuts, ResultsVM, ItemRow, Page, SetupVM, RemarkVM } from "../state.slint";
 import { ParallelRunView, CompareBar } from "remark.slint";
 import {
     Icons, ThemeToggle, Centered, SectionLabel, StatusText, Hatch, StepMeter, ShareSpark, EmptyState,
@@ -646,7 +646,7 @@ export component ResultsScreen inherits Rectangle {
                 if App.demo: Centered {
                     SecondaryButton {
                         text: "What-if preview";
-                        key-hint: "Ctrl+P";
+                        key-hint: Shortcuts.ctrl-p;
                         enabled: ResultsVM.available;
                         clicked => {
                             ResultsVM.what-if();
@@ -1024,24 +1024,32 @@ export component ResultsScreen inherits Rectangle {
             }
         }
     }
-    // the bar floats over the screen, so opening it never pushes the status bar out of a
-    // 1280 × 800 window
-    if ResultsVM.available && ResultsVM.export-open: ExportBar {
-        x: Theme.space-lg;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: root.width - 2 * Theme.space-lg;
-        height: self.preferred-height;
-    }
-    if ResultsVM.available && RemarkVM.cmp-bar: CompareBar {
-        x: Theme.space-lg;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: root.width - 2 * Theme.space-lg;
-        height: self.preferred-height;
-    }
-    if ResultsVM.available && ResultsVM.release-open: ReleaseBar {
-        x: Theme.space-lg;
-        y: Theme.top-bar-height + Theme.space-sm;
-        width: root.width - 2 * Theme.space-lg;
-        height: self.preferred-height;
+    // The floating bars lie between the top bar and the status bar, and so do their shadows:
+    // the clip keeps them off the chrome, as if the chrome lay over them.
+    Rectangle {
+        y: Theme.top-bar-height;
+        width: root.width;
+        height: root.height - Theme.top-bar-height - Theme.status-bar-height;
+        clip: true;
+        // the bar floats over the screen, so opening it never pushes the status bar out of a
+        // 1280 × 800 window
+        if ResultsVM.available && ResultsVM.export-open: ExportBar {
+            x: Theme.space-lg;
+            y: Theme.space-sm;
+            width: root.width - 2 * Theme.space-lg;
+            height: self.preferred-height;
+        }
+        if ResultsVM.available && RemarkVM.cmp-bar: CompareBar {
+            x: Theme.space-lg;
+            y: Theme.space-sm;
+            width: root.width - 2 * Theme.space-lg;
+            height: self.preferred-height;
+        }
+        if ResultsVM.available && ResultsVM.release-open: ReleaseBar {
+            x: Theme.space-lg;
+            y: Theme.space-sm;
+            width: root.width - 2 * Theme.space-lg;
+            height: self.preferred-height;
+        }
     }
 }

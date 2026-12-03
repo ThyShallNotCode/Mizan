@@ -840,35 +840,57 @@ export component ParallelRunView inherits VerticalLayout {
                 vertical-stretch: 1;
                 title: "Identity, totals and key sheets";
                 subtitle: RemarkVM.identity.length == 0 && RemarkVM.totals.length == 0 && RemarkVM.cmp-key-sheets.length == 0 ? "Every booklet paired by its student number; every total of this exam equals Remark's" : "Pairings to check, this exam's totals not (yet) Remark's, and the key sheets Remark graded as students (student numbers masked)";
-                ScrollView {
+                // The list ends wherever the card's height runs out, often mid-entry: its last
+                // 16px fade into the card, so a cut-off line never shows as a stray strip and a
+                // partly hidden one reads as more below; the padding lets the last entry scroll
+                // clear of the fade. The size constraints sit on the wrapper and the list fills
+                // it: Slint flags a height set beside a min-height on one element.
+                Rectangle {
                     vertical-stretch: 1;
                     min-height: 48px;
                     preferred-height: 48px;
-                    content-width: self.visible-width;
-                    VerticalLayout {
-                        spacing: Theme.space-md;
-                        alignment: start;
-                        if RemarkVM.identity.length > 0: SectionLabel {
-                            text: "IDENTITY DIFFERENCES";
+                    id-list := ScrollView {
+                        // the scroll bar's lane at the list's right edge: the entries keep out of
+                        // it, so no cut-off line shows there, beside the fade
+                        property <length> bar-lane: 14px;
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            spacing: Theme.space-md;
+                            padding-right: id-list.bar-lane;
+                            padding-bottom: Theme.space-lg;
+                            alignment: start;
+                            if RemarkVM.identity.length > 0: SectionLabel {
+                                text: "IDENTITY DIFFERENCES";
+                            }
+                            CmpLines {
+                                lines: RemarkVM.identity;
+                                prefix: "Identity difference: ";
+                            }
+                            if RemarkVM.totals.length > 0: SectionLabel {
+                                text: "TOTALS";
+                            }
+                            CmpLines {
+                                lines: RemarkVM.totals;
+                                prefix: "Total: ";
+                            }
+                            if RemarkVM.cmp-key-sheets.length > 0: SectionLabel {
+                                text: "KEY SHEETS GRADED AS STUDENTS";
+                            }
+                            CmpLines {
+                                lines: RemarkVM.cmp-key-sheets;
+                                prefix: "Key sheets: ";
+                            }
                         }
-                        CmpLines {
-                            lines: RemarkVM.identity;
-                            prefix: "Identity difference: ";
-                        }
-                        if RemarkVM.totals.length > 0: SectionLabel {
-                            text: "TOTALS";
-                        }
-                        CmpLines {
-                            lines: RemarkVM.totals;
-                            prefix: "Total: ";
-                        }
-                        if RemarkVM.cmp-key-sheets.length > 0: SectionLabel {
-                            text: "KEY SHEETS GRADED AS STUDENTS";
-                        }
-                        CmpLines {
-                            lines: RemarkVM.cmp-key-sheets;
-                            prefix: "Key sheets: ";
-                        }
+                    }
+                    // the fade stops short of the scroll bar's lane, so its arrows stay visible
+                    Rectangle {
+                        x: 0;
+                        y: parent.height - Theme.space-lg;
+                        width: id-list.visible-width - id-list.bar-lane;
+                        height: Theme.space-lg;
+                        background: @linear-gradient(180deg, Theme.surface.with-alpha(0) 0%, Theme.surface 75%, Theme.surface 100%);
                     }
                 }
             }

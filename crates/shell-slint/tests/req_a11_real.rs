@@ -20,7 +20,9 @@ use shell_slint::ui::{
 use slint::{ComponentHandle, Model};
 use std::path::Path;
 use std::time::{Duration, Instant};
-use support::a11::{all_texts, by_label, click, key, one, selected_queue_row, tab, with_prefix};
+use support::a11::{
+    all_texts, by_label, click, key, one, selected_queue_row, tab, undo_label, with_prefix,
+};
 use support::harness::{Harness, grade, harness, harness_for, held_spawner, run_held, settle_card};
 use support::synthetic_exam::{self as synth, MIDTERM};
 
@@ -292,7 +294,7 @@ fn req_a11_real_backend_review_flow_rescores_results() {
     assert_eq!(h.open_items(), open0 - 3);
 
     // 4. undo the blank: a compensating event re-opens the item, which is shown again
-    one(ui, "Undo last decision (Ctrl+Z)").invoke_accessible_default_action();
+    one(ui, &undo_label()).invoke_accessible_default_action();
     assert!(h.last().1, "the latest event is marked undone");
     assert_eq!(h.shell.current_item(), Some(third));
     let (resp, status, _) = h.booklet(b3, q3);
@@ -872,7 +874,7 @@ fn req_a11_real_backend_empty_workspace_shows_no_demo_data() {
     // Review: no lanes, progress, undo or help for a code that is not there
     h.shell.navigate(Page::Review);
     assert!(by_label(ui, "Review progress").is_empty());
-    assert!(by_label(ui, "Undo last decision (Ctrl+Z)").is_empty());
+    assert!(by_label(ui, &undo_label()).is_empty());
     assert!(with_prefix(ui, "Help for").is_empty());
     assert!(!shown(ui, "audit head"));
     assert!(!shown(ui, "Two-person rule"));
@@ -1153,7 +1155,7 @@ fn req_a11_real_backend_edge_projects_never_panic() {
     h.shell.navigate(Page::Review);
     assert!(h.shell.current_item().is_none());
     assert!(!ui.global::<ReviewVM>().get_has_item());
-    one(ui, "Undo last decision (Ctrl+Z)").invoke_accessible_default_action();
+    one(ui, &undo_label()).invoke_accessible_default_action();
     assert!(
         h.shell.current_item().is_some(),
         "undo re-opens the last item"

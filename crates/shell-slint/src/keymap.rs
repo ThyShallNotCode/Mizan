@@ -1,6 +1,6 @@
 //! Review keyboard map (spec §13.3, DESIGN §9.4) with physical-key positions.
 //!
-//! Slint 1.18 delivers the *produced* text of a key, not its scan code (ADR-001 S4 is still
+//! Slint 1.19 delivers the *produced* text of a key, not its scan code (ADR-001 S4 is still
 //! unverified for Slint). To keep bindings on physical positions, the produced text is mapped
 //! back through the layouts the university uses: a key pressed under the Arabic (101) layout
 //! produces e.g. "ش" on the A position, so "ش" selects option A. Option keys also accept typed
@@ -10,6 +10,11 @@
 //! position. For items with up to five options (A–E) the readings never disagree. On wider
 //! items three keys overlap (ب sits on F, ا on H, ه on I); there the abjad reading wins, because
 //! the printed label set is what the reviewer reads.
+//!
+//! No binding uses Alt or Meta, and a key pressed with either is no command: no answer, no
+//! letter command, no Ctrl chord. Meta is the Windows key, Super on Linux and, on a Mac, the
+//! Control key: there Slint gives the Command key as Ctrl, so the Ctrl shortcuts are Command
+//! shortcuts, and Control+D must not choose answer D.
 
 use slint::platform::Key;
 
@@ -185,11 +190,14 @@ pub fn review_key(
     ctrl: bool,
     shift: bool,
     alt: bool,
+    meta: bool,
     context: KeyContext,
     single_key: bool,
 ) -> Option<ReviewKey> {
-    if alt {
-        return None; // no Alt+letter bindings (Windows menu mnemonics, §13.3)
+    if alt || meta {
+        // no Alt+letter bindings (Windows menu mnemonics, §13.3), and no Meta ones (a Mac's
+        // Control key, see the module notes)
+        return None;
     }
     if is_key(text, Key::Return) || text == "\r" {
         return Some(if shift {
@@ -270,8 +278,9 @@ pub fn review_key(
 }
 
 /// Maps a Ctrl chord to its physical form, for the screen-level shortcuts (see [`Chord`]).
-pub fn page_chord(text: &str, ctrl: bool, alt: bool) -> Option<Chord> {
-    if !ctrl || alt {
+/// Ctrl with Alt or Meta held as well is no chord.
+pub fn page_chord(text: &str, ctrl: bool, alt: bool, meta: bool) -> Option<Chord> {
+    if !ctrl || alt || meta {
         return None;
     }
     if is_key(text, Key::Space) {
@@ -280,9 +289,10 @@ pub fn page_chord(text: &str, ctrl: bool, alt: bool) -> Option<Chord> {
     physical_letter(text).map(|i| Chord::Letter((b'a' + i as u8) as char))
 }
 
-/// Maps a key press anywhere in the window to a global command.
-pub fn global_key(text: &str, ctrl: bool, alt: bool) -> Option<GlobalKey> {
-    if alt {
+/// Maps a key press anywhere in the window to a global command. A key pressed with Alt or Meta
+/// is none.
+pub fn global_key(text: &str, ctrl: bool, alt: bool, meta: bool) -> Option<GlobalKey> {
+    if alt || meta {
         return None;
     }
     if is_key(text, Key::Escape) {
@@ -314,14 +324,15 @@ mod tests {
 
     #[test]
     fn page_chords_use_physical_positions() {
-        assert_eq!(page_chord("n", true, false), Some(Chord::Letter('n')));
+        let c = |t: &str, ctrl, alt| page_chord(t, ctrl, alt, false);
+        assert_eq!(c("n", true, false), Some(Chord::Letter('n')));
         // Ctrl+N under the Arabic (101) layout produces ى on the N position
-        assert_eq!(page_chord("ى", true, false), Some(Chord::Letter('n')));
+        assert_eq!(c("ى", true, false), Some(Chord::Letter('n')));
         // Ctrl+O under the Arabic (101) layout produces خ on the O position
-        assert_eq!(page_chord("خ", true, false), Some(Chord::Letter('o')));
-        assert_eq!(page_chord(" ", true, false), Some(Chord::Space));
-        assert_eq!(page_chord("n", false, false), None);
-        assert_eq!(page_chord("n", true, true), None);
+        assert_eq!(c("خ", true, false), Some(Chord::Letter('o')));
+        assert_eq!(c(" ", true, false), Some(Chord::Space));
+        assert_eq!(c("n", false, false), None);
+        assert_eq!(c("n", true, true), None);
     }
 
     #[test]
@@ -378,7 +389,7 @@ mod tests {
     #[test]
     fn review_commands() {
         let m5 = KeyContext::Mark { options: 5 };
-        let r = |t: &str, ctrl, shift| review_key(t, ctrl, shift, false, m5, true);
+        let r = |t: &str, ctrl, shift| review_key(t, ctrl, shift, false, false, m5, true);
         assert_eq!(r(&k(Key::Return), false, false), Some(ReviewKey::Accept));
         assert_eq!(
             r(&k(Key::Return), false, true),
@@ -421,6 +432,7 @@ mod tests {
                 false,
                 false,
                 true,
+                false,
                 KeyContext::Mark { options: 5 },
                 true
             ),
@@ -435,6 +447,7 @@ mod tests {
             review_key(
                 t,
                 ctrl,
+                false,
                 false,
                 false,
                 KeyContext::Mark { options: 5 },
@@ -456,6 +469,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 KeyContext::Mark { options: 10 },
                 true
             ),
@@ -464,6 +478,7 @@ mod tests {
         assert_eq!(
             review_key(
                 "k",
+                false,
                 false,
                 false,
                 false,
@@ -478,6 +493,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
                 KeyContext::Mark { options: 11 },
                 true
             ),
@@ -488,7 +504,7 @@ mod tests {
     #[test]
     fn identity_context_uses_digits_and_n_d() {
         let id = KeyContext::Identity { candidates: 3 };
-        let r = |t: &str| review_key(t, false, false, false, id, true);
+        let r = |t: &str| review_key(t, false, false, false, false, id, true);
         assert_eq!(r("1"), Some(ReviewKey::Candidate(0)));
         assert_eq!(r("٣"), Some(ReviewKey::Candidate(2)));
         assert_eq!(r("4"), None);
@@ -501,7 +517,7 @@ mod tests {
         assert_eq!(r("d"), Some(ReviewKey::Duplicate));
         assert_eq!(r("a"), None);
         assert_eq!(r("j"), Some(ReviewKey::Next));
-        let notice = |t: &str| review_key(t, false, false, false, KeyContext::Notice, true);
+        let notice = |t: &str| review_key(t, false, false, false, false, KeyContext::Notice, true);
         assert_eq!(notice("a"), None);
         assert_eq!(notice(&k(Key::Return)), Some(ReviewKey::Accept));
     }
@@ -529,20 +545,70 @@ mod tests {
 
     #[test]
     fn global_navigation() {
-        assert_eq!(global_key("1", true, false), Some(GlobalKey::Screen(0)));
-        assert_eq!(global_key("٤", true, false), Some(GlobalKey::Screen(3)));
-        assert_eq!(global_key("6", true, false), Some(GlobalKey::Screen(5)));
-        assert_eq!(global_key("7", true, false), None);
-        assert_eq!(global_key(",", true, false), Some(GlobalKey::Settings));
-        assert_eq!(global_key("1", false, false), None);
-        assert_eq!(
-            global_key(&k(Key::Escape), false, false),
-            Some(GlobalKey::Dismiss)
-        );
-        assert_eq!(
-            global_key(&k(Key::F5), false, false),
-            Some(GlobalKey::Refresh)
-        );
-        assert_eq!(global_key(&k(Key::F5), true, false), None);
+        let g = |t: &str, ctrl| global_key(t, ctrl, false, false);
+        assert_eq!(g("1", true), Some(GlobalKey::Screen(0)));
+        assert_eq!(g("٤", true), Some(GlobalKey::Screen(3)));
+        assert_eq!(g("6", true), Some(GlobalKey::Screen(5)));
+        assert_eq!(g("7", true), None);
+        assert_eq!(g(",", true), Some(GlobalKey::Settings));
+        assert_eq!(g("1", false), None);
+        assert_eq!(g(&k(Key::Escape), false), Some(GlobalKey::Dismiss));
+        assert_eq!(g(&k(Key::F5), false), Some(GlobalKey::Refresh));
+        assert_eq!(g(&k(Key::F5), true), None);
+    }
+
+    #[test]
+    fn meta_is_no_part_of_any_binding() {
+        // On a Mac Slint gives the Control key as Meta and the Command key as Ctrl: Control+D
+        // chose answer D there. Every key bound without Meta, the Ctrl chords included, is no
+        // command with it (Shift or not), as with Alt.
+        let m5 = KeyContext::Mark { options: 5 };
+        let id = KeyContext::Identity { candidates: 3 };
+        let mut review: Vec<(String, bool, KeyContext)> = Vec::new();
+        // option keys, letter commands and signs
+        for t in ["d", "2", "ج", "ش", "j", "k", "/", "+", "-"] {
+            review.push((t.into(), false, m5));
+        }
+        for key in [
+            Key::Return,
+            Key::Backspace,
+            Key::DownArrow,
+            Key::UpArrow,
+            Key::Space,
+            Key::F1,
+            Key::F2,
+        ] {
+            review.push((k(key), false, m5));
+        }
+        // the Ctrl chords (ة and ي are M and D under the Arabic layout)
+        for t in ["m", "u", "d", "e", "r", "z", "f", "ة", "ي"] {
+            review.push((t.into(), true, m5));
+        }
+        // the identity keys: candidates, not on roster, duplicate
+        for t in ["1", "٣", "n", "d"] {
+            review.push((t.into(), false, id));
+        }
+        for (t, ctrl, context) in &review {
+            for shift in [false, true] {
+                let press = |meta| review_key(t, *ctrl, shift, false, meta, *context, true);
+                assert!(press(false).is_some(), "{t:?} ctrl {ctrl} shift {shift}");
+                assert_eq!(press(true), None, "Meta+{t:?} ctrl {ctrl} shift {shift}");
+            }
+        }
+        // the window's keys and the screens' Ctrl chords
+        let window = [
+            (k(Key::Escape), false),
+            (k(Key::F5), false),
+            ("1".into(), true),
+            (",".into(), true),
+        ];
+        for (t, ctrl) in &window {
+            assert!(global_key(t, *ctrl, false, false).is_some(), "{t:?}");
+            assert_eq!(global_key(t, *ctrl, false, true), None, "Meta+{t:?}");
+        }
+        for t in ["n", "ى", "k", "o", " "] {
+            assert!(page_chord(t, true, false, false).is_some(), "{t:?}");
+            assert_eq!(page_chord(t, true, false, true), None, "Ctrl+Meta+{t:?}");
+        }
     }
 }

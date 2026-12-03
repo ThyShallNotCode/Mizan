@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Info.plist of Mizan.app. packaging/macos/build-app.sh puts the workspace version from
+  Cargo.toml in place of the two version placeholders.
+  The five UsageDescription keys hold the reasons macOS shows when it asks whether Mizan may read
+  files in Desktop, Documents or Downloads, on a USB stick or an external disk, or on a network
+  volume. It asks even when the exam was picked in a dialog: before it opens an exam, Mizan looks
+  for sync clients in every folder that holds it. An ad-hoc signed build is a new app to macOS, so
+  it asks again after every update. Without a reason it asks without saying why. The reasons are
+  text the app shows: plain words, no section numbers, flags or crate names.
+  NSSupportsAutomaticGraphicsSwitching: the desktop app draws with OpenGL, and without this key a
+  Mac with two graphics chips switches to the discrete one, which uses more power, for as long as
+  Mizan is open.
+  Never set NSSupportsSuddenTermination or NSSupportsAutomaticTermination (macOS could then quit
+  the app without asking, in the middle of grading), nor LSUIElement or LSBackgroundOnly (they
+  hide the app from the Dock and the menu bar).
+  The test the_mac_app_says_why_it_asks_for_files_in_plain_words (crates/shell-slint/tests/
+  req_plain_words.rs) checks this template on every system; build-app.sh runs
+  check-info-plist.sh on the Info.plist it builds.
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Mizan</string>
+	<key>CFBundleExecutable</key>
+	<string>Mizan</string>
+	<key>CFBundleIconFile</key>
+	<string>Mizan</string>
+	<key>CFBundleIdentifier</key>
+	<string>sa.edu.iau.mizan</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Mizan</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.education</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Mizan reads the scans, answer keys and rosters you choose in this folder, keeps exams and reports in the folders you choose, and checks that the folders holding an exam are not synced to a cloud service.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Mizan reads the scans, answer keys and rosters you choose in this folder, keeps exams and reports in the folders you choose, and checks that the folders holding an exam are not synced to a cloud service.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Mizan reads the scans, answer keys and rosters you choose in this folder, keeps exams and reports in the folders you choose, and checks that the folders holding an exam are not synced to a cloud service.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Mizan reads the scans you choose from a network folder.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Mizan reads the scans you choose from a USB stick or an external disk, and checks that the folders holding an exam are not synced to a cloud service.</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+</dict>
+</plist>

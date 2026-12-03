@@ -282,11 +282,14 @@ component B1Table inherits VerticalLayout {
     padding-bottom: Theme.space-md;
     // column widths
     property <length> c-num: 52px;
-    property <length> c-plo: 96px;
+    // the PLO column keeps its Arabic subtitle (رمز مخرج البرنامج, 76px at 12px) whole in an 84px
+    // text box; the target column gives up those 12px and still holds its widest text, the
+    // demo's "70 % of students ≥ 60 %" (133px), on one line
+    property <length> c-plo: 108px;
     property <length> c-methods: 156px;
     // the report's actual level ("Average 80.0%; 90.0% of students ≥ 60.0% *") wraps; rows grow
     // with the lines their longest cell needs (`B1Row.lines`)
-    property <length> c-target: 176px;
+    property <length> c-target: 164px;
     property <length> c-actual: 168px;
     property <length> c-comment: 252px;
     TableRow {

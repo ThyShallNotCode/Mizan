@@ -8,3 +8,4 @@
 crates/omr-report/tests/golden/*.csv -text
 **/OFL.txt -text
 *.ico binary
+*.icns binary

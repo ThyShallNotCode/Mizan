@@ -9,7 +9,7 @@ import {
     Theme, Tone, NavRail, NavItem, PrimaryButton, SecondaryButton, Button, ButtonKind,
     IconButton,
 } from "theme.slint";
-import { App, ExamsVM, SetupVM, ScanVM, ReviewVM, ResultsVM, OutcomesVM, RemarkVM, Page } from "state.slint";
+import { App, Shortcuts, ExamsVM, SetupVM, ScanVM, ReviewVM, ResultsVM, OutcomesVM, RemarkVM, Page } from "state.slint";
 import { Icons, Centered } from "widgets.slint";
 import { ExamsScreen } from "screens/exams.slint";
 import { SetupScreen } from "screens/setup.slint";
@@ -20,7 +20,7 @@ import { OutcomesScreen } from "screens/outcomes.slint";
 import { SettingsScreen } from "screens/settings.slint";
 import { Palette } from "std-widgets.slint";
 
-export { Theme, App, ExamsVM, SetupVM, ScanVM, ReviewVM, ResultsVM, OutcomesVM, RemarkVM, Page }
+export { Theme, App, Shortcuts, ExamsVM, SetupVM, ScanVM, ReviewVM, ResultsVM, OutcomesVM, RemarkVM, Page }
 
 // The end of a background run (a new exam graded, scans added, a roster), on every screen: what
 // happened, what waits, and the next steps, the primary first. Dismissed with × or Escape, or by
@@ -277,7 +277,7 @@ export component AppWindow inherits Window {
 
     root-keys := FocusScope {
         key-pressed(event) => {
-            if (App.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt)) {
+            if (App.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt, event.modifiers.meta)) {
                 return accept;
             }
             return reject;
@@ -410,21 +410,29 @@ export component AppWindow inherits Window {
                 win-h: root.win-h;
             }
         }
-        // inside the window's key scope, so the keys keep working after a click on it
-        if App.notice-open: Notice {
-            x: Theme.nav-rail-width + Theme.space-xl;
-            width: root.win-w - Theme.nav-rail-width - 2 * Theme.space-xl;
-            height: self.preferred-height;
-            y: root.win-h - Theme.status-bar-height - Theme.space-md - self.height;
-            // the screens give up its height and the gaps around it
-            init => {
-                App.notice-room = self.height + 2 * Theme.space-md;
-            }
-            changed height => {
-                App.notice-room = self.height + 2 * Theme.space-md;
-            }
-            stepping => {
-                root.keys-back();
+        // the clip keeps the notice's shadow off the status bar
+        Rectangle {
+            x: Theme.nav-rail-width;
+            y: 0;
+            width: root.win-w - Theme.nav-rail-width;
+            height: root.win-h - Theme.status-bar-height;
+            clip: true;
+            // inside the window's key scope, so the keys keep working after a click on it
+            if App.notice-open: Notice {
+                x: Theme.space-xl;
+                width: root.win-w - Theme.nav-rail-width - 2 * Theme.space-xl;
+                height: self.preferred-height;
+                y: root.win-h - Theme.status-bar-height - Theme.space-md - self.height;
+                // the screens give up its height and the gaps around it
+                init => {
+                    App.notice-room = self.height + 2 * Theme.space-md;
+                }
+                changed height => {
+                    App.notice-room = self.height + 2 * Theme.space-md;
+                }
+                stepping => {
+                    root.keys-back();
+                }
             }
         }
         if App.close-open: CloseConfirm {
@@ -439,8 +447,10 @@ export component AppWindow inherits Window {
     }
 }
 
-// Shown instead of the main window when Mizan cannot start: the Windows release build has no
-// console window to print the reason to.
+// Shown instead of the main window when Mizan cannot start and has no console or terminal to
+// print the reason to: a Windows release build, or a macOS release build started from Finder,
+// the Dock or Launchpad (`tell` in main.rs). A macOS release build started from a terminal
+// prints the reason there only.
 export component ErrorWindow inherits Window {
     in property <string> heading: "Mizan cannot start";
     in property <string> message;
