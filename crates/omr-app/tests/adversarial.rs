@@ -373,7 +373,7 @@ impl Locked {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         #[cfg(windows)]
         icacls(f, &["/deny", "*S-1-1-0:(RD)"]);

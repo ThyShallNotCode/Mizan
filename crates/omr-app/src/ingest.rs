@@ -661,7 +661,7 @@ pub(crate) mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0)).unwrap();
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
             }
             #[cfg(windows)]
             icacls(dir, &["/deny", "*S-1-1-0:(RD)"]);

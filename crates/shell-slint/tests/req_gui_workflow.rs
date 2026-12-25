@@ -1583,7 +1583,7 @@ impl Locked {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0)).expect("locked");
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).expect("locked");
         }
         #[cfg(windows)]
         icacls(dir, &["/deny", "*S-1-1-0:(RD)"]);
