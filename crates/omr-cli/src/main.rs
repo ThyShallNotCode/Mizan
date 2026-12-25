@@ -20,7 +20,7 @@
 //! omr key confirm --project DIR [--version A] [--answer 7=B …]
 //! omr release --project DIR [--reason CODE [--note T]]
 //! omr export --project DIR [--out DIR] [--blackboard-column ID]
-//! omr bench <corpus-dir> --template … --questions N [--threads 1,2,4] [--first 30]
+//! omr bench <corpus-dir> --template … --questions N --scratch DIR [--threads 1,2,4] [--first 30]
 //! omr import remark <graded.xlsx…> --out DIR [--points FILE] [--dry-run]
 //! omr compare remark --project DIR <graded.xlsx…> --out DIR [--points FILE] [--handwritten FILE]
 //! ```
@@ -29,8 +29,9 @@
 //! 6 review; 7 not found; 8 I/O; 70 internal; 130 cancelled.
 #![forbid(unsafe_code)]
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use omr_app::exam::{self, IdSchemeChoice};
+use omr_app::export::{io_at, io_words, read_words, shell_arg};
 use omr_app::review::ReviewReason;
 use omr_app::{
     Action, AppError, Decision, ExamDefinition, ExamProject, GradeOptions, KeySource, Lane,
@@ -46,76 +47,114 @@ use std::time::Instant;
 #[derive(Parser)]
 #[command(
     name = "omr",
-    version,
-    about = "Mizan: sheets, grading, review and benchmarks"
+    bin_name = "omr",
+    version = version(),
+    about = "Mizan: sheets, grading, review and benchmarks",
+    after_help = AFTER_HELP
 )]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
 }
 
+/// What `omr --help` shows after the commands: the exit codes, and a first exam's commands.
+const AFTER_HELP: &str = "\
+Exit codes:
+  0   done
+  2   a flag or value the command cannot use, or an exam definition it refuses
+  3   a file or folder given cannot be used
+  4   the exam's saved project cannot be opened or changed
+  5   the exam cannot be scored as it stands (no key yet, or key rows to decide)
+  6   a review, key or release step was refused
+  7   not found: no graded exam there, or no such item or question
+  8   a file or folder could not be read or written
+  70  an internal error
+
+Examples:
+  omr survey scans --key key.csv
+  omr grade scans --template iau-ccsit-v1 --questions 30 --key key.csv --out exam1
+  omr review list --project exam1";
+
+/// What `--version` prints after `omr`: the build's version, then whether it is a test build and
+/// its commit, or that it was built from source.
+fn version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| omr_app::build::current().version_text())
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// List the answer-sheet templates.
     Templates {
-        /// Print an example own-form spec (JSON) to start from.
+        /// Print an example spec for sheets you print yourself (JSON) to start from.
         #[arg(long)]
         example_spec: bool,
     },
-    /// Own-form sheets.
+    /// Make sheets you print yourself.
     Sheet {
         #[command(subcommand)]
         cmd: SheetCmd,
     },
-    /// Survey scans before grading them: what the sheets show (versions bubbled, rows
-    /// answered, key sheets in the stack), counts only, and the exam definition proposed from
-    /// them and the given files, each value with its source. Exits 2 while the proposal asks a
-    /// question; answer it with --answer (or change the files) and run it again. Nothing is
-    /// written.
+    /// Survey scans and propose the exam's definition before grading.
+    ///
+    /// Says what the sheets show (versions bubbled, rows answered, key sheets in the stack), in
+    /// counts only, and proposes the exam definition from them and the given files, each value
+    /// with where it came from. Exits 2 while the proposal asks a question: answer it with
+    /// --answer (or change the files) and run it again. Nothing is written.
     Survey(SurveyArgs),
-    /// Grade scans: recognition, identity, scoring, outcomes, exports.
+    /// Grade a stack of scans and write the results.
+    ///
+    /// Reads every sheet, matches it to a student, scores it against the key, and writes the
+    /// result files and the exam's saved project into --out.
     Grade(GradeArgs),
-    /// Add a later batch of scans to a graded exam (e.g. a second section scanned on another
-    /// day); the exam is regraded with every earlier review decision kept.
+    /// Add a later batch of scans to a graded exam.
+    ///
+    /// For example a second section scanned on another day: the exam is graded again, with
+    /// every earlier review decision kept.
     Add(AddArgs),
-    /// Review queue of a graded exam.
+    /// List and decide the review items of a graded exam.
     Review {
         #[command(subcommand)]
         cmd: ReviewCmd,
     },
-    /// Answer keys: read teacher-filled key sheets into a key file with a summary to check,
-    /// confirm the key read from key sheets in a graded exam, replace a graded exam's key
-    /// (e.g. the real key after `--infer-key`) or correct one entry (an audited regrade with a
-    /// new key version).
+    /// Read, confirm, replace or correct an exam's answer key.
+    ///
+    /// Read teacher-filled key sheets into a key file with a summary to check, confirm the key
+    /// read from key sheets in a graded exam, replace a graded exam's key (for example the real
+    /// key after --infer-key) or correct one entry (an audited regrade with a new key version).
     Key {
         #[command(subcommand)]
         cmd: KeyCmd,
     },
-    /// Throughput (A2) and time to first result (A3) on a corpus folder.
+    /// Measure grading speed and time to a first result on a folder of scans.
     Bench(BenchArgs),
-    /// Imports from the incumbent tools (spec §3.5): Remark Office OMR's graded Excel exports
-    /// become a key file with exact points per version, a CLO file and a version map.
+    /// Import Remark Office OMR's graded Excel exports.
+    ///
+    /// They become a key file with exact points per version, a CLO file and a version map.
     Import {
         #[command(subcommand)]
         cmd: ImportCmd,
     },
-    /// CLO mappings of a graded exam (§11.2): approve the imported rows (an audited approval
-    /// that lifts the TP-154 draft watermark) or replace the mapping with a corrected CLO
-    /// file; the outcomes recompute from the same scores, nothing is graded again.
+    /// Approve or replace a graded exam's CLO mapping.
+    ///
+    /// Approve the imported rows (an audited approval that takes the draft mark off the TP-154
+    /// tables) or replace the mapping with a corrected CLO file. The outcomes are worked out
+    /// again from the same scores; nothing is graded again.
     Clo {
         #[command(subcommand)]
         cmd: CloCmd,
     },
-    /// Compares a graded exam with the incumbent's results of the same sheets (the parallel
-    /// run, spec §23.7): a Restricted report whose head-to-head figures stay inside the
-    /// university (spec §3.5, Q-08).
+    /// Compare a graded exam with Remark's results for the same sheets.
+    ///
+    /// Writes a restricted report: its head-to-head figures stay inside the university.
     Compare {
         #[command(subcommand)]
         cmd: CompareCmd,
     },
-    /// Releases the results of a graded exam (the instructor's deliberate act, §13.4): refused
-    /// while anything blocks release; then the exports are written again with the Blackboard
-    /// upload.
+    /// Release a graded exam's results and write the Blackboard upload.
+    ///
+    /// The instructor's deliberate act: refused while anything blocks release; then the result
+    /// files are written again, with the Blackboard upload.
     Release {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
@@ -126,11 +165,13 @@ enum Cmd {
         /// Note for the reason.
         #[arg(long, requires = "reason")]
         note: Option<String>,
-        /// Acting principal (the instructor).
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:instructor")]
         operator: String,
     },
-    /// Writes every export of a graded exam again (results, reports, Blackboard upload).
+    /// Write every result file of a graded exam again.
+    ///
+    /// The results, the reports and the Blackboard upload.
     Export {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
@@ -138,8 +179,9 @@ enum Cmd {
         /// Export folder (default: the folder holding the project).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Blackboard grade-column ID (the number after `|` in a downloaded column header) to
-        /// update an existing column instead of creating one.
+        /// Blackboard column ID, to update that column instead of making a new one.
+        ///
+        /// The number after `|` in a downloaded column header.
         #[arg(long)]
         blackboard_column: Option<String>,
     },
@@ -147,35 +189,42 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum SheetCmd {
-    /// Renders printable sheets (PDF) from an own-form spec.
+    /// Render printable sheets (PDF) from a sheet spec.
     Render {
-        /// Spec JSON: `{"template": TemplateSpec, "exam_key_hex": "…"}` or a bare TemplateSpec.
+        /// The sheet spec (JSON), with or without its exam key.
+        ///
+        /// A spec with its key (`{"template": …, "exam_key_hex": "…"}`) prints more copies of
+        /// that exam; a spec alone makes a new exam, with a key of its own.
         #[arg(long)]
         spec: PathBuf,
         /// Output PDF.
         #[arg(long)]
         out: PathBuf,
-        /// Copies per form (serials 1…N).
-        #[arg(long, default_value_t = 1)]
+        /// Copies per form (serials 1…N), 1 to 10000.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=10_000))]
         copies: u32,
-        /// Where a bare spec's new exam key is written (default: `exam-keys/` in the private
-        /// key folder: `$OMR_KEY_DIR`, else `omr` in the user's data folder, `$XDG_DATA_HOME`
-        /// or `~/.local/share` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%`
-        /// on Windows).
+        /// Where a new exam's key is written (default: the private key folder).
+        ///
+        /// The private key folder is `$OMR_KEY_DIR`, else `omr` in your data folder: `%APPDATA%`
+        /// on Windows, `~/Library/Application Support` on macOS, `$XDG_DATA_HOME` or
+        /// `~/.local/share` on Linux. The key goes in its `exam-keys` folder.
         #[arg(long)]
         key_out: Option<PathBuf>,
-        /// Replace an existing key file at --key-out (sheets printed with it become foreign).
+        /// Replace the key file already at --key-out.
+        ///
+        /// Sheets printed with the old key are then no longer accepted.
         #[arg(long)]
         new_key: bool,
     },
 }
 
 #[derive(Args, Clone)]
+#[command(group(ArgGroup::new("sheet").required(true).args(["template", "spec"])))]
 struct ExamArgs {
-    /// Legacy template name (see `omr templates`).
+    /// The university's printed sheet, by name (see omr templates).
     #[arg(long, conflicts_with = "spec")]
     template: Option<String>,
-    /// Own-form spec JSON (with its page-code key).
+    /// The spec of sheets you print yourself (JSON, with its exam key).
     #[arg(long)]
     spec: Option<PathBuf>,
     /// Questions used by the exam.
@@ -184,26 +233,34 @@ struct ExamArgs {
     /// Options per question (default: the sheet's).
     #[arg(long)]
     options: Option<u8>,
-    /// Form (version) letters, comma separated (default: from the key file, else A,B for
-    /// legacy sheets and the spec's forms for own sheets).
+    /// Form (version) letters, comma separated.
+    ///
+    /// By default from the key file, else A,B on the university's sheet and the spec's forms on
+    /// your own sheets.
     #[arg(long, value_delimiter = ',')]
     forms: Option<Vec<String>>,
-    /// Marking convention: erase_only | cross_cancels | fill_cancels_check.
-    #[arg(long, default_value = "erase_only")]
-    cancel_mode: String,
-    /// Confident multi marks: never | always | high_stakes.
-    #[arg(long, default_value = "never")]
+    /// How a student cancels a mark (the marking convention).
+    ///
+    /// By default erase_only on the university's sheet; on your own sheets the spec's, which
+    /// this may only repeat.
+    #[arg(long, value_parser = ["erase_only", "cross_cancels", "fill_cancels_check"])]
+    cancel_mode: Option<String>,
+    /// When confident multiple marks go to review.
+    #[arg(long, default_value = "never", value_parser = ["never", "always", "high_stakes"])]
     multi_review: String,
     /// High-stakes mode.
     #[arg(long)]
     high_stakes: bool,
-    /// Student-ID scheme: iau | pnu | ksu | digits:N (default: iau on IAU sheets; on own
-    /// sheets the printed ID grid's, iau for 10 digits else digits:N).
+    /// Student-ID scheme: iau, pnu, ksu or digits:N.
+    ///
+    /// By default iau on the university's sheet; on your own sheets the printed ID grid's: iau
+    /// for 10 digits, else digits:N.
     #[arg(long)]
     id_scheme: Option<String>,
-    /// Key-sheet marker digits, comma separated (default 0,9): a sheet whose every
-    /// student-number column is bubbled with one of them and that bubbles its version is a key
-    /// sheet, never a student; `none` turns detection in the stack off.
+    /// Key-sheet marker digits, comma separated.
+    ///
+    /// A sheet whose every student-number column is bubbled with one of them, and that bubbles
+    /// its version, is a key sheet, never a student; none turns detection in the stack off.
     #[arg(long, default_value = "0,9")]
     key_sheet_marker: String,
     /// Exam title.
@@ -227,13 +284,15 @@ struct GradeArgs {
     /// Answer key CSV (`question,A,B[,points]` or `form,Q1,Q2,…`).
     #[arg(long, conflicts_with = "infer_key")]
     key: Option<PathBuf>,
-    /// Infer each form's key from the modal confident responses (not releasable until the real
-    /// key replaces it: omr key replace).
+    /// Infer each form's key from the most common confident answers.
+    ///
+    /// The results cannot be released until the real key replaces it (omr key replace).
     #[arg(long)]
     infer_key: bool,
-    /// A teacher-filled key sheet (scan or PDF; repeat for each file): read by the same
-    /// recognizer, never graded as a student, held until you confirm its key (`omr key
-    /// confirm`). Key sheets inside the scans are found by the marker rule too.
+    /// A teacher-filled key sheet (scan or PDF; repeat for each file).
+    ///
+    /// Read as the students' sheets are, never graded as a student, and held until you confirm
+    /// its key (omr key confirm). Key sheets inside the scans are found by the marker rule too.
     #[arg(long = "key-sheet")]
     key_sheet: Vec<PathBuf>,
     /// Roster CSV or XLSX (student_id, name, section).
@@ -251,14 +310,15 @@ struct GradeArgs {
     /// Report snapshot time (RFC 3339 UTC) for reproducible outputs.
     #[arg(long)]
     snapshot_time: Option<String>,
-    /// Operator principal.
+    /// Your name, as the audit log records it (1 to 64 characters).
     #[arg(long, default_value = "principal:operator")]
     operator: String,
     /// No progress lines.
     #[arg(long)]
     quiet: bool,
-    /// Grade own sheets whose exam was already graded into another project (the same exam
-    /// again, on purpose).
+    /// Grade own sheets of an exam already graded into another folder.
+    ///
+    /// The same exam again, on purpose.
     #[arg(long)]
     reuse_exam_id: bool,
 }
@@ -268,10 +328,10 @@ struct SurveyArgs {
     /// Scan files and folders (PDF, JPEG, PNG, TIFF).
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
-    /// Legacy template name (default: iau-ccsit-v1).
+    /// The university's printed sheet, by name (default: iau-ccsit-v1).
     #[arg(long, conflicts_with = "spec")]
     template: Option<String>,
-    /// Own-form spec JSON (with its page-code key).
+    /// The spec of sheets you print yourself (JSON, with its exam key).
     #[arg(long)]
     spec: Option<PathBuf>,
     /// Answer key CSV.
@@ -307,10 +367,11 @@ struct SurveyArgs {
     /// Term label.
     #[arg(long)]
     term: Option<String>,
-    /// An answer to a question of the proposal (repeat): provisional-key, same-key, hold:C,
-    /// key-versions:A,B, unlabelled-rows, questions:N, keep-questions:N, key-gaps,
-    /// keep:FIELD, use:FIELD=VALUE, one-exam, keep-sheet. Each question prints the answers it
-    /// takes.
+    /// An answer to a question of the proposal (repeat for each).
+    ///
+    /// provisional-key, same-key, hold:C, key-versions:A,B, unlabelled-rows, questions:N,
+    /// keep-questions:N, key-gaps, keep:FIELD, use:FIELD=VALUE, one-exam or keep-sheet. Each
+    /// question prints the answers it takes.
     #[arg(long = "answer")]
     answer: Vec<String>,
     /// The exams folder the new exam's folder is proposed in.
@@ -341,47 +402,60 @@ struct AddArgs {
     /// Report snapshot time (RFC 3339 UTC); default: the exam's.
     #[arg(long)]
     snapshot_time: Option<String>,
-    /// Operator principal.
+    /// Your name, as the audit log records it (1 to 64 characters).
     #[arg(long, default_value = "principal:operator")]
     operator: String,
     /// Skip re-exporting.
     #[arg(long)]
     no_export: bool,
+    /// No progress lines.
+    #[arg(long)]
+    quiet: bool,
 }
 
 #[derive(Subcommand)]
 enum ReviewCmd {
-    /// Lists open review items in queue order.
+    /// List the open review items in queue order.
     List {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
         project: PathBuf,
-        /// Lane: marks | identity | capture | scoring.
-        #[arg(long)]
+        /// Only the items of this lane.
+        #[arg(long, ignore_case = true, value_parser = ["marks", "identity", "capture", "scoring"])]
         lane: Option<String>,
         /// JSON output.
         #[arg(long)]
         json: bool,
-        /// Export each item's crop as PNG into this folder (a Restricted export: private
-        /// files, a signed manifest, recorded in the audit log).
+        /// Write each item's crop (PNG) into this folder.
+        ///
+        /// A restricted export, with a signed manifest, recorded in the audit log.
         #[arg(long)]
         crops: Option<PathBuf>,
-        /// Show student numbers in full (masked to their last 3 digits by default); the
-        /// reveal is recorded in the audit log.
+        /// Show student numbers in full (recorded in the audit log).
+        ///
+        /// By default only their last 3 digits are shown.
         #[arg(long)]
         reveal: bool,
     },
-    /// Records a review decision (an audited event) and re-exports.
+    /// Record a review decision and write the result files again.
+    #[command(group(
+        ArgGroup::new("action")
+            .required(true)
+            .args(["decision", "defer", "escalate", "rescan", "undo"])
+    ))]
     Resolve {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
         project: PathBuf,
         /// Item ID (from `review list`); not needed for `--undo`.
-        #[arg(long)]
+        #[arg(long, required_unless_present = "undo")]
         item: Option<u64>,
-        /// A, B…, blank, multi:A+C, unreadable, student:ID, not-on-roster, form:B, ack. A
-        /// probable mis-key (SCO-001): a letter (change the key to it), multi (accept the key
-        /// or the flagged option), void, or ack with --reason and --note (keep the key).
+        /// The decision: a letter, blank, multi:A+C, student:ID, form:B, ack…
+        ///
+        /// A letter (A, B…), blank, multi:A+C, unreadable, student:ID, not-on-roster, form:B,
+        /// ack or void. A probable mis-key (SCO-001): a letter changes the key to it, multi
+        /// accepts the key or the flagged option, void drops the question, and ack with
+        /// --reason and --note keeps the key.
         #[arg(long)]
         decision: Option<String>,
         /// Apply the decision to the item's whole group.
@@ -399,14 +473,16 @@ enum ReviewCmd {
         /// Undo the latest review event.
         #[arg(long, conflicts_with_all = ["decision", "item"])]
         undo: bool,
-        /// Reason code (§14.4), required when the decision overrides the engine's proposal,
-        /// e.g. AMBIGUOUS_MARK, ERASURE_RESIDUE, TEMPLATE_MISALIGN, ID_CORRECTION, OTHER.
+        /// Reason code, needed when the decision differs from the suggestion.
+        ///
+        /// For example AMBIGUOUS_MARK, ERASURE_RESIDUE, TEMPLATE_MISALIGN, ID_CORRECTION or
+        /// OTHER.
         #[arg(long)]
         reason: Option<String>,
         /// Note for the reason (required with OTHER).
         #[arg(long, requires = "reason")]
         note: Option<String>,
-        /// Reviewer principal.
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:reviewer")]
         reviewer: String,
         /// Skip re-exporting.
@@ -417,26 +493,31 @@ enum ReviewCmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// Reads teacher-filled key sheets on their own (every sheet given is a key sheet) and
-    /// writes `key.csv` (the `--key` layout; a row not read clearly is left empty, never
-    /// guessed) and `key_summary.html` (per version, each question's read answer beside its
-    /// rectified bubble row; rows to check highlighted). Exit 5 when a sheet cannot be read or
-    /// a row needs your decision.
+    /// Read filled key sheets into a key file and a summary to check.
+    ///
+    /// Every sheet given is a key sheet. Writes key.csv (the --key layout; a row not read
+    /// clearly is left empty, never guessed) and key_summary.html (per version, each question's
+    /// answer as read beside its bubble row; rows to check highlighted). Exit 5 when a sheet
+    /// cannot be read or a row needs your decision.
     Read {
         /// Key-sheet files or folders (PDF, JPEG, PNG, TIFF).
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
         #[command(flatten)]
         exam: ExamArgs,
-        /// Output folder for key.csv and key_summary.html (created private).
+        /// Output folder for key.csv and key_summary.html.
+        ///
+        /// A new folder is made readable by you only on Linux and macOS; on Windows it has the
+        /// access of the folder it is made in.
         #[arg(long)]
         out: PathBuf,
         /// Worker threads (0 = all cores).
         #[arg(long, default_value_t = 0)]
         threads: usize,
     },
-    /// Writes the key summary of a graded exam's key sheets (HTML) and lists the rows that
-    /// need your decision.
+    /// Write the key summary of a graded exam's key sheets (HTML).
+    ///
+    /// Lists the rows that need your decision.
     Summary {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
@@ -445,17 +526,22 @@ enum KeyCmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Confirms the key read from key sheets (after checking the key summary): the hold
-    /// lifts, the key is published (audited, naming the scans and you) and the exam is scored.
+    /// Confirm the key read from key sheets, after checking its summary.
+    ///
+    /// The hold lifts, the key is published (audited, naming the scans and you) and the exam is
+    /// scored.
     Confirm {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
         project: PathBuf,
-        /// Confirm one version only (default: every version read and not yet confirmed).
+        /// Confirm one version only.
+        ///
+        /// By default every version read and not yet confirmed.
         #[arg(long)]
         version: Option<String>,
-        /// Decide a row first: `7=B`, `7=A|C` (both accepted), `7=*` (void); `A:7=B` names the
-        /// version. Repeat for each row.
+        /// Decide a row first: 7=B, 7=A|C (both accepted) or 7=* (void).
+        ///
+        /// A:7=B names the version. Repeat for each row.
         #[arg(long, allow_hyphen_values = true)]
         answer: Vec<String>,
         /// Reason code (optional).
@@ -464,17 +550,18 @@ enum KeyCmd {
         /// Note for the reason.
         #[arg(long, requires = "reason")]
         note: Option<String>,
-        /// Acting principal (the instructor).
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:instructor")]
         operator: String,
         /// Skip re-exporting.
         #[arg(long)]
         no_export: bool,
     },
-    /// Replaces the whole key from a key file (same layouts as `grade --key`), or from the
-    /// instructor's key sheets (`--from-key-sheets`: stored with the exam's scans, held until
-    /// you confirm the key summary with `omr key confirm`, which records them as the key's
-    /// source).
+    /// Replace the whole key from a key file or from key sheets.
+    ///
+    /// A key file takes the layouts of grade --key. Key sheets (--from-key-sheets) are stored
+    /// with the exam's scans and held until you confirm the key summary with omr key confirm,
+    /// which records them as the key's source.
     Replace {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
@@ -482,7 +569,7 @@ enum KeyCmd {
         /// Answer key CSV.
         #[arg(long, required_unless_present = "from_key_sheets")]
         key: Option<PathBuf>,
-        /// Key-sheet files (filled answer sheets): added to the exam as named key sheets.
+        /// Key-sheet files (filled answer sheets) to add to the exam.
         #[arg(long, num_args = 1.., conflicts_with = "key")]
         from_key_sheets: Vec<PathBuf>,
         /// Reason code (default KEY_ERROR).
@@ -491,14 +578,17 @@ enum KeyCmd {
         /// Note for the reason.
         #[arg(long, requires = "reason")]
         note: Option<String>,
-        /// Acting principal.
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:instructor")]
         operator: String,
         /// Skip re-exporting.
         #[arg(long)]
         no_export: bool,
+        /// No progress lines.
+        #[arg(long)]
+        quiet: bool,
     },
-    /// Sets one key entry (a mis-key correction).
+    /// Set one key entry (a mis-key correction).
     Set {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
@@ -518,7 +608,7 @@ enum KeyCmd {
         /// Note for the reason.
         #[arg(long, requires = "reason")]
         note: Option<String>,
-        /// Acting principal.
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:instructor")]
         operator: String,
         /// Skip re-exporting.
@@ -529,23 +619,28 @@ enum KeyCmd {
 
 #[derive(Subcommand)]
 enum ImportCmd {
-    /// Reads Remark Office OMR's graded workbooks (Excel exports of the Advanced Grade
-    /// reports: Student Response Report with the answer key, Student Statistics Report with
-    /// the learning objectives) and, after showing a summary, writes `key.csv` (per-version
-    /// keys, exact points per question, every Remark total reproduced), `clo.csv` (the
-    /// learning objectives as weight-1 CLO mappings flagged "imported, needs review") and
-    /// `version_map.csv`. Several workbooks of one exam (sections, versions) merge into one key
-    /// per version. Key sheets Remark graded as students are reported, never students.
-    /// Remark's .rmx and .aky files are never read.
+    /// Read Remark's graded workbooks into key.csv, clo.csv and a version map.
+    ///
+    /// The workbooks are Excel exports of the Advanced Grade reports: the Student Response
+    /// Report with the answer key, and the Student Statistics Report with the learning
+    /// objectives. After a summary, writes key.csv (per-version keys, exact points per
+    /// question, every Remark total reproduced), clo.csv (the learning objectives as weight-1
+    /// CLO mappings marked "imported, needs review") and version_map.csv. Several workbooks of
+    /// one exam (sections, versions) merge into one key per version. Key sheets Remark graded
+    /// as students are reported, never students. Remark's .rmx and .aky files are never read.
     Remark {
         /// The graded workbooks (.xlsx).
         #[arg(required = true)]
         workbooks: Vec<PathBuf>,
-        /// Output folder (created private; not a sync or network folder).
+        /// Output folder (not a sync or network folder).
+        ///
+        /// A new folder is made readable by you only on Linux and macOS; on Windows it has the
+        /// access of the folder it is made in.
         #[arg(long, required_unless_present = "dry_run")]
         out: Option<PathBuf>,
-        /// Points the instructor gives (`question,points` or `question,points_A,points_B`;
-        /// empty cells are derived): needed when the totals do not determine them.
+        /// Points per question, when the totals do not determine them.
+        ///
+        /// `question,points` or `question,points_A,points_B`; empty cells are derived.
         #[arg(long)]
         points: Option<PathBuf>,
         /// Show the summary only; write nothing.
@@ -556,9 +651,10 @@ enum ImportCmd {
 
 #[derive(Subcommand)]
 enum CloCmd {
-    /// Approves the imported item → CLO rows (e.g. Remark learning objectives, "imported,
-    /// needs review") after you have reviewed them: recorded with the approver
-    /// (`MappingApproved`); the TP-154 tables leave the draft watermark.
+    /// Approve the imported item → CLO rows after you have reviewed them.
+    ///
+    /// For example Remark's learning objectives, marked "imported, needs review". The approval
+    /// is recorded with the approver's name, and the TP-154 tables lose their draft mark.
     Approve {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
@@ -569,24 +665,27 @@ enum CloCmd {
         /// What was checked (kept as a salted reference in the audit log).
         #[arg(long, default_value = "")]
         note: String,
-        /// Acting principal.
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:coordinator")]
         operator: String,
         /// Skip re-exporting the result files.
         #[arg(long)]
         no_export: bool,
     },
-    /// Replaces the CLOs and the item → CLO mapping with a CLO file (`--clo` layout, e.g. the
-    /// imported clo.csv after correcting its domains and rows); imported rows stay proposed
-    /// until approved.
+    /// Replace the CLOs and the item → CLO mapping with a CLO file.
+    ///
+    /// The file takes the --clo layout, for example the imported clo.csv after correcting its
+    /// domains and rows. Imported rows stay proposed until approved.
     Replace {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
         project: PathBuf,
-        /// The CLO file (`clo,domain,title,plo,questions,weight,note[,form,status,source]`).
+        /// The CLO file.
+        ///
+        /// Its columns: clo,domain,title,plo,questions,weight,note[,form,status,source].
         #[arg(long)]
         clo: PathBuf,
-        /// Acting principal.
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:coordinator")]
         operator: String,
         /// Skip re-exporting the result files.
@@ -597,14 +696,15 @@ enum CloCmd {
 
 #[derive(Subcommand)]
 enum CompareCmd {
-    /// Compares a graded exam with Remark Office OMR's graded workbooks of the same sheets:
-    /// per question (Remark vs ours vs our status, every difference with its bubble-row crop),
-    /// per student (weighted totals, letter grades), identity differences, and the key sheets
-    /// Remark graded as students with their effect on its statistics. Writes
-    /// `parallel_run.html` and CSV files marked Restricted into --out. The totals are the
-    /// exam's own (its score run: its points, voids and policy). The report alone holds
-    /// nothing; with --queue every settled difference from an auto-accepted answer waits in
-    /// review and holds release until it is decided (spec §23.7).
+    /// Compare a graded exam with Remark's workbooks of the same sheets.
+    ///
+    /// Per question (Remark's reading, ours and our status, every difference with its
+    /// bubble-row crop), per student (weighted totals, letter grades), identity differences,
+    /// and the key sheets Remark graded as students with their effect on its statistics.
+    /// Writes parallel_run.html and CSV files marked Restricted into --out. The totals are the
+    /// exam's own (its points, voids and policy). The report alone holds nothing; with --queue
+    /// every settled difference from an auto-accepted answer waits in review and holds release
+    /// until it is decided.
     Remark {
         /// Graded output folder or its `project.omrproj`.
         #[arg(long)]
@@ -612,7 +712,10 @@ enum CompareCmd {
         /// The graded workbooks (.xlsx).
         #[arg(required = true)]
         workbooks: Vec<PathBuf>,
-        /// Report folder (created private; not a sync or network folder).
+        /// Report folder (not a sync or network folder).
+        ///
+        /// A new folder is made readable by you only on Linux and macOS; on Windows it has the
+        /// access of the folder it is made in.
         #[arg(long)]
         out: PathBuf,
         /// Points the instructor gives (else derived from the workbooks).
@@ -624,12 +727,13 @@ enum CompareCmd {
         /// Leave the bubble-row crops out of the report.
         #[arg(long)]
         no_crops: bool,
-        /// Queue every settled difference from an answer this exam auto-accepted for review
-        /// (MRK-001 `parallel_run_disagreement`): each holds release until it is decided, and
-        /// each decision is recorded as a field label (spec §23.7).
+        /// Queue each difference on an answer this exam auto-accepted for review.
+        ///
+        /// Each holds release until it is decided, and each decision is recorded as a field
+        /// label.
         #[arg(long)]
         queue: bool,
-        /// Acting principal.
+        /// Your name, as the audit log records it (1 to 64 characters).
         #[arg(long, default_value = "principal:instructor")]
         operator: String,
     },
@@ -637,12 +741,12 @@ enum CompareCmd {
 
 #[derive(Args)]
 struct BenchArgs {
-    /// Corpus folder (or files).
+    /// Scan files and folders to measure on.
     #[arg(required = true)]
     corpus: Vec<PathBuf>,
     #[command(flatten)]
     exam: ExamArgs,
-    /// Thread counts.
+    /// Thread counts, comma separated.
     #[arg(long, value_delimiter = ',', default_value = "1,2,4")]
     threads: Vec<usize>,
     /// Sheets for the time-to-first-result run.
@@ -651,23 +755,72 @@ struct BenchArgs {
     /// Repeats per thread count (best is reported).
     #[arg(long, default_value_t = 1)]
     repeat: usize,
-    /// Scratch folder for the end-to-end runs (a store is written there).
+    /// Scratch folder for the end-to-end runs.
+    ///
+    /// A test exam, with copies of the scans, is saved there while the run lasts and removed
+    /// when it ends. It has no default, so that no copy is left in the system's temporary
+    /// folder when a run is cut short.
     #[arg(long)]
-    scratch: Option<PathBuf>,
+    scratch: PathBuf,
     /// Write the JSON report here.
     #[arg(long)]
     out: Option<PathBuf>,
 }
 
-fn usage(m: impl Into<String>) -> AppError {
-    AppError::Definition(m.into())
+/// Why a command failed: a mistake in how it was called, or what the exam's work refused.
+enum CliError {
+    /// A flag or a value the command cannot use, and what to write instead (exit 2).
+    Usage(String),
+    /// What the exam's work refused, with its own exit code.
+    App(AppError),
 }
 
-/// Spec file: `{ "template": TemplateSpec, "exam_key_hex": "…" }` or a bare TemplateSpec.
+impl From<AppError> for CliError {
+    fn from(e: AppError) -> Self {
+        CliError::App(e)
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Usage(m) => f.write_str(m),
+            CliError::App(e) => e.fmt(f),
+        }
+    }
+}
+
+impl CliError {
+    /// The exit code: 2 for a usage mistake, else the refusal's own.
+    fn exit_code(&self) -> i32 {
+        match self {
+            CliError::Usage(_) => 2,
+            CliError::App(e) => e.exit_code(),
+        }
+    }
+}
+
+/// A usage mistake: what was given, and what to write instead.
+fn usage(m: impl Into<String>) -> CliError {
+    CliError::Usage(m.into())
+}
+
+/// The actor the audit log records for the name given with `--{flag}`: checked and written as
+/// the desktop app does (`omr_app::app::operator_principal`), so every event names its actor
+/// alike. A name the log cannot hold is a usage error.
+fn actor(flag: &str, name: &str) -> Result<String, CliError> {
+    omr_app::app::operator_principal(name).map_err(|e| match e {
+        AppError::Input(why) => usage(format!("--{flag}: {why}")),
+        e => e.into(),
+    })
+}
+
+/// Spec file: `{ "template": TemplateSpec, "exam_key_hex": "…" }` or a bare TemplateSpec, in any
+/// encoding a text file comes in (`exam::decode_text`): Windows PowerShell 5.1 saves
+/// `omr templates --example-spec > spec.json` as UTF-16.
 fn read_spec(path: &Path) -> Result<(TemplateSpec, Option<String>), AppError> {
-    let bytes =
-        std::fs::read(path).map_err(|e| AppError::Input(format!("{}: {e}", path.display())))?;
-    let v: Value = serde_json::from_slice(&bytes)
+    let text = exam::decode_text(&read_file(path)?);
+    let v: Value = serde_json::from_str(&text)
         .map_err(|e| AppError::Input(format!("{}: not JSON: {e}", path.display())))?;
     let (t, key) = match v.get("template") {
         Some(t) => (
@@ -683,7 +836,7 @@ fn read_spec(path: &Path) -> Result<(TemplateSpec, Option<String>), AppError> {
     Ok((spec, key))
 }
 
-fn cancel_mode(s: &str) -> Result<CancelMode, AppError> {
+fn cancel_mode(s: &str) -> Result<CancelMode, CliError> {
     match s {
         "erase_only" => Ok(CancelMode::EraseOnly),
         "cross_cancels" => Ok(CancelMode::CrossCancels),
@@ -694,8 +847,43 @@ fn cancel_mode(s: &str) -> Result<CancelMode, AppError> {
     }
 }
 
-fn definition(a: &ExamArgs, key_forms: Option<Vec<String>>) -> Result<ExamDefinition, AppError> {
-    let cm = cancel_mode(&a.cancel_mode)?;
+/// A marking convention as `--cancel-mode` names it.
+fn cancel_mode_name(m: CancelMode) -> &'static str {
+    match m {
+        CancelMode::EraseOnly => "erase_only",
+        CancelMode::CrossCancels => "cross_cancels",
+        CancelMode::FillCancelsCheck => "fill_cancels_check",
+    }
+}
+
+/// The marking convention an own sheet prints, which its spec names (§6.5), as the desktop app
+/// takes it: `--cancel-mode` may only repeat it. A spec that names none cannot have printed sheets
+/// (lint L14).
+fn printed_cancel_mode(
+    path: &Path,
+    spec: &TemplateSpec,
+    typed: Option<CancelMode>,
+) -> Result<CancelMode, CliError> {
+    match (spec.cancel_mode, typed) {
+        (None, _) => Err(AppError::Definition(format!(
+            "{}: the sheet spec sets no cancel_mode, so the marking convention printed on its \
+             sheets is unknown; give the spec file the sheets were rendered from",
+            path.display()
+        ))
+        .into()),
+        (Some(printed), Some(t)) if t != printed => Err(usage(format!(
+            "--cancel-mode {}: the sheets print {}; leave --cancel-mode out",
+            cancel_mode_name(t),
+            cancel_mode_name(printed)
+        ))),
+        (Some(printed), _) => Ok(printed),
+    }
+}
+
+fn definition(a: &ExamArgs, key_forms: Option<Vec<String>>) -> Result<ExamDefinition, CliError> {
+    let typed = a.cancel_mode.as_deref().map(cancel_mode).transpose()?;
+    // Legacy sheets print erase_only; an own sheet prints its spec's.
+    let mut cm = typed.unwrap_or(CancelMode::EraseOnly);
     let (template, options, default_forms, key_hex) = match (&a.template, &a.spec) {
         (Some(t), None) => (
             TemplateChoice::Legacy(t.clone()),
@@ -705,6 +893,7 @@ fn definition(a: &ExamArgs, key_forms: Option<Vec<String>>) -> Result<ExamDefini
         ),
         (None, Some(p)) => {
             let (spec, key) = read_spec(p)?;
+            cm = printed_cancel_mode(p, &spec, typed)?;
             let opts = spec.options.max();
             let forms = (1..=spec.forms)
                 .map(|f| FormCode(f).letter().to_string())
@@ -775,7 +964,7 @@ fn definition(a: &ExamArgs, key_forms: Option<Vec<String>>) -> Result<ExamDefini
                          none"
                     ))),
                 })
-                .collect::<Result<Vec<u8>, AppError>>()?;
+                .collect::<Result<Vec<u8>, CliError>>()?;
             omr_app::KeySheetRule {
                 markers,
                 ..omr_app::KeySheetRule::default()
@@ -789,8 +978,15 @@ fn definition(a: &ExamArgs, key_forms: Option<Vec<String>>) -> Result<ExamDefini
     Ok(d)
 }
 
+/// Reads an input file; a failure names the file, with what went wrong in words (a folder in its
+/// place is said as a folder).
 fn read_file(p: &Path) -> Result<Vec<u8>, AppError> {
-    std::fs::read(p).map_err(|e| AppError::Input(format!("{}: {e}", p.display())))
+    std::fs::read(p).map_err(|e| AppError::Input(format!("{}: {}", p.display(), read_words(p, &e))))
+}
+
+/// Writes a file private to the user (`omr_app::keys::write_private`); a failure names the file.
+fn write_private(p: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    omr_app::keys::write_private(p, bytes).map_err(|e| io_at(p, e))
 }
 
 fn key_forms_of(path: &Path) -> Option<Vec<String>> {
@@ -819,19 +1015,21 @@ fn cmd_templates(example: bool) -> Result<(), AppError> {
         );
         return Ok(());
     }
-    println!("Legacy templates (no fiducials, §6.10):");
+    println!("The university's printed sheet (--template NAME):");
     for (n, d) in exam::LEGACY_TEMPLATES {
         println!("  {n:<14} {d}");
     }
-    println!("Generated sheets (own forms, §6.1): --spec spec.json");
-    println!("  A4, AprilTag 36h11 corners, QR page code, row ticks; 2–10 options; 1–N forms.");
-    println!("  `omr templates --example-spec > spec.json` prints a starting spec.");
+    println!("Sheets you print yourself (--spec spec.json):");
+    println!(
+        "  A4, with corner marks, a page code and row marks; 2 to 10 options; one or more forms."
+    );
+    println!("  omr templates --example-spec > spec.json writes a spec to start from.");
     Ok(())
 }
 
 /// Where `sheet render` keeps a new exam's spec and page-code key: `--key-out`, else the
 /// device's private key folder (never beside the PDF, which goes to the print shop).
-fn key_file_path(key_out: Option<&Path>, exam: &omr_model::ExamId) -> Result<PathBuf, AppError> {
+fn key_file_path(key_out: Option<&Path>, exam: &omr_model::ExamId) -> Result<PathBuf, CliError> {
     if let Some(p) = key_out {
         return Ok(p.to_path_buf());
     }
@@ -844,65 +1042,107 @@ fn key_file_path(key_out: Option<&Path>, exam: &omr_model::ExamId) -> Result<Pat
     Ok(dir.join("exam-keys").join(format!("{exam}.json")))
 }
 
+/// A new exam's key file that `sheet render` wrote, and what the file it replaced held.
+struct WrittenKey {
+    path: PathBuf,
+    replaced: Option<Vec<u8>>,
+}
+
+impl WrittenKey {
+    /// Takes the key file back, and puts back the one it replaced, in one step: its sheets were
+    /// not written. A key that cannot be put back is said, naming the file, which then holds the
+    /// new key.
+    fn take_back(self) {
+        match &self.replaced {
+            Some(old) => {
+                if let Err(e) = omr_app::keys::write_private(&self.path, old) {
+                    eprintln!(
+                        "omr: {}: the old key could not be put back ({}); the file holds the new \
+                         key, whose sheets were not written. Sheets printed with the old key are \
+                         now foreign (IDN-002), unless you put back a copy of the old key file",
+                        self.path.display(),
+                        io_words(&e)
+                    );
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Writes a new exam's sheet spec and page-code key to `kp` as a new private file; a file there is
+/// replaced only with `new_key`, and then in one step (the new key is written beside it first),
+/// so that a new key that cannot be written leaves the old one in place. A file that stands where
+/// the folder of `kp` (by default `exam-keys` in the private key folder), or a folder it is in,
+/// goes is named after `kp`, with what to do about it.
+fn write_exam_key(
+    kp: &Path,
+    spec: &TemplateSpec,
+    key_hex: &str,
+    new_key: bool,
+) -> Result<WrittenKey, AppError> {
+    let bytes = serde_json::to_vec_pretty(&json!({"template": spec, "exam_key_hex": key_hex}))
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    if let Some(dir) = kp.parent().filter(|d| !d.as_os_str().is_empty()) {
+        omr_app::keys::create_private_dir(dir).map_err(|e| {
+            omr_app::keys::file_in_place_at(kp, dir, &e).unwrap_or_else(|| io_at(dir, e))
+        })?;
+    }
+    let replaced = if new_key && kp.exists() {
+        Some(std::fs::read(kp).map_err(|e| io_at(kp, e))?)
+    } else {
+        None
+    };
+    if replaced.is_some() {
+        write_private(kp, &bytes)?;
+    } else {
+        omr_app::keys::write_private_new(kp, &bytes).map_err(|e| io_at(kp, e))?;
+    }
+    Ok(WrittenKey {
+        path: kp.to_path_buf(),
+        replaced,
+    })
+}
+
 fn cmd_render(
     spec: &Path,
     out: &Path,
     copies: u32,
     key_out: Option<&Path>,
     new_key: bool,
-) -> Result<(), AppError> {
+) -> Result<(), CliError> {
     let (mut spec, key_hex) = read_spec(spec)?;
-    let key_hex = match key_hex {
+    let (key_hex, key_file) = match key_hex {
         // The spec carries its key: the same exam (e.g. more copies).
-        Some(k) => k,
+        Some(k) => (k, None),
         // A bare spec: a new exam, with a fresh exam ID and page-code key (SEC-04), kept in
         // a private file that is never overwritten (printed sheets would become foreign).
         None => {
             spec.exam = omr_model::ExamId(uuid::Uuid::now_v7());
+            let kp = key_file_path(key_out, &spec.exam)?;
+            if kp.exists() && !new_key {
+                return Err(AppError::Input(format!(
+                    "{} already holds an exam key: sheets printed with it would no longer be \
+                     accepted if it were replaced. Render more copies with `--spec {}`, or pass \
+                     --new-key to replace it on purpose",
+                    kp.display(),
+                    shell_arg(&kp)
+                ))
+                .into());
+            }
             let mut k = [0u8; 32];
             rand::fill(&mut k);
-            let hexk = hex::encode(k);
-            let kp = key_file_path(key_out, &spec.exam)?;
-            if kp.exists() {
-                if !new_key {
-                    return Err(AppError::Input(format!(
-                        "{} already holds an exam key: sheets printed with it would no longer \
-                         be accepted if it were replaced. Render more copies with `--spec {}`, \
-                         or pass --new-key to replace it on purpose",
-                        kp.display(),
-                        kp.display()
-                    )));
-                }
-                eprintln!(
-                    "replacing {}: sheets printed with the old key are now foreign (IDN-002)",
-                    kp.display()
-                );
-                std::fs::remove_file(&kp)?;
-            }
-            if let Some(dir) = kp.parent().filter(|d| !d.as_os_str().is_empty()) {
-                omr_app::keys::create_private_dir(dir)?;
-            }
-            omr_app::keys::write_private_new(
-                &kp,
-                &serde_json::to_vec_pretty(&json!({"template": spec, "exam_key_hex": hexk}))
-                    .map_err(|e| AppError::Internal(e.to_string()))?,
-            )?;
-            eprintln!(
-                "new exam {}: its sheet spec and page-code key are in {} (private: anyone with \
-                 it can print sheets this exam accepts); grade with `--spec {}`",
-                spec.exam,
-                kp.display(),
-                kp.display()
-            );
-            hexk
+            (hex::encode(k), Some(kp))
         }
     };
     let kb: [u8; 32] = hex::decode(key_hex.trim())
         .ok()
         .and_then(|v| v.try_into().ok())
-        .ok_or_else(|| usage("exam_key_hex must be 64 hex characters"))?;
+        .ok_or_else(|| AppError::Definition("exam_key_hex must be 64 hex characters".into()))?;
     let key = ExamKey::from_bytes(kb);
-    let t = Template::build(spec).map_err(|e| usage(format!("sheet spec: {e}")))?;
+    let t = Template::build(spec).map_err(|e| AppError::Definition(format!("sheet spec: {e}")))?;
     let mut inst = Vec::new();
     for f in 1..=t.spec().forms {
         for c in 1..=copies {
@@ -916,7 +1156,34 @@ fn cmd_render(
     }
     let pdf = omr_forms::render::sheets_pdf(&inst, &t.spec().title)
         .map_err(|e| AppError::Internal(format!("render: {e}")))?;
-    std::fs::write(out, pdf)?;
+    // The sheets are made: a new exam's key file is written before them, so that no sheet is
+    // ever without its key, and taken back when they cannot be written. The PDF is written whole
+    // or not at all (beside its place first), so that a write that stops leaves no cut-off PDF.
+    let written = match &key_file {
+        Some(kp) => Some(write_exam_key(kp, t.spec(), &key_hex, new_key)?),
+        None => None,
+    };
+    if let Err(e) = omr_app::keys::write_private(out, &pdf) {
+        if let Some(w) = written {
+            w.take_back();
+        }
+        return Err(io_at(out, e).into());
+    }
+    if let Some(w) = &written {
+        if w.replaced.is_some() {
+            eprintln!(
+                "replacing {}: sheets printed with the old key are now foreign (IDN-002)",
+                w.path.display()
+            );
+        }
+        eprintln!(
+            "new exam {}: its sheet spec and page-code key are in {} (private: anyone with it \
+             can print sheets this exam accepts); grade with `--spec {}`",
+            t.spec().exam,
+            w.path.display(),
+            shell_arg(&w.path)
+        );
+    }
     println!(
         "{}: {} page(s), {} form(s) × {copies} cop(y/ies), template sha384 {}…",
         out.display(),
@@ -927,7 +1194,7 @@ fn cmd_render(
     Ok(())
 }
 
-fn build_def(g: &GradeArgs) -> Result<ExamDefinition, AppError> {
+fn build_def(g: &GradeArgs) -> Result<ExamDefinition, CliError> {
     let key_forms = g.key.as_deref().and_then(key_forms_of);
     let mut d = definition(&g.exam, key_forms)?;
     if let Some(k) = &g.key {
@@ -941,26 +1208,12 @@ fn build_def(g: &GradeArgs) -> Result<ExamDefinition, AppError> {
         d.key = KeySource::Inferred;
     }
     if let Some(r) = &g.roster {
-        let bytes = read_file(r)?;
-        let ext = r
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "xlsm" || ext == "xls" {
-            return Err(AppError::Input(format!(
-                "{}: .{ext} workbooks are not read; save the roster as .xlsx or CSV UTF-8",
-                r.display()
-            )));
-        }
-        let rows = if ext == "xlsx" {
-            exam::read_roster_xlsx(&bytes)?
-        } else {
-            exam::read_roster_csv(&bytes)?
-        };
+        // Read as what the file holds, whatever its name, as the desktop app reads it; what is
+        // wrong names the file's lines (a workbook's rows).
+        let roster = omr_app::define::read_roster_file(r)?;
         // Student numbers are masked on the terminal (logs keep no full number, SEC-16).
-        for w in d.import_roster(rows)? {
-            eprintln!("roster: {}", omr_app::export::mask_numbers(&w.to_string()));
+        for w in d.import_roster_file(roster)? {
+            eprintln!("{}", roster_warning(&w));
         }
     }
     if let Some(c) = &g.clo {
@@ -968,6 +1221,18 @@ fn build_def(g: &GradeArgs) -> Result<ExamDefinition, AppError> {
     }
     d.validate()?;
     Ok(d)
+}
+
+/// A roster's warning as the terminal says it, its student numbers masked: one that names the
+/// student's line in the file (`roster line 3: no name`, a workbook's `roster row 3`) as it is,
+/// any other after `roster: `, so that none reads `roster: roster line 3`.
+fn roster_warning(w: &str) -> String {
+    let w = omr_app::export::mask_numbers(w);
+    if w.starts_with("roster ") {
+        w
+    } else {
+        format!("roster: {w}")
+    }
 }
 
 fn project_dir(p: &Path) -> PathBuf {
@@ -999,7 +1264,126 @@ fn cli_choice(a: &omr_app::propose::ChoiceAction) -> String {
     }
 }
 
-fn cmd_survey(a: SurveyArgs) -> Result<(), AppError> {
+/// Says on stderr, before a run and also with --quiet (these are not progress lines), what the
+/// run will not read of the scan files and folders it was given
+/// (`omr_app::ingest::collect_inputs`): each folder below a named folder that cannot be read,
+/// and the files of other types left out, the first five named by their place in the named
+/// folder. A named folder is shown as given; what was found in it is masked as `review list`
+/// masks it, so a folder or a file saved under a student number never shows it. A named folder
+/// that cannot be read is an input error.
+fn report_inputs(inputs: &[PathBuf]) -> Result<(), AppError> {
+    let found = omr_app::ingest::collect_inputs(inputs)?;
+    let mask = |p: &Path| omr_app::export::mask_numbers(&p.display().to_string());
+    // The named folder a path was found in, and the path's place in it, masked.
+    let place = |f: &Path| match inputs
+        .iter()
+        .find_map(|i| Some((i, f.strip_prefix(i).ok()?)))
+    {
+        Some((named, rest)) => (Some(named), mask(rest)),
+        None => (None, mask(f)),
+    };
+    for (folder, why) in &found.unreadable {
+        let shown = match place(folder) {
+            (Some(named), rest) => named.join(rest).display().to_string(),
+            (None, all) => all,
+        };
+        eprintln!(
+            "warning: {shown} could not be read ({why}): any scans in it are not in this run"
+        );
+    }
+    let n = found.left_out.len();
+    if n > 0 {
+        let names: Vec<String> = found.left_out.iter().take(5).map(|f| place(f).1).collect();
+        eprintln!(
+            "left out {n} file(s) that are not PDF, JPEG, PNG or TIFF: {}{}",
+            names.join(", "),
+            if n > 5 {
+                format!(" and {} more", n - 5)
+            } else {
+                String::new()
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The progress lines of a run on stderr, none with `quiet`: `{verb} N page(s) on W worker(s)`
+/// when it starts, every 25th page and the last with the share done and about how long is left,
+/// then each step after the pages in words ([`progress_words`]).
+fn progress_lines(verb: &'static str, quiet: bool) -> impl Fn(&Progress) + Sync {
+    let words = progress_words(verb);
+    move |p: &Progress| {
+        if !quiet && let Some(line) = words(p) {
+            eprintln!("{line}")
+        }
+    }
+}
+
+/// The line a progress event gives, if any ([`progress_lines`]). The first page done is kept,
+/// with its time: the pace is measured from it ([`pages_done`]).
+fn progress_words(verb: &'static str) -> impl Fn(&Progress) -> Option<String> + Sync {
+    let first = std::sync::OnceLock::new();
+    move |p: &Progress| match p {
+        Progress::Started { pages, workers } => {
+            Some(format!("{verb} {pages} page(s) on {workers} worker(s)"))
+        }
+        Progress::Page {
+            done,
+            total,
+            elapsed_ms,
+            ..
+        } => {
+            let from = *first.get_or_init(|| (*done, *elapsed_ms));
+            (*done == *total || *done % 25 == 0)
+                .then(|| format!("  {}", pages_done(*done, *total, *elapsed_ms, from)))
+        }
+        Progress::Stage(s) => Some(format!("  {}", stage_words(s))),
+        _ => None,
+    }
+}
+
+/// `25/150 pages (17 %), about 40 s left`: the time left is the pages left times the time per
+/// page since `from`, the pages done and the milliseconds then. `from` is a run's first page, so
+/// that the time the run takes to read its files before it counts for no page. The last page
+/// has no time left to say, and until a page after `from` there is no pace.
+fn pages_done(done: usize, total: usize, elapsed_ms: f64, from: (usize, f64)) -> String {
+    if done >= total {
+        return format!("{done}/{total} pages (100 %)");
+    }
+    let share = ((done * 100 + total / 2) / total).min(99);
+    let (from_done, from_ms) = from;
+    if done <= from_done {
+        return format!("{done}/{total} pages ({share} %)");
+    }
+    let left = (elapsed_ms - from_ms) / (done - from_done) as f64 * (total - done) as f64 / 1e3;
+    format!(
+        "{done}/{total} pages ({share} %), about {} left",
+        time_words(left)
+    )
+}
+
+/// A time in seconds, rounded: `40 s`, or `3 min` from a minute on.
+fn time_words(seconds: f64) -> String {
+    let s = seconds.round().max(1.0) as u64;
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{} min", (s + 30) / 60)
+    }
+}
+
+/// A step of a run after its pages, in words.
+fn stage_words(stage: &str) -> String {
+    match stage {
+        "batch" => "deciding the answers…".into(),
+        "identity" => "matching sheets to students…".into(),
+        "scoring" => "scoring…".into(),
+        "store" => "saving…".into(),
+        other => format!("{other}…"),
+    }
+}
+
+fn cmd_survey(a: SurveyArgs) -> Result<(), CliError> {
     use omr_app::define::Sheet;
     use omr_app::propose::{Answer, Context, Given, Level, propose};
     let sheet = match (&a.template, &a.spec) {
@@ -1026,21 +1410,16 @@ fn cmd_survey(a: SurveyArgs) -> Result<(), AppError> {
     t.title = a.title.clone();
     t.course = a.course.clone();
     t.term = a.term.clone();
-    let quiet = a.quiet;
+    // A survey keeps nothing: it says how far it is through the pages, never the steps that
+    // save a graded exam.
+    let lines = progress_lines("surveying", a.quiet);
     let progress = move |p: &Progress| {
-        if quiet {
-            return;
-        }
-        match p {
-            Progress::Started { pages, workers } => {
-                eprintln!("surveying {pages} page(s) on {workers} worker(s)")
-            }
-            Progress::Page { done, total, .. } if *done == *total || *done % 25 == 0 => {
-                eprintln!("  {done}/{total} pages")
-            }
-            _ => {}
+        if !matches!(p, Progress::Stage(_)) {
+            lines(p)
         }
     };
+    report_inputs(&a.inputs)?;
+    report_inputs(&a.key_sheet)?;
     let t0 = Instant::now();
     // A sheet the survey cannot read (an own sheet's spec without a cancel mode) is a question
     // of the proposal, which is made from the files alone.
@@ -1050,7 +1429,7 @@ fn cmd_survey(a: SurveyArgs) -> Result<(), AppError> {
             eprintln!("omr: the scans were not surveyed: {e}");
             None
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let p = propose(&given, survey.as_ref(), &Context::new(&a.workspace));
@@ -1126,15 +1505,17 @@ fn cmd_survey(a: SurveyArgs) -> Result<(), AppError> {
         }
     }
     if asks > 0 {
-        return Err(AppError::Definition(format!(
-            "{asks} question(s) to answer before grading (see above): answer with --answer, or \
+        let questions = if asks == 1 { "question" } else { "questions" };
+        return Err(usage(format!(
+            "{asks} {questions} to answer before grading (see above): answer with --answer, or \
              change the files and survey again"
         )));
     }
     Ok(())
 }
 
-fn cmd_grade(g: GradeArgs) -> Result<(), AppError> {
+fn cmd_grade(g: GradeArgs) -> Result<(), CliError> {
+    let operator = actor("operator", &g.operator)?;
     let def = build_def(&g)?;
     if let Some(t) = &g.snapshot_time {
         omr_app::pipeline::check_snapshot_utc(t)?;
@@ -1142,13 +1523,13 @@ fn cmd_grade(g: GradeArgs) -> Result<(), AppError> {
     omr_app::keys::export_dir(&g.out)?;
     let proj = g.out.join("project.omrproj");
     if proj.exists() {
-        return Err(AppError::Input(
-            if proj.join("cache").join("session.json").exists() {
+        return Err(
+            AppError::Input(if proj.join("cache").join("session.json").exists() {
                 format!(
                     "{} already holds a graded exam; use a new --out folder (or `omr add --project \
                  {}` to add scans to it)",
                     g.out.display(),
-                    g.out.display()
+                    shell_arg(&g.out)
                 )
             } else {
                 format!(
@@ -1157,8 +1538,9 @@ fn cmd_grade(g: GradeArgs) -> Result<(), AppError> {
                     g.out.display(),
                     proj.display()
                 )
-            },
-        ));
+            })
+            .into(),
+        );
     }
     // Own sheets name their exam in the page code: a second project for the same exam (its
     // spec and key reused for another sitting) would accept the first one's sheets (SEC-04).
@@ -1174,45 +1556,40 @@ fn cmd_grade(g: GradeArgs) -> Result<(), AppError> {
              on purpose",
             def.exam_id,
             other.display(),
-            other.display()
-        )));
+            shell_arg(&other)
+        ))
+        .into());
     }
     let opts = GradeOptions {
         threads: g.threads,
         project_dir: Some(proj),
         snapshot_utc: g.snapshot_time.clone(),
-        operator: g.operator.clone(),
+        operator,
         max_pages: None,
         cancel: Default::default(),
     };
-    let quiet = g.quiet;
-    let progress = move |p: &Progress| {
-        if quiet {
-            return;
-        }
-        match p {
-            Progress::Started { pages, workers } => {
-                eprintln!("grading {pages} page(s) on {workers} worker(s)")
-            }
-            Progress::Page {
-                done, total, page, ..
-            } if *done == *total || *done % 25 == 0 => {
-                eprintln!(
-                    "  {done}/{total} pages ({} {}/{} auto)",
-                    page.page_id, page.auto_accepted, page.questions
-                )
-            }
-            Progress::Stage(s) => eprintln!("  stage: {s}"),
-            _ => {}
-        }
-    };
+    let progress = progress_lines("grading", g.quiet);
+    report_inputs(&g.inputs)?;
+    report_inputs(&g.key_sheet)?;
     let t0 = Instant::now();
     let mut p =
         ExamProject::grade_with_key_sheets(&def, &g.inputs, &g.key_sheet, &opts, &progress)?;
-    if own {
-        omr_app::keys::claim_exam(&def.exam_id, &g.out.join("project.omrproj"))?;
-    }
-    let sum = p.export(&g.out)?;
+    // The exam is saved: its sheets are claimed for it at once. A claim that cannot be recorded
+    // stops nothing (the exam is still exported and closed), and is said.
+    let claimed = if own {
+        omr_app::keys::claim_exam(&def.exam_id, &g.out.join("project.omrproj"))
+    } else {
+        Ok(())
+    };
+    let sum = match p.export(&g.out) {
+        Ok(sum) => sum,
+        Err(e) => {
+            if let Err(c) = claimed {
+                eprintln!("omr: {}", not_claimed(&g.out, c));
+            }
+            return Err(not_exported(p, "the graded exam", &g.out, e).into());
+        }
+    };
     let s = &p.session;
     let t = &s.timings;
     let q_total: usize = s.booklets.iter().map(|b| b.questions.len()).sum();
@@ -1263,11 +1640,18 @@ fn cmd_grade(g: GradeArgs) -> Result<(), AppError> {
     }
     print_page_problems(&p);
     println!("wrote {} file(s) to {}", sum.files.len(), g.out.display());
-    p.close()
+    if let Some(read) = to_read(&sum.files) {
+        println!("{read}");
+    }
+    p.close()?;
+    Ok(claimed.map_err(|e| not_claimed(&g.out, e))?)
 }
 
 /// The key sheets of an exam: how many, which versions, what waits for the instructor (the
-/// key itself is in the summary page, not on the terminal).
+/// key itself is in the summary page, not on the terminal). A refusal or a note names a sheet
+/// by its file and page, and the refusal of a sheet without a marker quotes its student-number
+/// grid as read: student numbers are masked as `review list` masks them, so a student's sheet
+/// given as a key sheet, or a file saved under a student number, never shows the number.
 fn print_key_sheets(p: &ExamProject, out: &Path) {
     let Some(sum) = p.key_sheet_summary(false) else {
         return;
@@ -1302,11 +1686,11 @@ fn print_key_sheets(p: &ExamProject, out: &Path) {
     for k in &sum.unusable {
         println!(
             "  NOT USED: {}",
-            k.refusal.as_deref().unwrap_or("version unknown")
+            omr_app::export::mask_numbers(k.refusal.as_deref().unwrap_or("version unknown"))
         );
     }
     for n in &sum.notes {
-        println!("  note: {n}");
+        println!("  note: {}", omr_app::export::mask_numbers(n));
     }
     if sum.pending {
         println!(
@@ -1319,7 +1703,8 @@ fn print_key_sheets(p: &ExamProject, out: &Path) {
 }
 
 /// Pages held out of grading (capture, registration, foreign sheets), each with its file, the
-/// reason and what to do (R10).
+/// reason and what to do (R10). Student numbers are masked as `review list` masks them: a file
+/// named by a student number never shows it.
 fn print_page_problems(p: &ExamProject) {
     let items: Vec<_> = p
         .queue(Some(Lane::Capture))
@@ -1338,7 +1723,7 @@ fn print_page_problems(p: &ExamProject) {
             "  {} {}: {}",
             it.code,
             format!("{:?}", it.severity).to_uppercase(),
-            it.detail
+            omr_app::export::mask_numbers(&it.detail)
         );
     }
     if items.len() > 20 {
@@ -1346,7 +1731,7 @@ fn print_page_problems(p: &ExamProject) {
     }
 }
 
-fn cmd_review(cmd: ReviewCmd) -> Result<(), AppError> {
+fn cmd_review(cmd: ReviewCmd) -> Result<(), CliError> {
     match cmd {
         ReviewCmd::List {
             project,
@@ -1430,6 +1815,10 @@ fn cmd_review(cmd: ReviewCmd) -> Result<(), AppError> {
                     }
                 }
             }
+            // The reveal and the crops are recorded: closing signs them into a checkpoint.
+            if reveal || crops.is_some() {
+                p.close()?;
+            }
             Ok(())
         }
         ReviewCmd::Resolve {
@@ -1446,6 +1835,7 @@ fn cmd_review(cmd: ReviewCmd) -> Result<(), AppError> {
             reviewer,
             no_export,
         } => {
+            let reviewer = actor("reviewer", &reviewer)?;
             let dir = project_dir(&project);
             let mut p = ExamProject::open(&dir, &reviewer)?;
             p.set_actor(&reviewer, "Reviewer");
@@ -1468,8 +1858,12 @@ fn cmd_review(cmd: ReviewCmd) -> Result<(), AppError> {
                     let d = decision.as_deref().ok_or_else(|| {
                         usage("give --decision, --defer, --escalate, --rescan or --undo")
                     })?;
-                    let d = Decision::parse(d, def.options, &def.forms)
-                        .ok_or_else(|| usage(format!("--decision {d}: not understood")))?;
+                    let d = Decision::parse(d, def.options, &def.forms).ok_or_else(|| {
+                        usage(format!(
+                            "--decision {d}: use a letter (A, B…), blank, multi:A+C, unreadable, \
+                             student:ID, not-on-roster, form:B, ack or void"
+                        ))
+                    })?;
                     if group {
                         Action::ApplyToGroup { decision: d }
                     } else {
@@ -1488,41 +1882,153 @@ fn cmd_review(cmd: ReviewCmd) -> Result<(), AppError> {
                 );
             }
             if !no_export {
-                reexport(&mut p, &dir)?;
+                p = reexport(p, &dir, &project)?;
             }
             println!("{} open item(s) remain", p.queue(None).len());
-            p.close()
+            Ok(p.close()?)
         }
     }
 }
 
-/// Re-exports a project into the folder that holds its package.
-fn reexport(p: &mut ExamProject, dir: &Path) -> Result<(), AppError> {
+/// Re-exports a project into the folder that holds its package, after a change that is saved by
+/// then: when the files cannot be written, the exam is closed even so ([`not_exported`]).
+/// `project` is the exam as the command was given it.
+fn reexport(mut p: ExamProject, dir: &Path, project: &Path) -> Result<ExamProject, AppError> {
     let out = dir
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| dir.to_path_buf());
-    let s = p.export(&out)?;
-    println!("re-exported {} file(s) to {}", s.files.len(), out.display());
-    Ok(())
+    match p.export(&out) {
+        Ok(s) => {
+            println!("re-exported {} file(s) to {}", s.files.len(), out.display());
+            print_removed(&s.removed);
+            if let Some(read) = to_read(&s.files) {
+                println!("{read}");
+            }
+            Ok(p)
+        }
+        Err(e) => Err(not_exported(p, "the change", project, e)),
+    }
 }
 
-fn cmd_add(a: AddArgs) -> Result<(), AppError> {
+/// Names the files of an earlier export that an export removed: those it does not write again
+/// (the exports of a key since replaced, for one), which nobody had changed since.
+fn print_removed(removed: &[String]) {
+    if !removed.is_empty() {
+        println!(
+            "removed {} file(s) of an earlier export that this one does not write again: {}",
+            removed.len(),
+            removed.join(", ")
+        );
+    }
+}
+
+/// The error of result files that could not be written after `what` was saved: the exam is
+/// closed even so, and the operator is told that `what` is kept, so that the command is not run
+/// again to make it twice, and how to write the files once the cause (the error) is fixed.
+fn not_exported(p: ExamProject, what: &str, project: &Path, e: AppError) -> AppError {
+    // What was saved stays saved if closing fails too: the error to fix is the export's.
+    let _ = p.close();
+    eprintln!(
+        "omr: {what} is saved; only the result files were not written. Fix the cause below, then \
+         run: omr export --project {}",
+        shell_arg(project)
+    );
+    e
+}
+
+/// The error of a graded exam's claim on this computer (`omr_app::keys::claim_exam`) that could
+/// not be recorded: the exam is kept even so, and the operator is told that it is saved, so that
+/// it is not graded again, and that its sheets would not be refused if graded into another
+/// folder.
+fn not_claimed(out: &Path, e: AppError) -> AppError {
+    eprintln!(
+        "omr: the graded exam is saved, but this computer could not record that its sheets were \
+         graded into {}, so grading them into another folder would not be refused. Fix the cause \
+         below",
+        out.display()
+    );
+    e
+}
+
+/// Where the exam's latest saved snapshot stands in its audit log (`None`: none is recorded, or
+/// the exam is not open for writing): a command that saved the exam moved it on.
+fn saved_at(p: &ExamProject) -> Option<i64> {
+    p.store()?.snapshot_binding().ok().flatten().map(|b| b.seq)
+}
+
+/// The error of scans or key sheets (`what`: "the scans") added and saved after which the rest
+/// failed (`e`, e.g. this computer's copy of the exam's checkpoint that could not be kept): the
+/// exam is closed even so, and the operator is told what was added and saved, so that the scans
+/// or key sheets are not added a second time, and how to write the result files once the cause is
+/// fixed. `booklets` were the exam's before.
+fn added_and_saved(
+    p: ExamProject,
+    what: &str,
+    booklets: usize,
+    project: &Path,
+    e: AppError,
+) -> AppError {
+    let batch = p
+        .store()
+        .map(|s| s.batch_id().to_string())
+        .unwrap_or_default();
+    let (after, open) = (p.session.booklets.len(), p.queue(None).len());
+    // What was saved stays saved if closing fails too: the error to fix is the one given.
+    let _ = p.close();
+    eprintln!(
+        "omr: {what} are added and saved as {batch} (booklets {booklets} → {after}, {open} open \
+         item(s)), but the result files were not written. Fix the cause below, then run: omr \
+         export --project {}",
+        shell_arg(project)
+    );
+    e
+}
+
+/// Scans or key sheets (`what`: "the scans") added to the exam `p` by `add`, which saves the exam
+/// with them: the exam, and what `add` reports. An error after the exam was saved with them (its
+/// saved state moved on: [`saved_at`]) is [`added_and_saved`]'s.
+fn add_to<T>(
+    mut p: ExamProject,
+    what: &str,
+    project: &Path,
+    add: impl FnOnce(&mut ExamProject) -> Result<T, AppError>,
+) -> Result<(ExamProject, T), AppError> {
+    let (saved, booklets) = (saved_at(&p), p.session.booklets.len());
+    match add(&mut p) {
+        Ok(r) => Ok((p, r)),
+        // Saved with them: only what follows the save failed.
+        Err(e) if saved_at(&p).is_some_and(|s| saved != Some(s)) => {
+            Err(added_and_saved(p, what, booklets, project, e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn cmd_add(a: AddArgs) -> Result<(), CliError> {
+    let operator = actor("operator", &a.operator)?;
     if let Some(t) = &a.snapshot_time {
         omr_app::pipeline::check_snapshot_utc(t)?;
     }
     let dir = project_dir(&a.project);
-    let mut p = ExamProject::open(&dir, &a.operator)?;
-    p.set_actor(&a.operator, "Instructor");
+    let mut p = ExamProject::open(&dir, &operator)?;
+    p.set_actor(&operator, "Instructor");
     let opts = GradeOptions {
         threads: a.threads,
         project_dir: None,
         snapshot_utc: a.snapshot_time.clone(),
-        operator: a.operator.clone(),
+        operator,
         max_pages: None,
         cancel: Default::default(),
     };
-    let r = p.add_scans(&a.inputs, &opts, &|_| {})?;
+    report_inputs(&a.inputs)?;
+    let (mut p, r) = add_to(p, "the scans", &a.project, |p| {
+        p.add_scans(
+            &a.inputs,
+            &opts,
+            &progress_lines("grading the exam again:", a.quiet),
+        )
+    })?;
     println!(
         "{}: {} file(s), {} new page(s), {} already imported (CAP-011); booklets {} → {}; \
          {} review decision(s) carried over, {} conflict(s) (SYS-032) queued",
@@ -1537,13 +2043,13 @@ fn cmd_add(a: AddArgs) -> Result<(), AppError> {
     );
     println!("{} open item(s)", p.queue(None).len());
     if !a.no_export {
-        reexport(&mut p, &dir)?;
+        p = reexport(p, &dir, &a.project)?;
     }
     if let Some(why) = p.session.release_blocked() {
         println!("release blocked: {why}");
     }
     print_page_problems(&p);
-    p.close()
+    Ok(p.close()?)
 }
 
 fn cmd_release(
@@ -1551,7 +2057,8 @@ fn cmd_release(
     reason: Option<&str>,
     note: Option<&str>,
     operator: &str,
-) -> Result<(), AppError> {
+) -> Result<(), CliError> {
+    let operator = &actor("operator", operator)?;
     let dir = project_dir(project);
     let mut p = ExamProject::open(&dir, operator)?;
     p.set_actor(operator, "Instructor");
@@ -1567,7 +2074,7 @@ fn cmd_release(
         r.key_version,
         &r.results_sha384[..16]
     );
-    reexport(&mut p, &dir)?;
+    p = reexport(p, &dir, project)?;
     let out = dir.parent().map(Path::to_path_buf).unwrap_or_default();
     if out.join(omr_app::export::BLACKBOARD_FILE).exists() {
         println!(
@@ -1581,7 +2088,7 @@ fn cmd_release(
     if absent > 0 {
         println!("{absent} roster student(s) handed in no sheet: listed as absent in results.csv");
     }
-    p.close()
+    Ok(p.close()?)
 }
 
 fn cmd_export(project: &Path, out: Option<&Path>, column: Option<&str>) -> Result<(), AppError> {
@@ -1596,6 +2103,10 @@ fn cmd_export(project: &Path, out: Option<&Path>, column: Option<&str>) -> Resul
     };
     let s = p.export(&out)?;
     println!("exported {} file(s) to {}", s.files.len(), out.display());
+    print_removed(&s.removed);
+    if let Some(read) = to_read(&s.files) {
+        println!("{read}");
+    }
     if let Some(c) = column {
         // Its own file: the manifest of `export` lists the new-column upload.
         let f = out.join(format!(
@@ -1618,13 +2129,45 @@ fn cmd_export(project: &Path, out: Option<&Path>, column: Option<&str>) -> Resul
     p.close()
 }
 
+/// The line naming the files of an export to open to read or print: Excel opens a CSV without
+/// the leading zeros of student numbers, and on some systems garbles its Arabic. `None` for an
+/// exam not scored yet (no results to read).
+fn to_read(files: &[String]) -> Option<String> {
+    let named: Vec<&str> = [("results", ".xlsx"), ("report", ".html")]
+        .iter()
+        .filter_map(|(start, end)| {
+            files
+                .iter()
+                .find(|f| f.starts_with(start) && f.ends_with(end))
+                .map(String::as_str)
+        })
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "to read or print: {} (the .csv files are for other programs)",
+            named.join(", ")
+        )
+    })
+}
+
+/// `A`, `A and B`, `A, B and C`.
+fn and_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
 /// `--answer` values: `7=B` or `A:7=B` (version named), resolved against the versions read
-/// from key sheets and `--version`.
+/// from key sheets and `--version`. With no version named and none waiting, there is no row
+/// to decide: the confirmation refuses before it reads one, saying why (the key is confirmed
+/// already, the exam has no key sheets, or one cannot be read).
 fn parse_answers(
     p: &ExamProject,
     version: Option<usize>,
     answers: &[String],
-) -> Result<Vec<omr_app::model::KeyRowDecision>, AppError> {
+) -> Result<Vec<omr_app::model::KeyRowDecision>, CliError> {
     let forms = &p.session.definition.forms;
     let ks = &p.session.key_sheets;
     let waiting: Vec<usize> = ks
@@ -1632,6 +2175,9 @@ fn parse_answers(
         .into_iter()
         .filter(|f| !ks.is_confirmed(*f))
         .collect();
+    if version.is_none() && waiting.is_empty() {
+        return Ok(Vec::new());
+    }
     let find = |v: &str| {
         forms
             .iter()
@@ -1656,10 +2202,16 @@ fn parse_answers(
                 None => match (version, waiting.as_slice()) {
                     (Some(v), _) => (v, lhs),
                     (None, [only]) => (*only, lhs),
-                    _ => {
+                    (None, several) => {
+                        let names: Vec<&str> = several
+                            .iter()
+                            .map(|&f| forms.get(f).map_or("?", String::as_str))
+                            .collect();
+                        let first = names.first().copied().unwrap_or("A");
                         return Err(usage(format!(
-                            "--answer {a}: several versions wait for confirmation; name the \
-                             version (A:{a}) or pass --version"
+                            "--answer {a}: versions {} wait for confirmation; name one \
+                             ({first}:{a}) or pass --version {first}",
+                            and_list(&names)
                         )));
                     }
                 },
@@ -1680,7 +2232,7 @@ fn parse_answers(
         .collect()
 }
 
-fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
+fn cmd_key(cmd: KeyCmd) -> Result<(), CliError> {
     match cmd {
         KeyCmd::Read {
             inputs,
@@ -1691,20 +2243,49 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
             let mut def = definition(&e, None)?;
             def.validate()?;
             omr_app::keys::export_dir(&out)?;
+            report_inputs(&inputs)?;
             let p = omr_app::keysheet::read_key_sheets(&def, &inputs, threads)?;
             let sum = p.key_sheet_summary(true).ok_or_else(|| {
                 AppError::Input("no sheet could be read from the key-sheet files".into())
             })?;
             def = p.session.definition.clone();
-            let html = omr_app::keysheet::summary_html(
-                &sum,
-                &format!(
+            let csv = p.key_sheet_csv();
+            // A read without a key names no command to grade with it.
+            let next = match csv {
+                Some(_) => format!(
                     "omr grade <scans> --template … --questions {} --key {}",
                     def.questions,
                     shell_arg(&out.join("key.csv"))
                 ),
-            );
-            omr_app::keys::write_private(&out.join("key_summary.html"), html.as_bytes())?;
+                None => String::new(),
+            };
+            let html = omr_app::keysheet::summary_html(&sum, &next);
+            // The key file of an earlier read is taken away first, and this read's is written
+            // after its summary, so that a key file never stands beside a summary that is not
+            // its own, even when the run stops between the two. A summary that cannot be written
+            // leaves the folder as it was: the key file taken away is put back.
+            let key_file = out.join("key.csv");
+            let earlier = match std::fs::read(&key_file) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(io_at(&key_file, e).into()),
+            };
+            if earlier.is_some() {
+                std::fs::remove_file(&key_file).map_err(|e| io_at(&key_file, e))?;
+            }
+            if let Err(e) = write_private(&out.join("key_summary.html"), html.as_bytes()) {
+                if let Some(b) = &earlier
+                    && let Err(r) = omr_app::keys::write_private(&key_file, b)
+                {
+                    eprintln!(
+                        "omr: {}: the key file of an earlier read was taken away and could not be \
+                         put back ({}). Fix the cause below, then run this read again",
+                        key_file.display(),
+                        io_words(&r)
+                    );
+                }
+                return Err(e.into());
+            }
             let mut problems = Vec::new();
             for v in &sum.versions {
                 println!(
@@ -1727,8 +2308,10 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                     ));
                 }
             }
+            // Masked as `review list` masks it, here and in the closing error: the refusal
+            // names the file and quotes the student-number grid as read.
             for k in &sum.unusable {
-                let why = k.refusal.clone().unwrap_or_default();
+                let why = omr_app::export::mask_numbers(k.refusal.as_deref().unwrap_or_default());
                 println!("NOT USED: {why}");
                 problems.push(why);
             }
@@ -1747,9 +2330,9 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                         .join(", ")
                 );
             }
-            match p.key_sheet_csv() {
+            match csv {
                 Some(csv) => {
-                    omr_app::keys::write_private(&out.join("key.csv"), csv.as_bytes())?;
+                    write_private(&out.join("key.csv"), csv.as_bytes())?;
                     println!(
                         "wrote {} and {}: check every row of the summary before grading with \
                          --key",
@@ -1765,8 +2348,13 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                     );
                 }
                 None => println!(
-                    "wrote {}; no key.csv: no key sheet could be read",
-                    out.join("key_summary.html").display()
+                    "wrote {}; no key.csv: no key sheet could be read{}",
+                    out.join("key_summary.html").display(),
+                    if earlier.is_some() {
+                        " (the key.csv of an earlier read is taken away)"
+                    } else {
+                        ""
+                    }
                 ),
             }
             if problems.is_empty() {
@@ -1776,7 +2364,8 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                     "the key is not complete: {}; see {}",
                     problems.join("; "),
                     out.join("key_summary.html").display()
-                )))
+                ))
+                .into())
             }
         }
         KeyCmd::Summary { project, out } => {
@@ -1798,10 +2387,10 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                 &sum,
                 &format!("omr key confirm --project {}", shell_arg(&project)),
             );
-            omr_app::keys::write_private(&f, html.as_bytes())?;
+            write_private(&f, html.as_bytes())?;
             print_key_sheets(&p, &exam_dir);
             println!("wrote {}", f.display());
-            p.close()
+            Ok(p.close()?)
         }
         KeyCmd::Confirm {
             project,
@@ -1812,6 +2401,7 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
             operator,
             no_export,
         } => {
+            let operator = actor("operator", &operator)?;
             let dir = project_dir(&project);
             let mut p = ExamProject::open(&dir, &operator)?;
             p.set_actor(&operator, "Instructor");
@@ -1831,8 +2421,14 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                 ),
             };
             let decisions = parse_answers(&p, v, &answer)?;
-            let r =
-                p.confirm_key_sheets(v, decisions, reason_of(reason.as_deref(), note.as_deref()))?;
+            // A refusal that names the key sheets holding the run is masked as `review list`
+            // masks it: their texts name each file and quote its student-number grid as read.
+            let r = p
+                .confirm_key_sheets(v, decisions, reason_of(reason.as_deref(), note.as_deref()))
+                .map_err(|e| match e {
+                    AppError::Review(m) => AppError::Review(omr_app::export::mask_numbers(&m)),
+                    e => e,
+                })?;
             println!("confirmed the key of version(s) {}", r.confirmed.join(", "));
             for w in &r.warnings {
                 println!("  warning: {w}");
@@ -1852,7 +2448,7 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                 }
             }
             if !no_export {
-                reexport(&mut p, &dir)?;
+                p = reexport(p, &dir, &project)?;
             }
             match p.session.release_blocked() {
                 Some(why) => println!(
@@ -1864,7 +2460,7 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                     shell_arg(&project)
                 ),
             }
-            p.close()
+            Ok(p.close()?)
         }
         KeyCmd::Replace {
             project,
@@ -1874,7 +2470,9 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
             note,
             operator,
             no_export,
+            quiet,
         } => {
+            let operator = actor("operator", &operator)?;
             let dir = project_dir(&project);
             let mut p = ExamProject::open(&dir, &operator)?;
             p.set_actor(&operator, "Instructor");
@@ -1889,7 +2487,14 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                     max_pages: None,
                     cancel: Default::default(),
                 };
-                let r = p.add_key_sheets(&from_key_sheets, &opts, &|_| {})?;
+                report_inputs(&from_key_sheets)?;
+                let (mut p, r) = add_to(p, "the key sheets", &project, |p| {
+                    p.add_key_sheets(
+                        &from_key_sheets,
+                        &opts,
+                        &progress_lines("grading the exam again:", quiet),
+                    )
+                })?;
                 println!(
                     "{}: {} key-sheet file(s) added to the exam (their originals are stored with \
                      the scans)",
@@ -1900,10 +2505,10 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| dir.clone());
                 if !no_export {
-                    reexport(&mut p, &dir)?;
+                    p = reexport(p, &dir, &project)?;
                 }
                 print_key_sheets(&p, &out);
-                return p.close();
+                return Ok(p.close()?);
             }
             let key = key.ok_or_else(|| usage("give --key FILE or --from-key-sheets FILE…"))?;
             let def = &p.session.definition;
@@ -1926,12 +2531,12 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
             let k = p.session.key.as_ref().map_or(0, |k| k.version);
             println!("key version {k} in force; the exam was rescored");
             if !no_export {
-                reexport(&mut p, &dir)?;
+                p = reexport(p, &dir, &project)?;
             }
             if let Some(why) = p.session.release_blocked() {
                 println!("release blocked: {why}");
             }
-            p.close()
+            Ok(p.close()?)
         }
         KeyCmd::Set {
             project,
@@ -1943,6 +2548,7 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
             operator,
             no_export,
         } => {
+            let operator = actor("operator", &operator)?;
             let dir = project_dir(&project);
             let mut p = ExamProject::open(&dir, &operator)?;
             p.set_actor(&operator, "Instructor");
@@ -1959,6 +2565,13 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
                         ))
                     })?,
             };
+            let n = p.session.definition.questions;
+            if question == 0 || question > u32::from(n) {
+                return Err(AppError::NotFound(format!(
+                    "question {question}: this exam has questions 1 to {n}"
+                ))
+                .into());
+            }
             p.set_key_with_reason(
                 f,
                 question,
@@ -1968,20 +2581,21 @@ fn cmd_key(cmd: KeyCmd) -> Result<(), AppError> {
             let k = p.session.key.as_ref().map_or(0, |k| k.version);
             println!("key version {k} in force; the exam was rescored");
             if !no_export {
-                reexport(&mut p, &dir)?;
+                p = reexport(p, &dir, &project)?;
             }
-            p.close()
+            Ok(p.close()?)
         }
     }
 }
 
-fn cmd_bench(b: BenchArgs) -> Result<(), AppError> {
+fn cmd_bench(b: BenchArgs) -> Result<(), CliError> {
     let def = {
         let mut d = definition(&b.exam, None)?;
         d.key = KeySource::Inferred;
         d.validate()?;
         d
     };
+    report_inputs(&b.corpus)?;
     let paths = omr_app::ingest::collect_paths(&b.corpus)?;
     let sources: Vec<omr_app::ingest::SourceFile> = paths
         .iter()
@@ -2031,14 +2645,11 @@ fn cmd_bench(b: BenchArgs) -> Result<(), AppError> {
         }));
     }
     // Time to first result: the first `--first` sheets end to end (store + exports).
-    let scratch = b
-        .scratch
-        .clone()
-        .unwrap_or_else(|| std::env::temp_dir().join("omr-bench"));
-    std::fs::create_dir_all(&scratch)?;
+    let scratch = &b.scratch;
+    std::fs::create_dir_all(scratch).map_err(|e| io_at(scratch, e))?;
     let first_dir = scratch.join(format!("ttfr-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&first_dir);
-    std::fs::create_dir_all(&first_dir)?;
+    std::fs::create_dir_all(&first_dir).map_err(|e| io_at(&first_dir, e))?;
     // The run spools copies of the originals: removed on every exit path, errors included.
     struct RemoveOnDrop(PathBuf);
     impl Drop for RemoveOnDrop {
@@ -2080,12 +2691,13 @@ fn cmd_bench(b: BenchArgs) -> Result<(), AppError> {
         std::fs::write(
             o,
             serde_json::to_vec_pretty(&report).map_err(|e| AppError::Internal(e.to_string()))?,
-        )?;
+        )
+        .map_err(|e| io_at(o, e))?;
     }
     Ok(())
 }
 
-fn cmd_import(cmd: ImportCmd) -> Result<(), AppError> {
+fn cmd_import(cmd: ImportCmd) -> Result<(), CliError> {
     match cmd {
         ImportCmd::Remark {
             workbooks,
@@ -2100,11 +2712,19 @@ fn cmd_import(cmd: ImportCmd) -> Result<(), AppError> {
                 return Ok(());
             }
             let out = out.ok_or_else(|| usage("give --out DIR (or --dry-run)"))?;
-            let files = imp.write(&out)?;
-            for f in &files {
+            let written = imp.write(&out)?;
+            for f in &written.files {
                 println!("wrote {}", f.display());
             }
-            let clo = files
+            if let Some(f) = &written.removed {
+                println!(
+                    "removed {}, written by an earlier import: this import has no learning \
+                     objectives",
+                    f.display()
+                );
+            }
+            let clo = written
+                .files
                 .iter()
                 .find(|f| f.ends_with("clo.csv"))
                 .map(|f| format!(" --clo {}", shell_arg(f)))
@@ -2120,7 +2740,7 @@ fn cmd_import(cmd: ImportCmd) -> Result<(), AppError> {
     }
 }
 
-fn cmd_clo(cmd: CloCmd) -> Result<(), AppError> {
+fn cmd_clo(cmd: CloCmd) -> Result<(), CliError> {
     match cmd {
         CloCmd::Approve {
             project,
@@ -2129,6 +2749,8 @@ fn cmd_clo(cmd: CloCmd) -> Result<(), AppError> {
             operator,
             no_export,
         } => {
+            let operator = actor("operator", &operator)?;
+            let approver = actor("approver", &approver)?;
             let dir = project_dir(&project);
             let mut p = ExamProject::open(&dir, &operator)?;
             p.set_actor(&operator, "Coordinator");
@@ -2138,9 +2760,9 @@ fn cmd_clo(cmd: CloCmd) -> Result<(), AppError> {
                  MappingApproved); the TP-154 tables leave the draft watermark"
             );
             if !no_export {
-                reexport(&mut p, &dir)?;
+                p = reexport(p, &dir, &project)?;
             }
-            p.close()
+            Ok(p.close()?)
         }
         CloCmd::Replace {
             project,
@@ -2148,6 +2770,7 @@ fn cmd_clo(cmd: CloCmd) -> Result<(), AppError> {
             operator,
             no_export,
         } => {
+            let operator = actor("operator", &operator)?;
             let dir = project_dir(&project);
             let mut p = ExamProject::open(&dir, &operator)?;
             p.set_actor(&operator, "Coordinator");
@@ -2174,14 +2797,14 @@ fn cmd_clo(cmd: CloCmd) -> Result<(), AppError> {
                 );
             }
             if !no_export {
-                reexport(&mut p, &dir)?;
+                p = reexport(p, &dir, &project)?;
             }
-            p.close()
+            Ok(p.close()?)
         }
     }
 }
 
-fn cmd_compare(cmd: CompareCmd) -> Result<(), AppError> {
+fn cmd_compare(cmd: CompareCmd) -> Result<(), CliError> {
     match cmd {
         CompareCmd::Remark {
             project,
@@ -2193,6 +2816,7 @@ fn cmd_compare(cmd: CompareCmd) -> Result<(), AppError> {
             queue,
             operator,
         } => {
+            let operator = actor("operator", &operator)?;
             let dir = project_dir(&project);
             let mut p = ExamProject::open(&dir, &operator)?;
             let wbs = omr_app::remark::read_workbook_files(&workbooks)?;
@@ -2287,14 +2911,36 @@ fn cmd_compare(cmd: CompareCmd) -> Result<(), AppError> {
                 summary.files.len(),
                 out.display()
             );
-            p.close()
+            Ok(p.close()?)
         }
     }
 }
 
-fn run(cli: Cli) -> Result<(), AppError> {
+/// Runs a command that writes into the output folder `dir`, made when it is missing: when the
+/// command fails, the folders made for `dir` are taken away again while empty, so that a failed
+/// run leaves no folder behind (`grade` and `key read` make theirs before they look for the
+/// scans, `import remark` before it signs and writes its files).
+fn in_output_folder<E>(dir: &Path, command: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    let missing: Vec<PathBuf> = dir
+        .ancestors()
+        .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
+        .map(Path::to_path_buf)
+        .collect();
+    let result = command();
+    if result.is_err() {
+        // Innermost first: a folder that holds anything stays, and so do the ones above it.
+        for d in &missing {
+            if std::fs::remove_dir(d).is_err() {
+                break;
+            }
+        }
+    }
+    result
+}
+
+fn run(cli: Cli) -> Result<(), CliError> {
     match cli.cmd {
-        Cmd::Templates { example_spec } => cmd_templates(example_spec),
+        Cmd::Templates { example_spec } => Ok(cmd_templates(example_spec)?),
         Cmd::Sheet {
             cmd:
                 SheetCmd::Render {
@@ -2306,12 +2952,31 @@ fn run(cli: Cli) -> Result<(), AppError> {
                 },
         } => cmd_render(&spec, &out, copies, key_out.as_deref(), new_key),
         Cmd::Survey(a) => cmd_survey(a),
-        Cmd::Grade(g) => cmd_grade(g),
+        Cmd::Grade(g) => {
+            let out = g.out.clone();
+            in_output_folder(&out, || cmd_grade(g))
+        }
         Cmd::Add(a) => cmd_add(a),
         Cmd::Review { cmd } => cmd_review(cmd),
-        Cmd::Key { cmd } => cmd_key(cmd),
+        Cmd::Key { cmd } => match &cmd {
+            KeyCmd::Read { out, .. } => {
+                let out = out.clone();
+                in_output_folder(&out, || cmd_key(cmd))
+            }
+            _ => cmd_key(cmd),
+        },
         Cmd::Bench(b) => cmd_bench(b),
-        Cmd::Import { cmd } => cmd_import(cmd),
+        Cmd::Import { cmd } => match &cmd {
+            ImportCmd::Remark {
+                out: Some(out),
+                dry_run: false,
+                ..
+            } => {
+                let out = out.clone();
+                in_output_folder(&out, || cmd_import(cmd))
+            }
+            _ => cmd_import(cmd),
+        },
         Cmd::Clo { cmd } => cmd_clo(cmd),
         Cmd::Compare { cmd } => cmd_compare(cmd),
         Cmd::Release {
@@ -2324,28 +2989,35 @@ fn run(cli: Cli) -> Result<(), AppError> {
             project,
             out,
             blackboard_column,
-        } => cmd_export(&project, out.as_deref(), blackboard_column.as_deref()),
+        } => Ok(cmd_export(
+            &project,
+            out.as_deref(),
+            blackboard_column.as_deref(),
+        )?),
     }
 }
 
-/// A path as one shell argument in a printed next command: quoted when it holds a space or a
-/// character the shell would split on (`omr review list --project '/home/x/OMR Exams/cs211'`).
-fn shell_arg(p: &Path) -> String {
-    let s = p.display().to_string();
-    if s.chars()
-        .all(|c| c.is_alphanumeric() || "/._-+:,@".contains(c))
-    {
-        s
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+/// A mistake the parser finds in the command line, said as every other usage mistake (exit 2):
+/// clap's words after `omr: `, in place of its `error: `, with the usage line and the pointer
+/// to `--help` it adds. Help and the version (on stdout, exit 0), and the help a command given
+/// without its subcommand prints (exit 2), are printed as clap prints them.
+fn parse_mistake(e: &clap::Error) -> CliError {
+    let text = e.render().to_string();
+    match text.strip_prefix("error: ") {
+        Some(words) => usage(words.trim_end()),
+        None => e.exit(),
     }
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    // A panic is an internal error (exit 70), never Rust's default 101.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli)))
-        .unwrap_or_else(|_| Err(AppError::Internal("unexpected panic (see above)".into())));
+    let result = match Cli::try_parse() {
+        // A panic is an internal error (exit 70), never Rust's default 101.
+        Ok(cli) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cli)))
+            .unwrap_or_else(|_| {
+                Err(AppError::Internal("unexpected panic (see above)".into()).into())
+            }),
+        Err(e) => Err(parse_mistake(&e)),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -2357,21 +3029,149 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::shell_arg;
-    use std::path::Path;
+    use super::*;
+    use clap::CommandFactory;
+    use clap::builder::StyledStr;
 
-    /// A printed next command can be pasted as is, also for a folder with a space (README:
-    /// `~/OMR Exams/…`).
+    /// What help never names: a spec section, a requirement or decision ID, a name of the code.
+    const NOT_IN_HELP: &[&str] = &[
+        "§",
+        "(A2)",
+        "(A3)",
+        "Q-08",
+        "TemplateSpec",
+        "MappingApproved",
+        "MappingReplaced",
+        "parallel_run_disagreement",
+        "engine",
+    ];
+
+    /// The help texts of `c`, its options and its subcommands that break the rules, each named
+    /// by the command line that shows it.
+    fn help_faults(c: &clap::Command, path: &str, faults: &mut Vec<String>) {
+        let text = |s: Option<&StyledStr>| s.map(ToString::to_string).unwrap_or_default();
+        let mut judge = |what: String, summary: String, rest: Vec<String>| {
+            if summary.is_empty() || summary.contains('\n') || summary.chars().count() > 72 {
+                faults.push(format!("{what}: summary {summary:?}"));
+            }
+            for t in std::iter::once(&summary).chain(&rest) {
+                if let Some(w) = NOT_IN_HELP.iter().find(|w| t.contains(*w)) {
+                    faults.push(format!("{what}: {w:?} in {t:?}"));
+                }
+            }
+        };
+        judge(
+            path.to_string(),
+            text(c.get_about()),
+            vec![
+                text(c.get_long_about()),
+                text(c.get_before_help()),
+                text(c.get_after_help()),
+            ],
+        );
+        for a in c.get_arguments() {
+            judge(
+                format!("{path} {}", a.get_id()),
+                text(a.get_help()),
+                vec![text(a.get_long_help())],
+            );
+        }
+        for s in c.get_subcommands() {
+            help_faults(s, &format!("{path} {}", s.get_name()), faults);
+        }
+    }
+
+    /// Every command and option says what it does in one line of at most 72 characters, and no
+    /// help names a spec section or a name of the code. The program is `omr` wherever it runs,
+    /// also where its file is `omr.exe`.
     #[test]
-    fn next_commands_quote_paths_the_shell_would_split() {
+    fn help_says_each_command_in_one_short_line_and_names_no_spec_section() {
+        let cli = Cli::command();
+        cli.clone().debug_assert();
+        let mut faults = Vec::new();
+        if cli.get_bin_name() != Some("omr") {
+            faults.push(format!("omr: named {:?}", cli.get_bin_name()));
+        }
+        help_faults(&cli, "omr", &mut faults);
+        assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// A progress line says the share of the pages done and, until the last, about how long the
+    /// rest takes at the pace so far; before any page there is no pace to say.
+    #[test]
+    fn a_progress_line_says_the_share_done_and_about_how_long_is_left() {
+        let start = (0, 0.0);
         assert_eq!(
-            shell_arg(Path::new("out/cs211-midterm_1")),
-            "out/cs211-midterm_1"
+            pages_done(25, 150, 10_000.0, start),
+            "25/150 pages (17 %), about 50 s left"
         );
         assert_eq!(
-            shell_arg(Path::new("/home/u/OMR Exams/cs211")),
-            "'/home/u/OMR Exams/cs211'"
+            pages_done(149, 150, 298_000.0, start),
+            "149/150 pages (99 %), about 2 s left"
         );
-        assert_eq!(shell_arg(Path::new("it's")), "'it'\\''s'");
+        assert_eq!(
+            pages_done(25, 600, 25_000.0, start),
+            "25/600 pages (4 %), about 10 min left"
+        );
+        assert_eq!(
+            pages_done(150, 150, 300_000.0, start),
+            "150/150 pages (100 %)"
+        );
+        assert_eq!(pages_done(0, 150, 0.0, start), "0/150 pages (0 %)");
+        assert_eq!(pages_done(0, 0, 0.0, start), "0/0 pages (100 %)");
+    }
+
+    /// The time left is measured from the first page done: the time a run takes to read its
+    /// files before it is no page's. A first page after 30 s, then one a second, leaves about
+    /// 2 min for the last 124 pages, not the 4 min the time since the start would say.
+    #[test]
+    fn the_time_left_is_measured_from_the_first_page() {
+        let page = |done: usize| Progress::Page {
+            done,
+            total: 150,
+            elapsed_ms: (29 + done) as f64 * 1e3,
+            page: omr_app::ProvisionalPage {
+                page_id: String::new(),
+                questions: 0,
+                auto_accepted: 0,
+                worst_code: None,
+            },
+        };
+        let words = progress_words("grading");
+        let lines: Vec<String> = (1..=50).filter_map(|d| words(&page(d))).collect();
+        assert_eq!(
+            lines,
+            [
+                "  25/150 pages (17 %), about 2 min left",
+                "  50/150 pages (33 %), about 2 min left"
+            ]
+        );
+        assert_eq!(
+            pages_done(26, 150, 55_000.0, (1, 30_000.0)),
+            "26/150 pages (17 %), about 2 min left"
+        );
+    }
+
+    /// A roster's warning says once that it is the roster's, as the desktop's Scan log says it:
+    /// one that names the student's line in the file as it is, never "roster: roster line 3",
+    /// any other after "roster: ". A student number in it is masked either way.
+    #[test]
+    fn a_roster_warning_says_once_that_it_is_the_rosters() {
+        assert_eq!(
+            roster_warning("roster line 3: no name"),
+            "roster line 3: no name"
+        );
+        assert_eq!(
+            roster_warning("IDs of different lengths: 9 × 9 characters, 1 × 10 characters"),
+            "roster: IDs of different lengths: 9 × 9 characters, 1 × 10 characters"
+        );
+        assert_eq!(
+            roster_warning(
+                "roster row 4: leading zeros restored (900000017 → 0900000017) under the IAU \
+                 student-ID scheme"
+            ),
+            "roster row 4: leading zeros restored (••••••017 → •••••••017) under the IAU \
+             student-ID scheme"
+        );
     }
 }

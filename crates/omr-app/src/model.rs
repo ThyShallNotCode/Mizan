@@ -19,7 +19,8 @@ pub const SESSION_SCHEMA: u32 = 1;
 pub struct SourceInfo {
     /// File name.
     pub name: String,
-    /// SHA-384 of the bytes.
+    /// SHA-384 of the bytes; for a file that could not be read, which has none, a hash of its
+    /// path, kept for its page ID.
     pub sha384: String,
     /// BLAKE3 address in the project's object store.
     pub blake3: Option<String>,
@@ -490,10 +491,10 @@ pub struct Session {
     pub manifest: EngineManifest,
     /// Inputs.
     pub sources: Vec<SourceInfo>,
-    /// Pages in canonical order (source SHA-384, page index), key sheets (§10.1) after every
-    /// other page so the students' page indices never depend on them. Persisted once, apart from the
-    /// session (`pages.json`): pages never change after grading, the session does with every
-    /// review action.
+    /// Pages in canonical order (source SHA-384, page index; files that could not be read after
+    /// them, by file name), key sheets (§10.1) after every other page so the students' page
+    /// indices never depend on them. Persisted once, apart from the session (`pages.json`): pages
+    /// never change after grading, the session does with every review action.
     #[serde(skip, default)]
     pub pages: Vec<PageState>,
     /// Booklets in canonical order. Persisted apart from the session header, in chunks

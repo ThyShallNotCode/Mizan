@@ -5,9 +5,11 @@
 
 use crate::AppError;
 use crate::app::ExamProject;
+use crate::keys::Platform;
 use crate::model::{FormSource, PageStatus, ResponseStatus};
 use crate::review::Lane;
 use omr_model::{Response, Severity};
+use omr_report::text::points;
 use omr_report::{
     ExportManifest, Headers, HtmlReport, ItemAnalysis, ReportMeta, ResultsTable, Sheet,
     StudentInfo, Tp154, Tp154Labels,
@@ -15,16 +17,20 @@ use omr_report::{
 use omr_scoring::{GradeScale, RoundingPolicy};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The warning printed on every output of an inferred-key run.
-pub const INFERRED_BANNER: &str = "KEY INFERRED FROM THE SHEETS (modal confident response per form and question) - PROVISIONAL, NOT RELEASABLE (SCO-003 inferred_key)";
+pub const INFERRED_BANNER: &str = "KEY INFERRED FROM THE STUDENTS' MOST COMMON ANSWERS, NOT THE INSTRUCTOR'S KEY: PROVISIONAL, CANNOT BE RELEASED";
 
 /// What was written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportSummary {
     /// File names written (relative to the export folder).
     pub files: Vec<String>,
+    /// Files of the earlier export of this exam in the same folder that this one does not write
+    /// again (those of a key since replaced, for one), removed ([`write_all`]): only files that
+    /// export wrote and nobody changed since.
+    pub removed: Vec<String>,
     /// SHA-384 of the canonical export manifest.
     pub manifest_sha384: String,
     /// Item analysis + outcomes (ms).
@@ -86,6 +92,7 @@ pub fn meta(p: &ExamProject, title: &str) -> ReportMeta {
     m.course_name = (!def.course_title.is_empty()).then(|| def.course_title.clone());
     m.course_name_ar = (!def.course_title_ar.is_empty()).then(|| def.course_title_ar.clone());
     m.term = (!def.term.is_empty()).then(|| def.term.clone());
+    m.program = Some(format!("Mizan {}", crate::build::current().version_text()));
     m.engine_manifest = Some(s.manifest.config_sha384.clone());
     m.template_hash = Some(s.manifest.template_sha384.clone());
     if let Some(sc) = &p.scoring
@@ -113,6 +120,7 @@ fn students(p: &ExamProject) -> BTreeMap<omr_model::StudentKey, StudentInfo> {
                     StudentInfo {
                         sis_id: Some(r.id.clone()),
                         name: (!r.name.is_empty()).then(|| r.name.clone()),
+                        name_ar: (!r.name_ar.is_empty()).then(|| r.name_ar.clone()),
                         section: (!r.section.is_empty()).then(|| r.section.clone()),
                     },
                 )
@@ -129,6 +137,7 @@ fn students(p: &ExamProject) -> BTreeMap<omr_model::StudentKey, StudentInfo> {
                     StudentInfo {
                         sis_id: Some(k),
                         name: None,
+                        name_ar: None,
                         section: Some(b.sheet_section.clone()),
                     },
                 ))
@@ -156,7 +165,7 @@ pub fn review_json(p: &ExamProject) -> Value {
             "booklet": b.map(|b| b.booklet_id.clone()),
             "serial": b.map(|b| b.serial),
             "page_id": page.map(|p| p.page_id.clone()),
-            "source": page.map(|p| s.sources[p.source].name.clone()),
+            "source": page.map(|p| crate::append::shown_source_name(&s.sources[p.source].name)),
             "source_page": page.map(|p| p.index + 1),
             "question": it.question.map(|q| q + 1),
             "suggestion": it.suggestion.as_ref().map(|d| d.text(&labels, &s.definition.forms)),
@@ -408,20 +417,64 @@ fn remove_stale_uploads(dir: &Path) -> Result<(), AppError> {
         let stale = name == BLACKBOARD_FILE
             || (name.starts_with("blackboard_grade_center-column-") && name.ends_with(".csv"));
         if stale && e.path().is_file() {
-            std::fs::remove_file(e.path())?;
+            std::fs::remove_file(e.path()).map_err(|err| io_at(&e.path(), err))?;
         }
     }
     Ok(())
 }
 
-/// A number without trailing zeros: `27`, `26.5`, `26.33` (2 decimals, half away from zero).
-fn plain_number(x: &omr_scoring::Exact) -> String {
-    let s = omr_scoring::decimal_string(x, 2, omr_scoring::RoundingStrategy::MidpointAwayFromZero);
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s
+/// The files of the earlier export of this exam in `dir` that an export writing `files` does not
+/// write again (those of a key since replaced, for one), in the order `dir`'s `manifest.json`
+/// lists them. Only Mizan's own: that manifest must be one of this
+/// exam's exports (purpose `grades`, its signed checkpoint naming the project the new
+/// `manifest` names), and each file must be as that export wrote it (the SHA-384 it lists). A
+/// file someone changed or added, the files of another exam or of another kind of export, and
+/// any file when either manifest is unsigned (an exam without a project store) are never among
+/// them.
+fn older_files(dir: &Path, manifest: &[u8], files: &[(String, Vec<u8>)]) -> Vec<String> {
+    let project = |m: &Value| {
+        m.pointer("/signature/checkpoint/project")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let read = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).ok();
+    let Some(ours) = read(manifest).as_ref().and_then(project) else {
+        return Vec::new();
+    };
+    let Some(earlier) = std::fs::read(dir.join("manifest.json"))
+        .ok()
+        .and_then(|b| read(&b))
+    else {
+        return Vec::new();
+    };
+    if earlier["purpose"] != "grades" || project(&earlier).as_deref() != Some(ours.as_str()) {
+        return Vec::new();
     }
+    let written: std::collections::BTreeSet<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    earlier["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let name = f["path"]
+                .as_str()
+                .filter(|n| export_name(n) && !written.contains(n))?;
+            let listed = f["sha384"].as_str()?;
+            let bytes = std::fs::read(dir.join(name)).ok()?;
+            (omr_store::jcs::sha384_hex(&bytes) == listed).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// A name an export gives one of its files: letters, digits, `.`, `_` and `-`, not starting
+/// with `.`, and not `manifest.json`: a file directly in the export folder, never another path.
+fn export_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name != "manifest.json"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// One quoted CSV field with the §16.3 formula guard (a leading `=`, `+`, `-`, `@`, TAB or CR
@@ -518,8 +571,8 @@ pub fn blackboard_csv(
             if res.status != omr_scoring::AssessmentStatus::Scored || open {
                 continue;
             }
-            max.get_or_insert_with(|| plain_number(&res.max));
-            rows.push((student.clone(), plain_number(&res.raw)));
+            max.get_or_insert_with(|| points(&res.max));
+            rows.push((student.clone(), points(&res.raw)));
         }
     }
     rows.sort();
@@ -531,7 +584,7 @@ pub fn blackboard_csv(
     let max = max.unwrap_or_else(|| {
         run.students
             .first()
-            .map_or_else(|| "0".into(), |r| plain_number(&r.max))
+            .map_or_else(|| "0".into(), |r| points(&r.max))
     });
     let mut header = format!("{name} [Total Pts: {max} Score]");
     if let Some(id) = column_id {
@@ -608,39 +661,43 @@ fn signed_manifest(p: &ExamProject, canonical: &[u8]) -> Result<Vec<u8>, AppErro
 
 /// Review crops of `items` into `dir` (§9.10, §13.3): Restricted snippets of the sheets, so
 /// they leave the project like any export: a checked destination (SYS-015), private files and
-/// a signed `manifest.json` (label `restricted`, `pii: true`, purpose `review-crops`); the
-/// caller records `ExportCreated`. Items without a crop (no stored page) are skipped.
+/// a signed `manifest.json` (label `restricted`, `pii: true`, purpose `review-crops`), written
+/// as [`write_all`] writes them; the caller records `ExportCreated`. Items without a crop (no
+/// stored page) are skipped.
 pub fn write_crops(p: &ExamProject, dir: &Path, items: &[u64]) -> Result<ExportSummary, AppError> {
     let t0 = std::time::Instant::now();
-    crate::keys::export_dir(dir)?;
-    let def = &p.session.definition;
-    let m = meta(p, &format!("{} review crops", def.title));
-    let mut manifest = ExportManifest::new(&m, "review-crops", true);
-    let mut names = Vec::new();
-    for &id in items {
-        let Ok(c) = p.crop(id) else {
-            continue;
-        };
-        let png = crate::crops::png(&c).map_err(AppError::Internal)?;
-        let name = format!("item-{id:05}.png");
-        crate::keys::write_private(&dir.join(&name), &png)?;
-        manifest.add(&name, &png);
-        names.push(name);
-    }
-    let mbytes = manifest.to_canonical_json();
-    crate::keys::write_private(&dir.join("manifest.json"), &signed_manifest(p, &mbytes)?)?;
-    names.push("manifest.json".into());
-    Ok(ExportSummary {
-        files: names,
-        manifest_sha384: manifest.sha384_hex(),
-        analysis_ms: 0.0,
-        total_ms: t0.elapsed().as_secs_f64() * 1e3,
+    crate::keys::in_export_dir(dir, || {
+        let def = &p.session.definition;
+        let m = meta(p, &format!("{} review crops", def.title));
+        let mut manifest = ExportManifest::new(&m, "review-crops", true);
+        let mut files = Vec::new();
+        for &id in items {
+            let Ok(c) = p.crop(id) else {
+                continue;
+            };
+            let png = crate::crops::png(&c).map_err(AppError::Internal)?;
+            let name = format!("item-{id:05}.png");
+            manifest.add(&name, &png);
+            files.push((name, png));
+        }
+        let signed = signed_manifest(p, &manifest.to_canonical_json())?;
+        write_files(dir, &with_manifest(&files, &signed), &[])
+            .map_err(|stop| stopped_at(dir, stop))?;
+        let mut names: Vec<String> = files.into_iter().map(|(n, _)| n).collect();
+        names.push("manifest.json".into());
+        Ok(ExportSummary {
+            files: names,
+            removed: Vec::new(),
+            manifest_sha384: manifest.sha384_hex(),
+            analysis_ms: 0.0,
+            total_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
     })
 }
 
 /// Writes `files` into `dir` as a Restricted export: a checked destination (SYS-015), private
-/// files and a signed `manifest.json` (label `restricted`, `pii: true`, `purpose`); the caller
-/// records `ExportCreated`.
+/// files and a signed `manifest.json` (label `restricted`, `pii: true`, `purpose`), written whole
+/// or not at all, as [`write_all`] writes them; the caller records `ExportCreated`.
 pub fn write_signed(
     p: &ExamProject,
     dir: &Path,
@@ -649,43 +706,47 @@ pub fn write_signed(
     files: &[(String, Vec<u8>)],
 ) -> Result<ExportSummary, AppError> {
     let t0 = std::time::Instant::now();
-    crate::keys::export_dir(dir)?;
-    let m = meta(p, title);
-    let mut manifest = ExportManifest::new(&m, purpose, true);
-    let mut names = Vec::new();
-    for (name, bytes) in files {
-        crate::keys::write_private(&dir.join(name), bytes)?;
-        manifest.add(name, bytes);
-        names.push(name.clone());
-    }
-    let mbytes = manifest.to_canonical_json();
-    crate::keys::write_private(&dir.join("manifest.json"), &signed_manifest(p, &mbytes)?)?;
-    names.push("manifest.json".into());
-    Ok(ExportSummary {
-        files: names,
-        manifest_sha384: manifest.sha384_hex(),
-        analysis_ms: 0.0,
-        total_ms: t0.elapsed().as_secs_f64() * 1e3,
+    crate::keys::in_export_dir(dir, || {
+        let m = meta(p, title);
+        let mut manifest = ExportManifest::new(&m, purpose, true);
+        for (name, bytes) in files {
+            manifest.add(name, bytes);
+        }
+        let signed = signed_manifest(p, &manifest.to_canonical_json())?;
+        write_files(dir, &with_manifest(files, &signed), &[])
+            .map_err(|stop| stopped_at(dir, stop))?;
+        let mut names: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+        names.push("manifest.json".into());
+        Ok(ExportSummary {
+            files: names,
+            removed: Vec::new(),
+            manifest_sha384: manifest.sha384_hex(),
+            analysis_ms: 0.0,
+            total_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
     })
 }
 
 /// Masks student numbers in text shown outside the exports (a terminal, a log): every run of
 /// seven or more digits keeps its last three (`•••••••123`), so scrollback and CI logs hold no
-/// full student number (PDPL data minimisation); `--reveal` shows them and is recorded.
+/// full student number (PDPL data minimisation); `--reveal` shows them and is recorded. A digit
+/// is one in any script a keyboard types (ASCII, Arabic-Indic `٠`–`٩`, Eastern Arabic-Indic
+/// `۰`–`۹`, full-width `０`–`９`), and the digits kept stay as they were written.
 pub fn mask_numbers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut String| {
-        if run.len() >= 7 {
-            out.extend(std::iter::repeat_n('•', run.len() - 3));
-            out.push_str(&run[run.len() - 3..]);
+    let mut run: Vec<char> = Vec::new();
+    let flush = |run: &mut Vec<char>, out: &mut String| {
+        let n = run.len();
+        if n >= 7 {
+            out.extend(std::iter::repeat_n('•', n - 3));
+            out.extend(&run[n - 3..]);
         } else {
-            out.push_str(run);
+            out.extend(run.iter());
         }
         run.clear();
     };
     for c in text.chars() {
-        if c.is_ascii_digit() {
+        if is_digit(c) {
             run.push(c);
         } else {
             flush(&mut run, &mut out);
@@ -694,6 +755,14 @@ pub fn mask_numbers(text: &str) -> String {
     }
     flush(&mut run, &mut out);
     out
+}
+
+/// True for a digit in a script [`mask_numbers`] reads.
+fn is_digit(c: char) -> bool {
+    matches!(
+        c,
+        '0'..='9' | '\u{0660}'..='\u{0669}' | '\u{06F0}'..='\u{06F9}' | '\u{FF10}'..='\u{FF19}'
+    )
 }
 
 /// [`mask_numbers`] over every string of a JSON value, except the content-derived booklet and
@@ -713,21 +782,276 @@ pub fn mask_json(v: &mut Value) {
     }
 }
 
-/// An export file that could not be written, named, with the usual cause and what to do (still
-/// an I/O error, exit code 8): on Windows a file open in Excel is locked against writing.
-fn unwritten(name: &str, e: std::io::Error) -> AppError {
+/// A path as one argument of a printed next command, so that the command can be pasted as it
+/// is printed: quoted for the shells of this system when it holds a space or another character
+/// a shell acts on ([`shell_arg_for`]), as in `omr release --project "C:\OMR Exams\cs211"`.
+pub fn shell_arg(p: &Path) -> String {
+    shell_arg_for(Platform::current(), &p.display().to_string())
+}
+
+/// [`shell_arg`] for the shells of `platform`. Letters, digits and `/ . _ - + :` are written as
+/// they are on every system. On Windows so is the path separator `\`, and any other path is put
+/// in double quotes, which Command Prompt and PowerShell both read as one argument (single
+/// quotes mean nothing to Command Prompt); a `\` before the closing quote is doubled, or the
+/// program would read that quote as a part of the path. On the other systems `,` and `@` are
+/// written as they are too, and any other path is put in single quotes, a single quote inside it
+/// as `'\''`. The empty path (the current folder) is written `.`: an empty argument would be no
+/// argument. Between double quotes PowerShell still reads a `$` or a backtick, and Command
+/// Prompt a `%NAME%`: no quoting suits both shells.
+pub fn shell_arg_for(platform: Platform, path: &str) -> String {
+    if path.is_empty() {
+        return ".".into();
+    }
+    let windows = platform == Platform::Windows;
+    // PowerShell reads a `,` between two words as a list of them, and a leading `@` as an
+    // operator.
+    let plain = if windows { "\\/._-+:" } else { "/._-+:,@" };
+    if path
+        .chars()
+        .all(|c| c.is_alphanumeric() || plain.contains(c))
+    {
+        path.to_string()
+    } else if windows {
+        let closing = path.len() - path.trim_end_matches('\\').len();
+        format!("\"{path}{}\"", "\\".repeat(closing))
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// The folder a printed next command names for the exam whose project package is `root`: the
+/// exam folder that holds it as `project.omrproj` (the folder `grade --out` names), else the
+/// package itself. `--project` takes either.
+fn exam_folder(root: &Path) -> PathBuf {
+    match root.parent() {
+        Some(dir) if root.file_name().is_some_and(|n| n == "project.omrproj") => dir.into(),
+        _ => root.into(),
+    }
+}
+
+/// A file error that names the file or folder it happened on, with what went wrong in words
+/// ([`io_words`]; still an I/O error of the same kind, exit code 8): the system's text alone
+/// ("The system cannot find the path specified") does not say which of a command's paths it
+/// means.
+pub fn io_at(path: &Path, e: std::io::Error) -> AppError {
     AppError::Io(std::io::Error::new(
         e.kind(),
-        format!(
-            "{name} could not be written ({e}); if it is open in another program, such as \
-             Excel, close it"
-        ),
+        format!("{}: {}", path.display(), io_words(&e)),
     ))
 }
 
-/// Writes every export into `dir`.
+/// What went wrong with a file or folder, in words: one that is not there, one Mizan is not
+/// allowed to use and one already there are said as such; any other error in the system's
+/// words, without its error number (" (os error 32)") and its full stop.
+pub fn io_words(e: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::NotFound => "no such file or folder".into(),
+        ErrorKind::PermissionDenied => "Mizan is not allowed to use it".into(),
+        ErrorKind::AlreadyExists => "a file or folder of that name is already there".into(),
+        _ => system_text(e),
+    }
+}
+
+/// What went wrong reading the file `p`, in words ([`io_words`]), with a folder in its place said
+/// as a folder on every system: Windows refuses to read a folder as a file as it refuses a file
+/// Mizan is not allowed to use, and other systems say "Is a directory". A folder where an export
+/// writes a file's new contents is said the same way ([`stopped_at`]).
+pub fn read_words(p: &Path, e: &std::io::Error) -> String {
+    if p.is_dir() {
+        "a folder, not a file".into()
+    } else {
+        io_words(e)
+    }
+}
+
+/// Where writing an export file stopped (see [`write_files`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// Writing its new contents beside it: the disk or the folder would not take them.
+    Writing,
+    /// Putting them in its place: the file there could not be replaced.
+    Replacing,
+    /// Taking away a file of an earlier export that this one does not write again.
+    Removing,
+}
+
+/// Writes `files` into `dir`, each whole, in their order (`manifest.json` last), and takes away
+/// the files of `gone`, an earlier export's that this one does not write again. Each file's
+/// new contents are written beside it first, as a private copy, synced, and no file is
+/// replaced before every copy is written whole: an export that stops there (a full disk, a folder
+/// Mizan is not allowed to write to) leaves the files an earlier export wrote as they were, and
+/// no copy behind. A file that cannot be replaced or taken away (on Windows, one that another
+/// program holds open, as Excel holds a workbook) is found before any file is replaced too. Then
+/// each copy takes its file's place in one step, and the files of `gone` are taken away before
+/// the last file (`manifest.json`) takes its place. A file that cannot be replaced or taken away
+/// even then (a read-only file on Windows; a folder in its place on other systems, where nothing
+/// is checked first) stops the export there: the files before it are replaced and
+/// `manifest.json` is still the earlier export's, which lists the files left to take away. An
+/// error names the file where the export stopped.
+pub(crate) fn write_files<'a>(
+    dir: &Path,
+    files: &[(&'a str, &[u8])],
+    gone: &[&'a str],
+) -> Result<(), (&'a str, Stopped, std::io::Error)> {
+    use crate::keys::{replace_staged, replaceable, stage_private};
+    for (i, &(name, bytes)) in files.iter().enumerate() {
+        if let Err(e) = stage_private(&dir.join(name), bytes) {
+            unstage(dir, &files[..i]);
+            return Err((name, Stopped::Writing, e));
+        }
+    }
+    for &(name, _) in files {
+        if let Err(e) = replaceable(&dir.join(name)) {
+            unstage(dir, files);
+            return Err((name, Stopped::Replacing, e));
+        }
+    }
+    for &name in gone {
+        if let Err(e) = replaceable(&dir.join(name)) {
+            unstage(dir, files);
+            return Err((name, Stopped::Removing, e));
+        }
+    }
+    for (i, &(name, _)) in files.iter().enumerate() {
+        if i + 1 == files.len() {
+            for &old in gone {
+                match std::fs::remove_file(dir.join(old)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        unstage(dir, &files[i..]);
+                        return Err((old, Stopped::Removing, e));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Err(e) = replace_staged(&dir.join(name)) {
+            unstage(dir, &files[i + 1..]);
+            return Err((name, Stopped::Replacing, e));
+        }
+    }
+    crate::keys::sync_dir(dir);
+    Ok(())
+}
+
+/// Removes the copies of `files` written beside them in `dir` that will not be put in place.
+fn unstage(dir: &Path, files: &[(&str, &[u8])]) {
+    for &(name, _) in files {
+        crate::keys::unstage(&dir.join(name));
+    }
+}
+
+/// Where [`write_files`] stopped in `dir`, as a file error that names it by its path, in words
+/// ([`io_at`]): the file, or the copy of its new contents beside it when something that could
+/// not be taken away stands where that copy goes (a folder, said as a folder on every system as
+/// [`read_words`] says it; a copy another program holds open). A disk or a folder that would not
+/// take the new contents leaves no copy: the file is named.
+pub(crate) fn stopped_at(
+    dir: &Path,
+    (name, stopped, e): (&str, Stopped, std::io::Error),
+) -> AppError {
+    let path = dir.join(name);
+    let copy = crate::keys::staged_path(&path);
+    if stopped == Stopped::Writing && copy.exists() {
+        let words = read_words(&copy, &e);
+        AppError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {words}", copy.display()),
+        ))
+    } else {
+        io_at(&path, e)
+    }
+}
+
+/// The files of an export as [`write_files`] takes them, `manifest.json` last.
+fn with_manifest<'a>(
+    files: &'a [(String, Vec<u8>)],
+    manifest: &'a [u8],
+) -> Vec<(&'a str, &'a [u8])> {
+    let mut all: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    all.push(("manifest.json", manifest));
+    all
+}
+
+/// An export file that could not be written, named, with what to do about the usual cause (still
+/// an I/O error, exit code 8): its new contents stop on a full disk, or in a folder Mizan is not
+/// allowed to write to; the file in its place, or a file of an earlier export to take away,
+/// cannot be replaced or taken away while another program holds it open (on Windows a file open
+/// in Excel is locked against it).
+fn unwritten(name: &str, stopped: Stopped, e: std::io::Error) -> AppError {
+    use std::io::ErrorKind;
+    let todo = match (stopped, e.kind()) {
+        (Stopped::Writing, ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {
+            "; the disk is full: free some space on it"
+        }
+        (Stopped::Writing, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+            "; Mizan is not allowed to write to this folder: allow it, or use another folder"
+        }
+        (Stopped::Writing, _) => "",
+        (Stopped::Replacing | Stopped::Removing, _) => {
+            "; if it is open in another program, such as Excel, close it"
+        }
+    };
+    let what = match stopped {
+        Stopped::Removing => ", written by an earlier export, could not be removed",
+        Stopped::Writing | Stopped::Replacing => " could not be written",
+    };
+    AppError::Io(std::io::Error::new(
+        e.kind(),
+        format!("{name}{what} ({}){todo}", system_text(&e)),
+    ))
+}
+
+/// The system's words for an I/O error, inside a sentence: without its error number
+/// (" (os error 32)") and its full stop.
+fn system_text(e: &std::io::Error) -> String {
+    let t = e.to_string();
+    let words = match t.rsplit_once(" (os error ") {
+        Some((words, n)) if n.ends_with(')') => words,
+        _ => t.as_str(),
+    };
+    words.trim_end_matches('.').to_string()
+}
+
+/// Writes one file whole, privately, the way [`write_files`] writes an export's files: its new
+/// contents beside it first, then in its place in one step. An error names the file, with what
+/// to do about the usual cause ([`unwritten`]).
+pub(crate) fn write_one(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    use crate::keys::{replace_staged, replaceable, stage_private};
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    stage_private(path, bytes).map_err(|e| unwritten(&name, Stopped::Writing, e))?;
+    if let Err(e) = replaceable(path).and_then(|()| replace_staged(path)) {
+        crate::keys::unstage(path);
+        return Err(unwritten(&name, Stopped::Replacing, e));
+    }
+    crate::keys::sync_dir(
+        path.parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    );
+    Ok(())
+}
+
+/// Writes every export into `dir`, each file whole ([`write_files`]): each file's new contents
+/// are written beside it first, and no file is replaced before all of them are written, so an
+/// export that stops (a full disk, a folder Mizan is not allowed to write to, on Windows a
+/// workbook open in Excel) leaves the files an earlier export wrote as they were, and the error
+/// says what to do. The files the earlier export of this exam wrote there and this one does not
+/// write again are removed, those nobody changed since ([`older_files`]), so that the exports of
+/// a key since replaced do not stay beside the current ones; the summary names them. A folder
+/// made for `dir` is taken away again when the export fails before it holds anything.
 pub fn write_all(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError> {
-    crate::keys::export_dir(dir)?;
+    crate::keys::in_export_dir(dir, || write_exports(p, dir))
+}
+
+/// [`write_all`] into `dir`, once checked and made.
+fn write_exports(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError> {
     let s = &p.session;
     let def = &s.definition;
     let inferred = s.key.as_ref().is_some_and(|k| k.inferred);
@@ -772,12 +1096,32 @@ pub fn write_all(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError>
         {
             r.form.clear();
         }
+        // A student the roster does not name: the number read on the sheet, as the identity
+        // keeps it (a national ID or a phone number masked), so that the grade the sheet earned
+        // can be given to its student by hand.
+        if def.roster.is_some() {
+            for (bi, b) in s.booklets.iter().enumerate() {
+                if let Some(r) = sc
+                    .row_of
+                    .get(bi)
+                    .copied()
+                    .flatten()
+                    .and_then(|row| table.rows.get_mut(row))
+                    && r.student_id.is_none()
+                    && !b.identity.read.is_empty()
+                {
+                    r.id_on_sheet = Some(b.identity.read.clone());
+                }
+            }
+        }
         // Roster students who handed in no sheet: status `absent` (not 0, §10.5), no booklet,
         // no score; never in the Blackboard upload.
         for r in p.absent_students() {
             table.rows.push(omr_report::ResultRow {
                 student_id: Some(r.id.clone()),
+                id_on_sheet: None,
                 name: (!r.name.is_empty()).then(|| r.name.clone()),
+                name_ar: (!r.name_ar.is_empty()).then(|| r.name_ar.clone()),
                 section: (!r.section.is_empty()).then(|| r.section.clone()),
                 booklet: 0,
                 form: String::new(),
@@ -801,7 +1145,10 @@ pub fn write_all(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError>
         omr_report::write_xlsx(
             &mut x,
             &m,
-            &[with_banner(table.sheet(), inferred), table.about_sheet()],
+            &[
+                with_banner(table.workbook_sheet(), inferred),
+                table.about_sheet(),
+            ],
         )
         .map_err(rep)?;
         files.push((format!("results{sfx}.xlsx"), x));
@@ -852,7 +1199,7 @@ pub fn write_all(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError>
             b1.draft_watermark |= inferred;
             files.push((
                 format!("tp154_b1{sfx}.csv"),
-                csv_bytes(&with_banner(tp.b1_sheet(&b1), inferred))?,
+                csv_bytes(&with_banner(tp.b1_csv_sheet(&b1), inferred))?,
             ));
             sheets.push(with_banner(tp.b1_sheet(&b1), inferred));
         }
@@ -933,9 +1280,19 @@ pub fn write_all(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError>
         }
         files.push((format!("key{sfx}.csv"), out.into_bytes()));
     }
-    // The key summary of the key sheets (§10.1), with the crops the instructor checks.
+    // The key summary of the key sheets (§10.1), with the crops the instructor checks. Its
+    // confirming command names the exam's folder, not `dir`: an export folder elsewhere holds no
+    // project. An exam kept in memory only has no folder to name.
     if let Some(sum) = p.key_sheet_summary(true) {
-        let next = format!("omr key confirm --project {}", dir.display());
+        let next = p
+            .root()
+            .map(|root| {
+                format!(
+                    "omr key confirm --project {}",
+                    shell_arg(&exam_folder(&root))
+                )
+            })
+            .unwrap_or_default();
         files.push((
             crate::keysheet::SUMMARY_FILE.into(),
             crate::keysheet::summary_html(&sum, &next).into_bytes(),
@@ -957,21 +1314,332 @@ pub fn write_all(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError>
     sm["banner"] = json!(inferred.then_some(INFERRED_BANNER));
     files.push((format!("summary{sfx}.json"), js(sm)?));
     let mut manifest = ExportManifest::new(&m, "grades", true);
-    let write = |name: &str, bytes: &[u8]| {
-        crate::keys::write_private(&dir.join(name), bytes).map_err(|e| unwritten(name, e))
-    };
     for (name, bytes) in &files {
-        write(name, bytes)?;
         manifest.add(name, bytes);
     }
-    let mbytes = manifest.to_canonical_json();
-    write("manifest.json", &signed_manifest(p, &mbytes)?)?;
+    let signed = signed_manifest(p, &manifest.to_canonical_json())?;
+    let removed = older_files(dir, &signed, &files);
+    let gone: Vec<&str> = removed.iter().map(String::as_str).collect();
+    write_files(dir, &with_manifest(&files, &signed), &gone)
+        .map_err(|(name, stopped, e)| unwritten(name, stopped, e))?;
     let mut names: Vec<String> = files.into_iter().map(|(n, _)| n).collect();
     names.push("manifest.json".into());
     Ok(ExportSummary {
         files: names,
+        removed,
         manifest_sha384: manifest.sha384_hex(),
         analysis_ms,
         total_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A printed next command can be pasted as it is, also for a folder with a space (README:
+    /// `~/OMR Exams/…`): on Linux and on a Mac such a path is put in single quotes.
+    #[test]
+    fn next_commands_quote_paths_the_shell_would_split() {
+        for p in [Platform::Linux, Platform::MacOs] {
+            let arg = |path: &str| shell_arg_for(p, path);
+            assert_eq!(arg("out/cs211-midterm_1"), "out/cs211-midterm_1");
+            assert_eq!(arg("/home/u/OMR Exams/cs211"), "'/home/u/OMR Exams/cs211'");
+            assert_eq!(arg("it's"), r"'it'\''s'");
+            assert_eq!(arg(""), ".", "the current folder, not an empty argument");
+        }
+    }
+
+    /// On Windows a path is printed as it is, its `\` included, unless a shell would split it:
+    /// then it is put in double quotes, which Command Prompt and PowerShell both read as one
+    /// argument, never in single quotes, which Command Prompt takes for a part of the path.
+    #[test]
+    fn next_commands_on_windows_quote_with_double_quotes() {
+        let arg = |path: &str| shell_arg_for(Platform::Windows, path);
+        assert_eq!(
+            arg(r"C:\Users\u\out\cs211-midterm_1"),
+            r"C:\Users\u\out\cs211-midterm_1"
+        );
+        assert_eq!(arg(r"C:\اختبارات\cs211"), r"C:\اختبارات\cs211");
+        assert_eq!(
+            arg(r"C:\Users\u\OMR Exams\cs211"),
+            r#""C:\Users\u\OMR Exams\cs211""#
+        );
+        assert_eq!(arg(r"D:\exams\R&D (2026)"), r#""D:\exams\R&D (2026)""#);
+        // a `\` left before the closing quote would make the quote a part of the path
+        assert_eq!(arg(r"C:\OMR Exams\"), r#""C:\OMR Exams\\""#);
+        // PowerShell reads `a,b` as two arguments and a leading `@` as an operator
+        assert_eq!(arg(r"D:\exams\a,b"), r#""D:\exams\a,b""#);
+        assert_eq!(arg("@archive"), r#""@archive""#);
+        assert_eq!(arg(""), ".", "the current folder, not an empty argument");
+    }
+
+    /// A file error says which path it happened on, and stays the file error it was: the same
+    /// kind, the same exit code.
+    #[test]
+    fn a_file_error_names_its_path_and_keeps_its_kind() {
+        let e = io_at(
+            Path::new("out/no-such-dir/sheets.pdf"),
+            std::io::Error::new(std::io::ErrorKind::NotFound, "the system's text"),
+        );
+        assert_eq!(
+            e.to_string(),
+            "i/o: out/no-such-dir/sheets.pdf: no such file or folder"
+        );
+        assert_eq!(e.exit_code(), 8);
+        assert!(matches!(e, AppError::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+    }
+
+    /// A file error says what went wrong in words after the path: a file or folder that is not
+    /// there, one Mizan is not allowed to use, one already there; any other in the system's words
+    /// without its error number ("(os error 32)") or its full stop. It stays the file error it
+    /// was: the same kind, the same exit code.
+    #[test]
+    fn io_at_names_the_file_in_words() {
+        use std::io::{Error, ErrorKind};
+        let at = Path::new("out/sheets.pdf");
+        // the system's numbers for a missing file, a refused access and a file already there
+        let (missing, denied, there) = if cfg!(windows) {
+            (2, 5, 80)
+        } else {
+            (2, 13, 17)
+        };
+        for (code, kind, words) in [
+            (missing, ErrorKind::NotFound, "no such file or folder"),
+            (
+                denied,
+                ErrorKind::PermissionDenied,
+                "Mizan is not allowed to use it",
+            ),
+            (
+                there,
+                ErrorKind::AlreadyExists,
+                "a file or folder of that name is already there",
+            ),
+        ] {
+            let e = io_at(at, Error::from_raw_os_error(code));
+            assert_eq!(e.to_string(), format!("i/o: out/sheets.pdf: {words}"));
+            assert_eq!(e.exit_code(), 8);
+            assert!(matches!(&e, AppError::Io(io) if io.kind() == kind), "{e}");
+        }
+        // a file another program holds (Windows), a folder where a file was expected (others)
+        let text = io_at(
+            at,
+            Error::from_raw_os_error(if cfg!(windows) { 32 } else { 21 }),
+        )
+        .to_string();
+        let words = text
+            .strip_prefix("i/o: out/sheets.pdf: ")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            !words.is_empty() && !words.contains("(os error") && !words.ends_with('.'),
+            "{text}"
+        );
+    }
+
+    /// An export file that could not be written says what to do about the cause: its new
+    /// contents stop on a full disk, or in a folder Mizan may not write to; the file in its place
+    /// cannot be replaced while another program holds it open. It stays the file error it was.
+    #[test]
+    fn an_export_file_that_cannot_be_written_says_what_to_do_about_its_cause() {
+        use std::io::ErrorKind;
+        let says = |stopped: Stopped, kind: ErrorKind| {
+            let e = unwritten("results.xlsx", stopped, kind.into());
+            assert_eq!(e.exit_code(), 8);
+            assert!(matches!(&e, AppError::Io(io) if io.kind() == kind), "{e}");
+            let text = e.to_string();
+            assert!(
+                text.starts_with("i/o: results.xlsx could not be written ("),
+                "{text}"
+            );
+            text
+        };
+        for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+            let text = says(Stopped::Writing, kind);
+            assert!(
+                text.ends_with("); the disk is full: free some space on it"),
+                "{text}"
+            );
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            let text = says(Stopped::Writing, kind);
+            assert!(
+                text.ends_with(
+                    "); Mizan is not allowed to write to this folder: allow it, or use another \
+                     folder"
+                ),
+                "{text}"
+            );
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
+            let text = says(Stopped::Replacing, kind);
+            assert!(
+                text.ends_with("); if it is open in another program, such as Excel, close it"),
+                "{text}"
+            );
+        }
+        let text = says(Stopped::Writing, ErrorKind::NotFound);
+        assert!(text.ends_with(')'), "a cause it does not know: {text}");
+    }
+
+    /// An export that stops names the copy of a file's new contents only where something stands
+    /// in that copy's way: a folder, said as a folder on every system (Windows refuses to write a
+    /// file where a folder stands as it refuses one Mizan is not allowed to use), or a copy left
+    /// there; the file itself when the disk or the folder would not take its new contents (no
+    /// copy is left), and when it could not be replaced or taken away.
+    #[test]
+    fn an_export_that_stops_names_the_copy_only_where_something_is_in_its_way() {
+        use std::io::ErrorKind;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::create_dir(dir.join("b.csv.tmp")).unwrap();
+        let files: [(&str, &[u8]); 2] = [("a.csv", b"a"), ("b.csv", b"b")];
+        let stop = write_files(dir, &files, &[]).unwrap_err();
+        assert_eq!((stop.0, stop.1), ("b.csv", Stopped::Writing));
+        let names = |e: AppError, name: &str| {
+            let text = e.to_string();
+            let at = format!("i/o: {}: ", dir.join(name).display());
+            assert!(text.starts_with(&at), "{text}");
+        };
+        let at = |name: &str| dir.join(name).display().to_string();
+        assert_eq!(
+            stopped_at(dir, stop).to_string(),
+            format!("i/o: {}: a folder, not a file", at("b.csv.tmp"))
+        );
+        // a copy left there that could not be taken away (another program holds it open)
+        std::fs::write(dir.join("c.csv.tmp"), b"c").unwrap();
+        let e = ErrorKind::AlreadyExists.into();
+        assert_eq!(
+            stopped_at(dir, ("c.csv", Stopped::Writing, e)).to_string(),
+            format!(
+                "i/o: {}: a file or folder of that name is already there",
+                at("c.csv.tmp")
+            )
+        );
+        // a full disk: no copy of a.csv is left
+        let e = ErrorKind::StorageFull.into();
+        names(stopped_at(dir, ("a.csv", Stopped::Writing, e)), "a.csv");
+        // b.csv itself could not be replaced or taken away
+        for stopped in [Stopped::Replacing, Stopped::Removing] {
+            let e = ErrorKind::PermissionDenied.into();
+            names(stopped_at(dir, ("b.csv", stopped, e)), "b.csv");
+        }
+    }
+
+    /// A student number typed on an Arabic keyboard is masked as one in ASCII digits is: a run
+    /// of seven or more digits, Arabic-Indic, Eastern Arabic-Indic or full-width, even mixed,
+    /// keeps its last three digits as they were written.
+    #[test]
+    fn numbers_in_arabic_indic_digits_are_masked_as_ascii_ones_are() {
+        assert_eq!(mask_numbers("scan ٩٣٠٢٧١٨٤٥٦.pdf"), "scan •••••••٤٥٦.pdf");
+        assert_eq!(mask_numbers("scan ۹۳۰۲۷۱۸۴۵۶.pdf"), "scan •••••••۴۵۶.pdf");
+        assert_eq!(
+            mask_numbers("scan ９３０２７１８４５６.pdf"),
+            "scan •••••••４５６.pdf"
+        );
+        assert_eq!(mask_numbers("scan ٩٣٠٢٧١٨.pdf"), "scan ••••٧١٨.pdf");
+        assert_eq!(mask_numbers("note 93٠٢٧١٨٤56"), "note •••••••٤56");
+        assert_eq!(mask_numbers("سؤال ١٢ من ٢٠٢٦"), "سؤال ١٢ من ٢٠٢٦");
+        assert_eq!(mask_numbers("student 9302718456"), "student •••••••456");
+    }
+
+    /// The system's words say why a file could not be written; its error number ("(os error
+    /// 32)") is left out.
+    #[test]
+    fn an_export_file_that_cannot_be_written_leaves_the_error_number_out() {
+        let e = unwritten(
+            "results.csv",
+            Stopped::Replacing,
+            std::io::Error::from_raw_os_error(2),
+        );
+        assert!(
+            matches!(&e, AppError::Io(io) if io.kind() == std::io::ErrorKind::NotFound),
+            "{e}"
+        );
+        let text = e.to_string();
+        assert!(!text.contains("(os error"), "{text}");
+        assert!(
+            text.starts_with("i/o: results.csv could not be written (")
+                && text.ends_with("); if it is open in another program, such as Excel, close it"),
+            "{text}"
+        );
+    }
+
+    /// An export removes only Mizan's own files of an earlier export: those the folder's
+    /// manifest lists when it is one of this exam's exports, each as that export wrote it and not
+    /// written again now. Never another exam's files, another kind of export's, a file changed
+    /// since, a path outside the folder, nor any file when a manifest is unsigned or missing.
+    #[test]
+    fn an_export_removes_only_the_unchanged_files_of_this_exams_earlier_export() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("exam");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(root.path().join("outside.csv"), "x").unwrap();
+        for (name, text) in [
+            ("results-INFERRED.csv", "results"),
+            ("report-INFERRED.html", "report, with a note"),
+            ("review_queue.json", "queue"),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let listed = |name: &str, text: &str| {
+            let sha384 = omr_store::jcs::sha384_hex(text.as_bytes());
+            json!({"path": name, "sha384": sha384})
+        };
+        let earlier = |project: &str, purpose: &str| {
+            let m = json!({
+                "purpose": purpose,
+                "files": [
+                    listed("results-INFERRED.csv", "results"),
+                    listed("report-INFERRED.html", "report"),
+                    listed("review_queue.json", "queue"),
+                    listed("../outside.csv", "x"),
+                ],
+                "signature": {"checkpoint": {"project": project}},
+            });
+            std::fs::write(dir.join("manifest.json"), m.to_string()).unwrap();
+        };
+        let now = json!({
+            "purpose": "grades",
+            "files": [],
+            "signature": {"checkpoint": {"project": "p1"}},
+        })
+        .to_string();
+        let writes = [("review_queue.json".to_string(), b"queue, again".to_vec())];
+        earlier("p1", "grades");
+        assert_eq!(
+            older_files(&dir, now.as_bytes(), &writes),
+            ["results-INFERRED.csv"]
+        );
+        // another exam's export, or another kind of export, keeps its files
+        earlier("p2", "grades");
+        assert!(older_files(&dir, now.as_bytes(), &writes).is_empty());
+        earlier("p1", "parallel-run");
+        assert!(older_files(&dir, now.as_bytes(), &writes).is_empty());
+        // an exam without a project store signs no manifest: nothing tells its files apart
+        earlier("p1", "grades");
+        let unsigned = json!({"purpose": "grades", "files": []}).to_string();
+        assert!(older_files(&dir, unsigned.as_bytes(), &writes).is_empty());
+        std::fs::remove_file(dir.join("manifest.json")).unwrap();
+        assert!(older_files(&dir, now.as_bytes(), &writes).is_empty());
+    }
+
+    /// A file of an earlier export that cannot be taken away is named as one, with what to do
+    /// about the usual cause; it stays the file error it was.
+    #[test]
+    fn an_earlier_export_file_that_cannot_be_removed_says_what_to_do() {
+        let e = unwritten(
+            "results-INFERRED.xlsx",
+            Stopped::Removing,
+            std::io::ErrorKind::PermissionDenied.into(),
+        );
+        assert_eq!(e.exit_code(), 8);
+        let text = e.to_string();
+        assert!(
+            text.starts_with(
+                "i/o: results-INFERRED.xlsx, written by an earlier export, could not be removed ("
+            ) && text.ends_with("); if it is open in another program, such as Excel, close it"),
+            "{text}"
+        );
+    }
 }

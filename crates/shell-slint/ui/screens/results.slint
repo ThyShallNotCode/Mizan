@@ -3,7 +3,7 @@
 import {
     Theme, Tone, Severity, Card, StatTile, TopBar, StatusBar, PrimaryButton, SecondaryButton, Chip,
     StatusPill, Tag, Breadcrumb, TableRow, TableHeaderCell, TableCell, SeverityGlyph, Keycap,
-    GhostButton,
+    GhostButton, FloatingSurface,
 } from "../theme.slint";
 import { App, Shortcuts, ResultsVM, ItemRow, Page, SetupVM, RemarkVM } from "../state.slint";
 import { ParallelRunView, CompareBar } from "remark.slint";
@@ -16,14 +16,7 @@ import { ListView } from "std-widgets.slint";
 // Exports (§16.3): every file next to the project, and the Blackboard Learn grade-center
 // upload (a new column, or an existing one by its column ID). Opens with the focus on the first
 // button.
-component ExportBar inherits Rectangle {
-    background: Theme.surface-raised;
-    border-radius: Theme.radius-lg;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-blur: Theme.shadow-2-blur;
-    drop-shadow-offset-y: Theme.shadow-2-offset;
-    drop-shadow-color: Theme.shadow-2-color;
+component ExportBar inherits FloatingSurface {
     init => {
         all.focus();
     }
@@ -46,6 +39,7 @@ component ExportBar inherits Rectangle {
     FocusScope {
         // the fields inside keep focus when the bar's background is clicked
         focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 ResultsVM.export-open = false;
@@ -65,8 +59,8 @@ component ExportBar inherits Rectangle {
                     all := PrimaryButton {
                         text: "Write all exports";
                         icon: Icons.export;
-                        enabled: ResultsVM.can-export;
-                        accessible-description: "Results, item analysis, TP-154 tables, key and decisions (CSV, XLSX, HTML) next to the project";
+                        enabled: ResultsVM.can-export && !App.busy;
+                        accessible-description: "Results, item analysis, TP-154 tables, key and decisions (CSV, XLSX, HTML) in the exam's folder";
                         clicked => {
                             ResultsVM.export-all();
                         }
@@ -94,7 +88,7 @@ component ExportBar inherits Rectangle {
                 Centered {
                     blackboard := SecondaryButton {
                         text: "Write Blackboard CSV";
-                        enabled: ResultsVM.blackboard-ready;
+                        enabled: ResultsVM.blackboard-ready && !App.busy;
                         accessible-description: ResultsVM.blackboard-note;
                         clicked => {
                             ResultsVM.export-blackboard(ResultsVM.blackboard-column);
@@ -129,6 +123,13 @@ component ExportBar inherits Rectangle {
                     }
                 }
             }
+            // what the last export wrote, or why it failed, whole (the status line cuts it)
+            if ResultsVM.action-result != "": Text {
+                text: ResultsVM.action-result;
+                font-size: Theme.text-xs;
+                color: ResultsVM.action-tone == Tone.neutral ? Theme.ink-2 : Theme.tone-fg(ResultsVM.action-tone);
+                wrap: word-wrap;
+            }
             // the files in the folder are older than the exam (a decision, the key since)
             if ResultsVM.exports-note != "": Text {
                 text: ResultsVM.exports-note;
@@ -148,15 +149,9 @@ component ExportBar inherits Rectangle {
 }
 
 // Release confirmation (§13.4): what is released and what follows, confirmed by the instructor.
-// Opens with the focus on Cancel, so Enter never releases by accident.
-component ReleaseBar inherits Rectangle {
-    background: Theme.surface-raised;
-    border-radius: Theme.radius-lg;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-blur: Theme.shadow-2-blur;
-    drop-shadow-offset-y: Theme.shadow-2-offset;
-    drop-shadow-color: Theme.shadow-2-color;
+// Opens with the focus on Cancel, so Enter never releases by accident. It stays open until the
+// results are released: a refusal or failure is said whole under its buttons.
+component ReleaseBar inherits FloatingSurface {
     init => {
         cancel.focus();
     }
@@ -176,6 +171,7 @@ component ReleaseBar inherits Rectangle {
     FocusScope {
         // the fields inside keep focus when the bar's background is clicked
         focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 ResultsVM.release-open = false;
@@ -206,8 +202,8 @@ component ReleaseBar inherits Rectangle {
                         text: "Release";
                         icon: Icons.release;
                         accessible-description: "Releases the results and writes the Blackboard upload";
+                        enabled: !App.busy;
                         clicked => {
-                            ResultsVM.release-open = false;
                             ResultsVM.release();
                         }
                     }
@@ -220,6 +216,12 @@ component ReleaseBar inherits Rectangle {
                         }
                     }
                 }
+            }
+            if ResultsVM.action-result != "": Text {
+                text: ResultsVM.action-result;
+                font-size: Theme.text-xs;
+                color: ResultsVM.action-tone == Tone.neutral ? Theme.ink-2 : Theme.tone-fg(ResultsVM.action-tone);
+                wrap: word-wrap;
             }
             Text {
                 text: ResultsVM.release-note;
@@ -236,7 +238,8 @@ component ReleaseBar inherits Rectangle {
 component GradeChart inherits Rectangle {
     in property <bool> narrow;
     property <length> plot: 136px;
-    height: self.plot + 74px;
+    // the tallest column: count, the bar, three text lines and four 3 px gaps
+    height: self.plot + 76px;
     accessible-role: AccessibleRole.image;
     accessible-label: "Grade distribution chart; the table view lists the same counts";
     HorizontalLayout {
@@ -373,6 +376,7 @@ component GradeTable inherits VerticalLayout {
     }
     for g in ResultsVM.grades: TableRow {
         row-height: 21px;
+        inert: true;
         TableCell {
             width: 70px;
             text: g.letter + "  " + g.letter-ar;
@@ -392,13 +396,20 @@ component GradeTable inherits VerticalLayout {
     }
 }
 
-// Score histogram with the pass mark and the ±1.96 SEM band at the cut (§12.1).
+// Score histogram with the pass mark and the ±1.96 SEM band at the cut (§12.1). It takes the
+// height its card has left (the plot above the 34 px of axis and ticks), never more.
 component Histogram inherits Rectangle {
-    property <length> plot: 104px;
+    property <length> plot: max(48px, self.height - 34px);
+    // the pass label's line, kept free above the tallest bar
+    property <length> head: Theme.space-lg;
     property <int> bins: ResultsVM.histogram.length;
-    height: self.plot + 34px;
+    vertical-stretch: 1;
+    min-height: 82px;
+    clip: true;
     accessible-role: AccessibleRole.image;
     accessible-label: "Score histogram, " + ResultsVM.histogram-caption;
+    // the counts the bars draw, in words
+    accessible-description: ResultsVM.histogram-description;
     // SEM band around the pass mark
     Rectangle {
         x: root.width * (ResultsVM.pass-mark - 1.96 * ResultsVM.sem-pct) / 100;
@@ -407,11 +418,11 @@ component Histogram inherits Rectangle {
         height: root.plot;
         background: Theme.warning-soft;
     }
-    for f[i] in ResultsVM.histogram: Rectangle {
+    for f[i] in ResultsVM.histogram: bar := Rectangle {
         x: root.width * i / root.bins + 1px;
-        y: root.plot * (1 - f);
+        y: root.head + (root.plot - root.head) * (1 - f);
         width: root.width / root.bins - 2px;
-        height: root.plot * f;
+        height: (root.plot - root.head) * f;
         border-radius: 2px;
         background: (i + 1) * 100 / root.bins <= ResultsVM.pass-mark ? Theme.error.with-alpha(0.55) : Theme.series-1;
     }
@@ -431,8 +442,8 @@ component Histogram inherits Rectangle {
         font-weight: Theme.weight-semibold;
         color: Theme.ink;
     }
-    // mean marker
-    Path {
+    // mean marker, drawn only beside a mean (no student scored: no mean)
+    if ResultsVM.has-mean: mean-marker := Path {
         x: root.width * ResultsVM.mean-pct / 100 - 4px;
         y: root.plot + 1px;
         width: 8px;
@@ -447,30 +458,32 @@ component Histogram inherits Rectangle {
         height: 1px;
         background: Theme.chart-axis;
     }
+    // the end ticks align to the chart's edges, inside it
     for t in [0, 20, 40, 60, 80, 100]: Text {
-        x: root.width * t / 100 - 12px;
+        x: t == 0 ? 0px : t == 100 ? root.width - self.width : root.width * t / 100 - 12px;
         y: root.plot + 12px;
         width: 24px;
         text: t;
         font-family: Theme.font-mono;
         font-size: Theme.text-2xs;
         color: Theme.ink-2;
-        horizontal-alignment: center;
+        horizontal-alignment: t == 0 ? TextHorizontalAlignment.left : t == 100 ? TextHorizontalAlignment.right : TextHorizontalAlignment.center;
     }
 }
 
-// Column widths of the item table are narrower at 1280 px so the flag pill is not clipped.
+// The item table's columns are as narrow as their texts allow: the flag gets the rest.
 component ItemTableRow inherits TableRow {
     in property <ItemRow> data;
     in property <bool> narrow;
     // the item column fits per-form labels such as "B-Q03"
-    property <length> w-label: 68px;
+    property <length> w-label: 64px;
     property <length> w-q: 56px;
     property <length> w-r: 64px;
-    property <length> w-ci: root.narrow ? 116px : 124px;
-    property <length> w-band: root.narrow ? 124px : 136px;
-    property <length> w-spark: root.narrow ? 88px : 92px;
-    property <length> w-stab: root.narrow ? 104px : 116px;
+    property <length> w-ci: 116px;
+    property <length> w-band: 118px;
+    property <length> w-spark: root.narrow ? 76px : 92px;
+    // the longest tag, "NN % · proposed", ends 9 px before the flag pill
+    property <length> w-stab: 120px;
     row-height: 40px;
     accessible-label: root.data.label;
     TableCell {
@@ -557,13 +570,14 @@ component ItemTableRow inherits TableRow {
         if root.data.stability-kind == 0: Text {
             x: Theme.space-md;
             height: parent.height;
-            text: "—";
+            text: "–";
             color: Theme.ink-3;
             vertical-alignment: center;
         }
     }
     // the pill sits outside any layout, so its capped width cannot feed back into the row; a long
-    // engine message is elided inside the cell (the row's label carries it whole)
+    // engine message is elided inside the cell, clear of the scroll bar's lane (the row's label
+    // carries it whole)
     flag-cell := Rectangle {
         horizontal-stretch: 1;
         min-width: 0px;
@@ -572,12 +586,12 @@ component ItemTableRow inherits TableRow {
             y: (parent.height - self.height) / 2;
             text: root.data.flag;
             tone: root.data.flag-tone;
-            max-pill-width: flag-cell.width - Theme.space-md - Theme.space-sm;
+            max-pill-width: flag-cell.width - Theme.space-md - Theme.scroll-lane;
         }
         if !root.data.has-flag: Text {
             x: Theme.space-md;
             height: parent.height;
-            text: "—";
+            text: "–";
             color: Theme.ink-3;
             vertical-alignment: center;
         }
@@ -588,18 +602,57 @@ export component ResultsScreen inherits Rectangle {
     in property <length> win-w: 1440px;
     in property <length> win-h: 900px;
     property <bool> narrow: root.win-w < 1400px;
-    property <length> w-label: 68px;
+    property <length> w-label: 64px;
     property <length> w-q: 56px;
     property <length> w-r: 64px;
-    property <length> w-ci: root.narrow ? 116px : 124px;
-    property <length> w-band: root.narrow ? 124px : 136px;
-    property <length> w-spark: root.narrow ? 88px : 92px;
-    property <length> w-stab: root.narrow ? 104px : 116px;
-    // focus returns to the button that opened the bar, however the bar closes
+    property <length> w-ci: 116px;
+    property <length> w-band: 118px;
+    property <length> w-spark: root.narrow ? 76px : 92px;
+    property <length> w-stab: 120px;
+    // focus returns to the button that opened a bar, however the bar closes, unless another bar
+    // opened in its place (whose init has just given one of its own controls the focus). A
+    // button the exam shown has turned off refuses the focus, and the window would hand it on to
+    // the next control that takes it: the keyboard goes back to the window instead
+    callback keys-back();
     property <bool> bar-open: ResultsVM.export-open;
     changed bar-open => {
-        if (!self.bar-open) {
-            export-button.focus();
+        if (!self.bar-open && !ResultsVM.release-open && !RemarkVM.cmp-bar) {
+            if (export-button.enabled) {
+                export-button.focus();
+            } else {
+                root.keys-back();
+            }
+        }
+    }
+    property <bool> release-shown: ResultsVM.release-open;
+    changed release-shown => {
+        if (!self.release-shown && !ResultsVM.export-open && !RemarkVM.cmp-bar) {
+            // released (or blocked), the exam turns the button off: Export… comes next
+            if (release-button.enabled) {
+                release-button.focus();
+            } else if (export-button.enabled) {
+                export-button.focus();
+            } else {
+                root.keys-back();
+            }
+        }
+    }
+    // the Compare bar, or the parallel run it opened (the run gives Back to results the focus)
+    property <bool> compare-shown: RemarkVM.cmp-bar || RemarkVM.cmp-open;
+    changed compare-shown => {
+        if (!self.compare-shown && !ResultsVM.export-open && !ResultsVM.release-open) {
+            if (compare-button.enabled) {
+                compare-button.focus();
+            } else {
+                root.keys-back();
+            }
+        }
+    }
+    // the Compare bar opened again over the parallel run, which stays when the bar closes
+    property <bool> compare-over-run: RemarkVM.cmp-bar && RemarkVM.cmp-open;
+    changed compare-over-run => {
+        if (!self.compare-over-run && RemarkVM.cmp-open && !ResultsVM.export-open && !ResultsVM.release-open && compare-button.enabled) {
+            compare-button.focus();
         }
     }
     VerticalLayout {
@@ -625,12 +678,14 @@ export component ResultsScreen inherits Rectangle {
                         enabled: ResultsVM.available;
                         clicked => {
                             RemarkVM.cmp-bar = false;
+                            ResultsVM.release-open = false;
+                            ResultsVM.action-result = "";
                             ResultsVM.export-open = !ResultsVM.export-open;
                         }
                     }
                 }
                 Centered {
-                    SecondaryButton {
+                    compare-button := SecondaryButton {
                         text: root.narrow ? "Remark…" : "Compare with Remark…";
                         enabled: ResultsVM.available && RemarkVM.can-compare;
                         accessible-label: "Compare with Remark export…";
@@ -654,14 +709,15 @@ export component ResultsScreen inherits Rectangle {
                     }
                 }
                 Centered {
-                    PrimaryButton {
+                    release-button := PrimaryButton {
                         text: "Release results…";
                         icon: Icons.release;
-                        enabled: ResultsVM.available && !ResultsVM.release-blocked;
-                        accessible-description: ResultsVM.release-blocked ? "Blocked: " + ResultsVM.release-reason : "Release is a deliberate act of the instructor";
+                        enabled: ResultsVM.available && !ResultsVM.release-blocked && !ResultsVM.released;
+                        accessible-description: ResultsVM.release-blocked ? "Blocked: " + ResultsVM.release-reason : ResultsVM.released ? "Already released. A review decision, a key change, a new roster or added scans allow releasing again." : "Release is a deliberate act of the instructor";
                         clicked => {
                             ResultsVM.export-open = false;
                             RemarkVM.cmp-bar = false;
+                            ResultsVM.action-result = "";
                             ResultsVM.release-open = true;
                         }
                     }
@@ -847,7 +903,7 @@ export component ResultsScreen inherits Rectangle {
                                         color: Theme.ink;
                                     }
                                     Text {
-                                        text: "Corrected item–rest r with 95 % CI · high-confidence flags first · stability: bootstrap share · key hidden";
+                                        text: "Corrected item–rest r with 95 % CI · high-confidence flags first · stability: bootstrap share · " + (ResultsVM.show-key ? "key shown" : "key hidden");
                                         font-size: Theme.text-xs;
                                         color: Theme.ink-2;
                                         overflow: elide;
@@ -910,18 +966,176 @@ export component ResultsScreen inherits Rectangle {
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
-                            ListView {
+                            // One tab stop for the table: ↑ / ↓ move the selection, Esc clears
+                            // it; the focused table outlines its selected row in gold. A screen
+                            // reader hears the row they select: its label is the table's value.
+                            items-keys := FocusScope {
                                 vertical-stretch: ResultsVM.items.length == 0 ? 0 : 1;
-                                for it in ResultsVM.items: ItemTableRow {
-                                    height: 40px;
-                                    narrow: root.narrow;
-                                    data: it;
-                                    // by question: a refresh during a press (flag stability
-                                    // reorders the rows) selects the row pressed
-                                    key: it.q;
-                                    selected: it.q == ResultsVM.selected-q;
-                                    picked(q) => {
-                                        ResultsVM.select-item(q);
+                                accessible-role: AccessibleRole.list;
+                                accessible-label: "Item analysis";
+                                accessible-value: ResultsVM.selected-index >= 0 ? ResultsVM.items[ResultsVM.selected-index].label : "";
+                                // the selected row stays in view (rows are 40 px), clear of the
+                                // list's last 16 px, also when the strip under the table takes the
+                                // list's room: the list scrolls the least that shows it, a row
+                                // above the list's top to its top, any other to end 16 px above
+                                // its bottom. It is brought into view when the selection moves,
+                                // when the rows change (a refresh) and when the list's height
+                                // changes, never as the list scrolls: the wheel, a drag and the
+                                // scroll bar leave the list where they put it. So does a page
+                                // key, also when the list's height changes after it, until the
+                                // selection or the rows change.
+                                property <{selected: int, rows: int, height: length}> shown: {
+                                    selected: ResultsVM.selected-index,
+                                    rows: ResultsVM.items.length,
+                                    height: items-list.visible-height,
+                                };
+                                // the rows listed and the row selected when the table last
+                                // checked that the selected row is in view
+                                property <int> laid-rows;
+                                property <int> laid-selected;
+                                // a page key has scrolled the list since then
+                                property <bool> paged;
+                                function reveal() {
+                                    // The list places the rows it shows from their average
+                                    // height: once the last row, taller by its end space, is
+                                    // among them, each lies lower by the list's height beyond
+                                    // 40 px a row, less that end space. That height is the one
+                                    // of the rows the list was laid out with: after a refresh
+                                    // from the backend, the rows it held before, until it lays
+                                    // out the rows the refresh left. Counted with the larger of
+                                    // the two counts, no row is taken for lower than it lies.
+                                    let shift = max(0px, items-list.content-height - max(self.laid-rows, ResultsVM.items.length) * 40px - Theme.space-lg);
+                                    self.laid-rows = ResultsVM.items.length;
+                                    self.laid-selected = ResultsVM.selected-index;
+                                    let y = ResultsVM.selected-index * 40px + shift;
+                                    // The list goes to rows far from the ones it shows by that
+                                    // average height, not by this: a row above the list's top,
+                                    // brought in by its place here, could land rows off, out of
+                                    // the list. Its own reveal measures the row it brings in, so
+                                    // it brings that row to the list's top, and the last row,
+                                    // its end space under it, to the list's bottom. A row
+                                    // lower down lies where this puts it: among the rows the
+                                    // list shows, or 40 px a row while the last row is not
+                                    // among them.
+                                    if (ResultsVM.selected-index >= 0 && y < -items-list.content-y) {
+                                        items-list.ensure-row-visible(ResultsVM.selected-index, ScrollBehavior.instant);
+                                    } else if (ResultsVM.selected-index >= 0 && y + 40px > -items-list.content-y + items-list.visible-height - Theme.space-lg) {
+                                        if (ResultsVM.selected-index < ResultsVM.items.length - 1) {
+                                            items-list.content-y = -max(0px, y + 40px + Theme.space-lg - items-list.visible-height);
+                                        } else {
+                                            items-list.ensure-row-visible(ResultsVM.selected-index, ScrollBehavior.instant);
+                                        }
+                                    }
+                                }
+                                changed shown => {
+                                    if (!self.paged || ResultsVM.selected-index != self.laid-selected || ResultsVM.items.length != self.laid-rows) {
+                                        self.paged = false;
+                                        self.reveal();
+                                    }
+                                }
+                                init => {
+                                    self.reveal();
+                                }
+                                // PageUp, PageDown, Home and End that no control took
+                                // (`App.scroll-tick`): the list scrolls 0.9 of its height up or
+                                // down, or to its top or its end. The list's own reveal takes it
+                                // to its first row and to its last, its end space under it: it
+                                // measures them.
+                                property <int> scroll-tick: App.scroll-tick;
+                                changed scroll-tick => {
+                                    self.paged = true;
+                                    let page = 0.9 * items-list.visible-height;
+                                    if (App.scroll-dir == -2 || (App.scroll-dir == -1 && items-list.content-y + page >= 0px)) {
+                                        items-list.ensure-row-visible(0, ScrollBehavior.instant);
+                                    } else if (App.scroll-dir == 2 || (App.scroll-dir == 1 && items-list.content-y - page <= items-list.visible-height - items-list.content-height)) {
+                                        items-list.ensure-row-visible(ResultsVM.items.length - 1, ScrollBehavior.instant);
+                                    } else {
+                                        items-list.content-y -= App.scroll-dir * page;
+                                    }
+                                }
+                                key-pressed(event) => {
+                                    // a key pressed with Ctrl, Alt or Meta (on a Mac the Control
+                                    // key) is no table key: it goes on to the window
+                                    if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
+                                        return reject;
+                                    }
+                                    if (event.text == Key.DownArrow) {
+                                        ResultsVM.move-selection(1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.UpArrow) {
+                                        ResultsVM.move-selection(-1);
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Escape && ResultsVM.selected-index >= 0) {
+                                        ResultsVM.select-item("");
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                items-list := ListView {
+                                    // the last row is 16 px taller: the table's end space
+                                    for it[i] in ResultsVM.items: Rectangle {
+                                        height: 40px + (i == ResultsVM.items.length - 1 ? Theme.space-lg : 0px);
+                                        ItemTableRow {
+                                            y: 0;
+                                            width: parent.width;
+                                            height: 40px;
+                                            narrow: root.narrow;
+                                            data: it;
+                                            // by question: a refresh during a press (flag
+                                            // stability reorders the rows) selects the row
+                                            // pressed
+                                            key: it.q;
+                                            selected: it.q == ResultsVM.selected-q;
+                                            picked(q) => {
+                                                ResultsVM.select-item(q);
+                                                items-keys.focus();
+                                            }
+                                        }
+                                        // the row's outline, not its end space
+                                        if items-keys.has-focus && it.q == ResultsVM.selected-q: Rectangle {
+                                            y: 0;
+                                            height: 40px;
+                                            border-width: 2px;
+                                            border-radius: 2px;
+                                            border-color: Theme.focus;
+                                        }
+                                    }
+                                }
+                                // focused with no row selected: the table is outlined
+                                if items-keys.has-focus && ResultsVM.selected-index < 0: Rectangle {
+                                    border-width: 2px;
+                                    border-radius: 2px;
+                                    border-color: Theme.focus;
+                                }
+                            }
+                            // the selected item's flag whole (its pill may be cut), with its
+                            // stability
+                            if ResultsVM.selected-index >= 0 && ResultsVM.items[ResultsVM.selected-index].has-flag: VerticalLayout {
+                                // its lines' height, the list the rest
+                                vertical-stretch: 0;
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.border;
+                                }
+                                VerticalLayout {
+                                    padding-top: Theme.space-md;
+                                    padding-bottom: Theme.space-md;
+                                    padding-left: Theme.space-lg;
+                                    padding-right: Theme.space-lg;
+                                    spacing: Theme.space-2xs;
+                                    Text {
+                                        text: ResultsVM.items[ResultsVM.selected-index].flag-full;
+                                        font-size: Theme.text-sm;
+                                        color: Theme.ink;
+                                        wrap: word-wrap;
+                                    }
+                                    if ResultsVM.items[ResultsVM.selected-index].stability-note != "": Text {
+                                        text: ResultsVM.items[ResultsVM.selected-index].stability-note;
+                                        font-size: Theme.text-xs;
+                                        color: Theme.ink-2;
+                                        wrap: word-wrap;
                                     }
                                 }
                             }
@@ -934,7 +1148,8 @@ export component ResultsScreen inherits Rectangle {
                             padding: Theme.space-lg;
                             padding-top: Theme.space-md;
                             spacing: 0;
-                            // overall state (DESIGN §9.5): Blocked or Ready, with the reason
+                            // overall state (DESIGN §9.5): Blocked, with the reason, Ready or
+                            // Released
                             HorizontalLayout {
                                 height: 36px;
                                 spacing: Theme.space-sm;
@@ -950,7 +1165,7 @@ export component ResultsScreen inherits Rectangle {
                                     // a long reason is cut here, never the screen (the
                                     // Release button's description carries it whole)
                                     StatusPill {
-                                        text: ResultsVM.release-blocked ? "Blocked · " + ResultsVM.release-reason : "Ready";
+                                        text: ResultsVM.release-blocked ? "Blocked · " + ResultsVM.release-reason : ResultsVM.released ? "Released" : "Ready";
                                         tone: ResultsVM.release-blocked ? Tone.error : Tone.success;
                                         max-pill-width: root.narrow ? 360px : 480px;
                                     }
@@ -985,6 +1200,7 @@ export component ResultsScreen inherits Rectangle {
                                     }
                                     if c.action != "": Centered {
                                         Chip {
+                                            toggle: false;
                                             text: c.action;
                                             accessible-label: c.action + ": " + c.text;
                                             clicked => {

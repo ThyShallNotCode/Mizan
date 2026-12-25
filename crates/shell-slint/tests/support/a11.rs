@@ -2,9 +2,9 @@
 
 #![allow(dead_code)]
 
-use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle, ElementQuery};
 use shell_slint::platform::{self, Modifier, Platform, ShortcutKey};
-use shell_slint::ui::AppWindow;
+use shell_slint::ui::{App, AppWindow};
 use slint::ComponentHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use std::collections::BTreeMap;
@@ -104,6 +104,33 @@ pub fn near(ui: &AppWindow, label: &str) -> String {
     )
 }
 
+/// The status line's message, `text`, is said by the button that ran the command too: as a line
+/// of its own in the command's bar, above the status bar (the window's last 28 px), where the
+/// status line cuts a long one to its width. The status line announces it, at once when it is an
+/// error. Returns the bar's line.
+pub fn said_in_bar(ui: &AppWindow, text: &str) -> ElementHandle {
+    settle();
+    let app = ui.global::<App>();
+    assert_eq!(app.get_message(), text, "the status line says it");
+    let bottom = ui.window().size().height as f32 - 28.0;
+    let (bar, status): (Vec<_>, Vec<_>) = by_label(ui, text)
+        .into_iter()
+        .partition(|e| e.absolute_position().y < bottom);
+    assert_eq!(
+        bar.len(),
+        1,
+        "{text:?} is said in the bar that ran the command"
+    );
+    assert_eq!(status.len(), 1, "{text:?} is said in the status line");
+    let live = if format!("{:?}", app.get_message_tone()) == "Error" {
+        AccessibleLiveness::Assertive
+    } else {
+        AccessibleLiveness::Polite
+    };
+    assert_eq!(status[0].accessible_live_region(), Some(live), "announced");
+    bar.into_iter().next().unwrap()
+}
+
 /// All distinct elements whose label starts with `prefix`.
 pub fn with_prefix(ui: &AppWindow, prefix: &str) -> Vec<(String, ElementHandle)> {
     settle();
@@ -168,6 +195,34 @@ pub fn chord_with(ui: &AppWindow, held: &[Key], text: &str) {
             text: char::from(k).to_string().into(),
         });
     }
+}
+
+/// `text` held down: the press, the `repeats` presses the system sends while the key stays
+/// down, then the release. The window settles after the press and after each repeat, as it has
+/// time to between the events of a real keyboard (the first repeat comes a good while after
+/// the press).
+pub fn hold(ui: &AppWindow, text: &str, repeats: usize) {
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.into() });
+    settle();
+    for _ in 0..repeats {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressRepeated { text: text.into() });
+        settle();
+    }
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: text.into() });
+}
+
+/// [`hold`] while `modifier` is held, as a keyboard sends Ctrl+D held down.
+pub fn hold_chord(ui: &AppWindow, modifier: Key, text: &str, repeats: usize) {
+    let m: String = char::from(modifier).to_string();
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: m.clone().into(),
+    });
+    hold(ui, text, repeats);
+    ui.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: m.into() });
 }
 
 /// One left click at the centre of `e`, through the window's pointer events (move, press,
@@ -245,6 +300,96 @@ pub fn release_at(ui: &AppWindow, x: f32, y: f32) {
         position: slint::LogicalPosition::new(x, y),
         button: PointerEventButton::Left,
     });
+}
+
+/// The centre of `e` in the window, where the pointer aims at it, measured on the settled
+/// window. It must still be there, and inside the window.
+pub fn centre(ui: &AppWindow, e: &ElementHandle) -> (f32, f32) {
+    settle();
+    let label = e.accessible_label().unwrap_or_default();
+    assert!(
+        e.is_valid() && e.size().width > 0.0 && e.size().height > 0.0,
+        "{:?} went away before the pointer reached it",
+        label.as_str()
+    );
+    let (p, s) = (e.absolute_position(), e.size());
+    let (x, y) = (p.x + s.width / 2.0, p.y + s.height / 2.0);
+    let size = ui.window().size();
+    assert!(
+        x >= 0.0 && y >= 0.0 && x < size.width as f32 && y < size.height as f32,
+        "{:?} has its centre at ({x:.0}, {y:.0}), outside the {}x{} window",
+        label.as_str(),
+        size.width,
+        size.height
+    );
+    (x, y)
+}
+
+/// The pointer comes to rest on the centre of `e`, no button down: what hovering it shows.
+pub fn hover(ui: &AppWindow, e: &ElementHandle) {
+    let (x, y) = centre(ui, e);
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: slint::LogicalPosition::new(x, y),
+    });
+}
+
+/// The first half of a click on `e`: the pointer moves to its centre and presses, and holds the
+/// button down until [`release_on`] or [`release_at`] (released away from `e`, it is no click).
+pub fn press_on(ui: &AppWindow, e: &ElementHandle) {
+    let (x, y) = centre(ui, e);
+    press_at(ui, x, y);
+}
+
+/// The second half of a click on `e`: the left button released at its centre.
+pub fn release_on(ui: &AppWindow, e: &ElementHandle) {
+    let (x, y) = centre(ui, e);
+    release_at(ui, x, y);
+}
+
+/// The pointer leaves the window, so nothing in it stays hovered.
+pub fn leave(ui: &AppWindow) {
+    ui.window().dispatch_event(WindowEvent::PointerExited);
+}
+
+/// One turn of the mouse wheel over the centre of `e`, by `dy` logical pixels (negative: the
+/// content moves up, as scrolling down does). The list under it scrolls at once.
+pub fn wheel(ui: &AppWindow, e: &ElementHandle, dy: f32) {
+    let (x, y) = centre(ui, e);
+    wheel_at(ui, x, y, dy);
+}
+
+/// One turn of the mouse wheel at a window position (for a spot that is no labelled control,
+/// such as a scroll bar's lane), by `dy` logical pixels, on the settled window.
+pub fn wheel_at(ui: &AppWindow, x: f32, y: f32, dy: f32) {
+    settle();
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(x, y),
+        delta_x: 0.0,
+        delta_y: dy,
+    });
+}
+
+/// A drag from one window position to another as a mouse makes it: the pointer moves there and
+/// presses, moves with the button down in steps of at most 10 px, each on the settled window, and
+/// releases at the end.
+pub fn drag_at(ui: &AppWindow, from: (f32, f32), to: (f32, f32)) {
+    settle();
+    press_at(ui, from.0, from.1);
+    let steps = ((to.0 - from.0).abs().max((to.1 - from.1).abs()) / 10.0)
+        .ceil()
+        .max(1.0);
+    for k in 1..=steps as u32 {
+        let t = k as f32 / steps;
+        settle();
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(
+                from.0 + (to.0 - from.0) * t,
+                from.1 + (to.1 - from.1) * t,
+            ),
+        });
+    }
+    settle();
+    release_at(ui, to.0, to.1);
 }
 
 /// Types `text` one key at a time into whatever has focus, as a keyboard does.

@@ -5,6 +5,8 @@
 //!   CR gets a `'` prefix. Numeric columns are canonical numbers `-?[0-9]+(\.[0-9]+)?`, never
 //!   prefixed, so negative scores stay numeric.
 //! - Data exports are locale-neutral: ASCII digits and `.` decimals.
+//! - Text for people (the HTML report, flag labels, workbook notes) writes percents, scores and
+//!   times as the desktop window does: `72.8 %`, `26.5 / 30`, `2026-10-15 09:20 UTC`.
 
 use omr_scoring::{Exact, RoundingStrategy, decimal_string};
 use std::fmt::Write as _;
@@ -57,6 +59,38 @@ fn canon_zero(s: String) -> String {
         s[1..].to_owned()
     } else {
         s
+    }
+}
+
+/// A percentage as people read it, in the desktop window's form: the number, a space and the
+/// sign (`72.8 %`). Every percent the HTML report, the flag labels and the workbooks' notes and
+/// verdicts show is written here; column headers keep their names (`95% CI low`).
+pub fn pct(number: impl std::fmt::Display) -> String {
+    format!("{number} %")
+}
+
+/// Points without trailing zeros: `27`, `26.5`, `26.33` (2 decimals, half away from zero), as
+/// the Blackboard upload and the HTML report write a score.
+pub fn points(x: &Exact) -> String {
+    let s = exact_str(x, 2);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+/// An RFC 3339 UTC time to the minute, as the desktop window writes one:
+/// `2026-10-15T09:20:00Z` (or `t`…`z`) → `2026-10-15 09:20 UTC`. Other text is returned as it
+/// is.
+pub fn utc_time(s: &str) -> String {
+    let b = s.as_bytes();
+    let rfc3339 = matches!(b.last(), Some(b'Z' | b'z'))
+        && matches!(b.get(10), Some(b'T' | b't'))
+        && b.get(13) == Some(&b':');
+    match (rfc3339, s.get(..10), s.get(11..16)) {
+        (true, Some(day), Some(time)) => format!("{day} {time} UTC"),
+        _ => s.to_owned(),
     }
 }
 
@@ -128,6 +162,27 @@ mod tests {
         assert_eq!(exact_str(&exact(2, 3), 2), "0.67");
         assert_eq!(float_str(-0.0001, 3).unwrap(), "0.000");
         assert_eq!(float_str(f64::NAN, 3), None);
+    }
+
+    #[test]
+    fn percents_points_and_times_as_people_read_them() {
+        assert_eq!(pct("72.8"), "72.8 %");
+        assert_eq!(pct(100), "100 %");
+        assert_eq!(points(&exact(24, 1)), "24");
+        assert_eq!(points(&exact(53, 2)), "26.5");
+        assert_eq!(points(&exact(79, 3)), "26.33");
+        assert_eq!(points(&exact(100, 1)), "100");
+        assert_eq!(points(&exact(-5, 2)), "-2.5");
+        assert_eq!(points(&exact(-1, 1000)), "0");
+        assert_eq!(utc_time("2026-10-15T09:20:00Z"), "2026-10-15 09:20 UTC");
+        assert_eq!(utc_time("2026-10-15T09:20:00.250Z"), "2026-10-15 09:20 UTC");
+        // RFC 3339 allows a lower-case t and z, and so does a snapshot time given to the program.
+        assert_eq!(utc_time("2026-10-15t09:20:00z"), "2026-10-15 09:20 UTC");
+        assert_eq!(
+            utc_time("2026-10-15T09:20:00+03:00"),
+            "2026-10-15T09:20:00+03:00"
+        );
+        assert_eq!(utc_time("now"), "now");
     }
 
     #[test]

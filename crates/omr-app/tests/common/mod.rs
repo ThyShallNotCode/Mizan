@@ -388,8 +388,28 @@ pub fn legacy_def(title: &str, questions: u16, forms: &[&str], key: KeySource) -
     d
 }
 
-/// Grade options writing a project package below `out`.
+/// Gives this test process a key folder of its own, in the system's temporary folder, before it
+/// grades its first exam: the device key and the checkpoints of the exams the tests grade never
+/// go to the user's key folder (`OMR_KEY_DIR`, else the user's data folder), which a test cannot
+/// change for its own process. [`options`] calls it. The folder is kept when the process ends:
+/// it outlives every test.
+pub fn private_key_dir() {
+    static GIVEN: std::sync::Once = std::sync::Once::new();
+    GIVEN.call_once(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("omr-test-keys-")
+            .tempdir()
+            .expect("temp dir");
+        if omr_app::keys::set_key_dir(dir.path().to_path_buf()).is_ok() {
+            let _ = dir.keep();
+        }
+    });
+}
+
+/// Grade options writing a project package below `out`, with the process's own key folder
+/// ([`private_key_dir`]).
 pub fn options(out: &Path, threads: usize) -> GradeOptions {
+    private_key_dir();
     GradeOptions {
         threads,
         project_dir: Some(out.join("project.omrproj")),
@@ -421,4 +441,83 @@ pub fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let f = dir.join(name);
     std::fs::write(&f, bytes).unwrap();
     f
+}
+
+/// This computer's copy of an exam's checkpoint, in the process's key folder
+/// ([`private_key_dir`]), out of reach until dropped: the file is moved aside and a folder stands
+/// where it goes, so that an exam opened before can no longer keep its checkpoint there.
+pub struct CheckpointBlocked {
+    file: PathBuf,
+    aside: PathBuf,
+}
+
+/// Blocks the checkpoint of the exam whose package is `project` ([`CheckpointBlocked`]).
+pub fn block_checkpoint(project: &Path) -> CheckpointBlocked {
+    let marker: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(project.join("project.omr")).unwrap()).unwrap();
+    let file = omr_app::keys::key_dir()
+        .unwrap()
+        .join("checkpoints")
+        .join(format!("{}.json", marker["project_uuid"].as_str().unwrap()));
+    let aside = file.with_extension("json.aside");
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    CheckpointBlocked { file, aside }
+}
+
+impl Drop for CheckpointBlocked {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.file);
+        let _ = std::fs::rename(&self.aside, &self.file);
+    }
+}
+
+/// What the exam `p` shows is what its store holds: its snapshot was saved after the latest
+/// recognition run, every page that run read is a page of the exam, and the exceptions of its
+/// open items are open in the store.
+pub fn assert_as_stored(p: &ExamProject) {
+    let st = p.store().expect("the exam is open for writing");
+    let reader = st.reader();
+    let run = reader
+        .last_event("RecognitionRunStarted")
+        .unwrap()
+        .expect("a recognition run");
+    let saved = st
+        .snapshot_binding()
+        .unwrap()
+        .expect("a saved snapshot")
+        .seq;
+    assert!(
+        saved > run.seq,
+        "the snapshot (event {saved}) was saved before the latest recognition run (event {})",
+        run.seq
+    );
+    let pages: std::collections::BTreeSet<&str> =
+        p.session.pages.iter().map(|g| g.page_id.as_str()).collect();
+    let read = reader.run_question_results(&run.entity_id).unwrap();
+    let missing = read
+        .keys()
+        .filter(|(page, _)| !pages.contains(page.as_str()))
+        .count();
+    assert_eq!(
+        missing, 0,
+        "answers the latest run read on pages the exam lacks"
+    );
+    let open: std::collections::BTreeSet<i64> = reader
+        .exceptions(Some("open"))
+        .unwrap()
+        .iter()
+        .map(|e| e.exception_id)
+        .collect();
+    for i in &p.session.review.items {
+        if i.state == omr_app::ItemState::Open {
+            assert!(
+                i.store_exceptions.iter().all(|x| open.contains(x)),
+                "item {} ({}) stands for exceptions the store no longer holds open: {:?}",
+                i.id,
+                i.code,
+                i.store_exceptions
+            );
+        }
+    }
 }

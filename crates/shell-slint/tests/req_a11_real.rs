@@ -21,7 +21,8 @@ use slint::{ComponentHandle, Model};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use support::a11::{
-    all_texts, by_label, click, key, one, selected_queue_row, tab, undo_label, with_prefix,
+    all_texts, by_label, click, key, one, said_in_bar, selected_queue_row, settle, tab, undo_label,
+    with_prefix,
 };
 use support::harness::{Harness, grade, harness, harness_for, held_spawner, run_held, settle_card};
 use support::synthetic_exam::{self as synth, MIDTERM};
@@ -87,8 +88,8 @@ impl Harness {
     }
 
     /// Chooses `d` by its chip's accessible label and commits it with the Accept button, whose
-    /// label names the choice (`word`), or the suggestion when they agree. An override of the
-    /// suggestion first needs a reason (§13.4), picked by its label too. Returns the reason.
+    /// label names the choice (`word`). An override of the suggestion first needs a reason
+    /// (§13.4), picked by its label too. Returns the reason.
     fn choose_and_accept(&self, chip: &str, word: &str, d: Decision) -> Option<String> {
         let id = self.shell.current_item().expect("an item");
         let it = self.item(id);
@@ -109,12 +110,7 @@ impl Harness {
             one(&self.ui, &format!("Reason: {}", words(&code))).invoke_accessible_default_action();
             reason = Some(code);
         }
-        let accept = if suggested {
-            "Accept suggestion".to_string()
-        } else {
-            format!("Accept {word}")
-        };
-        one(&self.ui, &accept).invoke_accessible_default_action();
+        one(&self.ui, &format!("Accept {word}")).invoke_accessible_default_action();
         reason
     }
 }
@@ -123,9 +119,20 @@ fn letter(o: u8) -> String {
     char::from(b'A' + o).to_string()
 }
 
-/// A reason code as the chip shows it: "AMBIGUOUS_MARK" → "Ambiguous mark".
+/// The Accept button's label with nothing chosen: it names the suggestion it records.
+fn accept_suggestion(ui: &AppWindow) -> String {
+    format!("Accept {}", ui.global::<ReviewVM>().get_suggestion_word())
+}
+
+/// A reason code as the chip shows it: "AMBIGUOUS_MARK" → "Ambiguous mark", "ID_CORRECTION" →
+/// "ID correction".
 fn words(code: &str) -> String {
-    let lower = code.replace('_', " ").to_lowercase();
+    let lower = code
+        .to_lowercase()
+        .split('_')
+        .map(|w| if w == "id" { "ID" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut c = lower.chars();
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
@@ -211,7 +218,7 @@ fn req_a11_real_backend_review_flow_rescores_results() {
     let (b1, q1) = h.subject(first);
     let mean_before = h.mean();
     let (_, _, pct_before) = h.booklet(b1, q1);
-    one(ui, "Accept suggestion").invoke_accessible_default_action();
+    one(ui, &accept_suggestion(ui)).invoke_accessible_default_action();
     assert_eq!(
         h.last(),
         (
@@ -395,7 +402,7 @@ fn req_a11_real_backend_review_flow_rescores_results() {
         ["A", "B"],
         "version bubbles carry printed letters"
     );
-    one(ui, "Accept suggestion").invoke_accessible_default_action();
+    one(ui, &accept_suggestion(ui)).invoke_accessible_default_action();
     let form_of = h.app.borrow().with_project(&h.exam, |p| {
         let it = p.session.review.item(inferred.0).unwrap();
         p.session.booklets[it.booklet.unwrap()].form_source
@@ -459,8 +466,20 @@ fn req_a11_real_backend_review_flow_rescores_results() {
     one(ui, "Release results…").invoke_accessible_default_action();
     assert!(ui.global::<ResultsVM>().get_release_open());
     one(ui, "Release").invoke_accessible_default_action();
+    settle();
     let msg = ui.global::<App>().get_message().to_string();
     assert!(msg.contains("Results released"), "{msg}");
+    // released: the bar closes, the screen says so, and nothing invites a second release; the
+    // button names every change that supersedes the release, a new roster among them
+    assert!(!ui.global::<ResultsVM>().get_release_open());
+    one(ui, "Released");
+    let again = one(ui, "Release results…");
+    assert_eq!(again.accessible_enabled(), Some(false));
+    assert_eq!(
+        again.accessible_description().unwrap_or_default(),
+        "Already released. A review decision, a key change, a new roster or added scans allow \
+         releasing again."
+    );
     // the drawer of a released exam: no second person signs a later change here (the
     // two-person rule is off); release again after one. The key in force is a check.
     h.shell.refresh_all();
@@ -497,12 +516,427 @@ fn req_a11_real_backend_review_flow_rescores_results() {
             .contains("blackboard_grade_center.csv")
     );
     one(ui, "Write all exports").invoke_accessible_default_action();
+    settle();
     assert!(built.exam_dir.join("results.csv").exists());
     assert!(built.exam_dir.join("tp154.xlsx").exists());
     let msg = ui.global::<App>().get_message().to_string();
     assert!(
         msg.contains("tp154.xlsx") && msg.contains("Blackboard"),
         "{msg}"
+    );
+}
+
+/// A release is recorded before its exports are written: when only the exports fail (on
+/// Windows, results.csv open in Excel), the window says the results are released, why the
+/// exports were not written and what to do, in the Exports bar opened to write them again.
+#[test]
+fn req_a11_real_a_release_whose_exports_fail_is_said_released() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&MIDTERM, dir.path());
+    let app = AppBackend::project(&built.exam_dir, "principal:a11-reviewer").expect("open");
+    let h = harness(app);
+    let ui = &h.ui;
+    resolve_everything(&h);
+    // a folder stands in for a results file another program keeps open
+    let results = built.exam_dir.join("results.csv");
+    let _ = std::fs::remove_file(&results);
+    std::fs::create_dir(&results).expect("stand-in");
+    h.shell.navigate(Page::Results);
+    click(ui, &one(ui, "Release results…"));
+    click(ui, &one(ui, "Release"));
+    settle();
+    let msg = ui.global::<App>().get_message().to_string();
+    assert!(
+        msg.starts_with("Results released (key version ")
+            && msg.contains(". The exports were not written: results.csv could not be written (")
+            && msg.ends_with(", then press Write all exports"),
+        "{msg}"
+    );
+    assert!(
+        h.app
+            .borrow()
+            .with_project(&h.exam, |p| p.session.released())
+            == Some(true)
+    );
+    let rs = ui.global::<ResultsVM>();
+    assert!(!rs.get_release_open(), "released: the bar closes");
+    assert!(
+        rs.get_export_open(),
+        "the Exports bar is open to write them again"
+    );
+    said_in_bar(ui, &msg);
+    assert_eq!(
+        format!("{:?}", ui.global::<App>().get_message_tone()),
+        "Warning"
+    );
+    one(ui, "Released");
+}
+
+/// A release whose exports take away the files of the exam's earlier export, those of the
+/// inferred key the instructor's key replaced, names them after where the exports went: three
+/// of them, then how many more.
+#[test]
+fn req_a11_real_a_release_names_the_earlier_exports_it_removed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 6,
+        ..synth::BARE
+    };
+    let built = synth::build(&spec, dir.path());
+    let app = AppBackend::project(&built.exam_dir, "principal:a11-reviewer").expect("open");
+    let h = harness(app);
+    let ui = &h.ui;
+    let files = || -> Vec<String> {
+        std::fs::read_dir(&built.exam_dir)
+            .expect("the exam's folder")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    // the exports of the inferred key, then the instructor's key in its place
+    h.app.borrow_mut().export(&h.exam).expect("the exports");
+    let before = files();
+    let mut csv = "question,A,B\n".to_string();
+    for q in 0..synth::QUESTIONS {
+        csv.push_str(&format!(
+            "{},{},{}\n",
+            q + 1,
+            char::from(b'A' + synth::key(&spec, 0, q)),
+            char::from(b'A' + synth::key(&spec, 1, q))
+        ));
+    }
+    let key = dir.path().join("key.csv");
+    std::fs::write(&key, csv).expect("key file");
+    h.app
+        .borrow_mut()
+        .replace_key(&h.exam, &key)
+        .expect("the key replaced");
+    resolve_everything(&h);
+    h.shell.navigate(Page::Results);
+    click(ui, &one(ui, "Release results…"));
+    click(ui, &one(ui, "Release"));
+    settle();
+    let msg = ui.global::<App>().get_message().to_string();
+    assert!(msg.starts_with("Results released (key version "), "{msg}");
+    let after = files();
+    let gone: Vec<String> = before.into_iter().filter(|f| !after.contains(f)).collect();
+    assert!(
+        gone.len() > 3 && gone.iter().all(|f| f.contains("-INFERRED")),
+        "{gone:?}"
+    );
+    let list = msg
+        .split_once("; removed from the earlier export: ")
+        .map(|(_, list)| list)
+        .unwrap_or_else(|| panic!("{msg}"));
+    let more = format!(" and {} more", gone.len() - 3);
+    let shown = list.strip_suffix(&more).unwrap_or_else(|| panic!("{msg}"));
+    let shown: Vec<&str> = shown.split(", ").collect();
+    assert_eq!(shown.len(), 3, "{msg}");
+    for f in shown {
+        assert!(
+            gone.iter().any(|g| g == f),
+            "{f} was not taken away: {gone:?}"
+        );
+    }
+}
+
+#[test]
+fn req_a11_real_backend_accept_follows_the_choices_of_a_version_item() {
+    // A version item offers no blank, multi or unreadable chip, and the row they sit in stayed
+    // in the decision pane, empty: it took the pane's spare height, and Accept stood some 200 px
+    // below the version letters.
+    use i_slint_backend_testing::ElementHandle;
+    use support::a11::settle;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "version-item",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let h = harness(AppBackend::project(&built.exam_dir, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    h.shell.set_lane(Lane::Scoring);
+    h.shell.navigate(Page::Review);
+    let inferred = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Scoring)
+        .groups
+        .iter()
+        .find(|g| g.code == "SCO-005")
+        .and_then(|g| g.items.first())
+        .map(|i| i.id)
+        .expect("the SCO-005 booklet");
+    h.shell.select_item(Some(inferred));
+    assert_eq!(h.item(inferred).kind, ReviewKind::Form);
+    assert_eq!(ui.global::<ReviewVM>().get_specials().row_count(), 0);
+    // how far below the version chips Accept stands, in each window
+    let gaps: Vec<String> = [(1440.0, 900.0), (1280.0, 800.0)]
+        .into_iter()
+        .filter_map(|(width, height)| {
+            ui.window().set_size(slint::LogicalSize::new(width, height));
+            settle();
+            // the version letters are the item's only answer chips
+            let chips: Vec<_> =
+                ElementHandle::find_by_element_type_name(ui, "OptionChip").collect();
+            assert!(!chips.is_empty(), "the version chips are shown");
+            let chips_bottom = chips
+                .iter()
+                .map(|c| c.absolute_position().y + c.size().height)
+                .fold(f32::MIN, f32::max);
+            let gap = one(ui, &accept_suggestion(ui)).absolute_position().y - chips_bottom;
+            (!(0.0..=24.0).contains(&gap)).then(|| format!("{width}x{height}: {gap:.0} px"))
+        })
+        .collect();
+    assert!(
+        gaps.is_empty(),
+        "Accept stands far below the version chips: {gaps:?}"
+    );
+}
+
+#[test]
+fn req_a11_real_backend_a_version_item_asks_which_version_in_words() {
+    // A booklet whose version bubbles are blank has nothing marked there, yet its version letters
+    // stood under "What is marked?"; its suggestion named the core's rule ("form inference"); and
+    // its summary went on in lower case after a full stop ("… are blank. version A -75.4 nats").
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "version-summary",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let h = harness(AppBackend::project(&built.exam_dir, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    h.shell.set_lane(Lane::Scoring);
+    h.shell.navigate(Page::Review);
+    let inferred = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Scoring)
+        .groups
+        .iter()
+        .find(|g| g.code == "SCO-005")
+        .and_then(|g| g.items.first())
+        .map(|i| i.id)
+        .expect("the SCO-005 booklet");
+    h.shell.select_item(Some(inferred));
+    settle();
+    assert_eq!(h.item(inferred).kind, ReviewKind::Form);
+    let texts = all_texts(ui);
+    let mut asked: Vec<&String> = texts.iter().filter(|t| t.ends_with('?')).collect();
+    asked.sort();
+    asked.dedup();
+    assert!(
+        asked.iter().any(|t| *t == "WHICH VERSION IS THIS BOOKLET?")
+            && !asked.iter().any(|t| *t == "WHAT IS MARKED?"),
+        "{asked:?}"
+    );
+    let mut rule: Vec<&String> = texts
+        .iter()
+        .filter(|t| t.contains("form inference"))
+        .collect();
+    rule.sort();
+    rule.dedup();
+    assert!(rule.is_empty(), "{rule:?}");
+    let summary = with_prefix(ui, "Item summary: ");
+    let (label, _) = summary.first().expect("the item's summary");
+    let text = label.strip_prefix("Item summary: ").unwrap_or_default();
+    for sentence in text.split(". ").skip(1) {
+        assert!(
+            !sentence.starts_with(char::is_lowercase),
+            "{sentence:?} starts in lower case: {text:?}"
+        );
+    }
+    assert!(text.contains("Version A"), "{text:?}");
+}
+
+#[test]
+fn req_a11_real_backend_a_version_items_suggestion_stays_inside_its_card() {
+    // The line that says where a suggestion comes from is never cut or wrapped: drawn with real
+    // fonts, a longer name for the rule that infers a booklet's version ran past the card's edge
+    // (243 px of text where the card leaves 216), over the pane beside it.
+    use shell_slint::screenshot;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "version-card",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let app = AppBackend::project(&built.exam_dir, "principal:a11").expect("open");
+    let (h, window) = drawn(app, 1440, 900);
+    let ui = &h.ui;
+    h.shell.set_lane(Lane::Scoring);
+    h.shell.navigate(Page::Review);
+    let inferred = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Scoring)
+        .groups
+        .iter()
+        .find(|g| g.code == "SCO-005")
+        .and_then(|g| g.items.first())
+        .map(|i| i.id)
+        .expect("the SCO-005 booklet");
+    h.shell.select_item(Some(inferred));
+    let inset = ui.global::<shell_slint::ui::Theme>().get_space_lg();
+    let mut found = Vec::new();
+    for (width, height) in [(1440, 900), (1280, 800)] {
+        window.set_size(slint::PhysicalSize::new(width, height));
+        screenshot::capture(&window);
+        let cards = with_prefix(ui, "Suggestion ");
+        let (label, card) = cards.first().expect("the suggestion card");
+        let right = card.absolute_position().x + card.size().width - inset;
+        for t in card.query_descendants().match_type_name("Text").find_all() {
+            let end = t.absolute_position().x + t.size().width;
+            if end > right + 0.5 {
+                found.push(format!(
+                    "{width}x{height}: a text ends at {end:.0}, past {right:.0}, in {label:?}"
+                ));
+            }
+        }
+    }
+    found.dedup();
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn req_a11_real_backend_a_long_name_leaves_the_posterior_in_the_candidate_row() {
+    // The first line of a candidate row gave the name all the width it asked for: a long name
+    // pushed the posterior past the row's right edge, over the pane's border and off the
+    // window. The roster here has invented four-part names, in both scripts.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "long-names",
+        ..MIDTERM
+    };
+    let mut def = synth::definition(&spec);
+    for s in def.roster.iter_mut().flatten() {
+        s.name = s.name.replacen(' ', " Abdulmohsen Bin Abdulaziz ", 1);
+        s.name_ar = s.name_ar.replacen(' ', " عبدالمحسن بن عبدالعزيز ", 1);
+    }
+    let scans = synth::write_scans(&spec, &dir.path().join("scans"));
+    let project = dir.path().join("long-names/project.omrproj");
+    grade(&def, &scans, &project);
+    let h = harness(AppBackend::project(&project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    h.shell.set_lane(Lane::Identity);
+    h.shell.navigate(Page::Review);
+    let listed = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Identity)
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .map(|i| i.id)
+        .find(|&id| {
+            h.item(id)
+                .identity
+                .is_some_and(|e| !e.candidates.is_empty())
+        })
+        .expect("an identity item with roster candidates");
+    h.shell.select_item(Some(listed));
+    for (width, height) in [(1440.0, 900.0), (1280.0, 800.0)] {
+        ui.window().set_size(slint::LogicalSize::new(width, height));
+        let rows = with_prefix(ui, "Candidate ");
+        assert!(!rows.is_empty(), "the candidates are listed");
+        for (label, row) in rows {
+            assert!(label.contains("Abdulmohsen"), "{label}");
+            let (p, s) = (row.absolute_position(), row.size());
+            let texts = row.query_descendants().match_inherits("Text").find_all();
+            for t in &texts {
+                let (x, w) = (t.absolute_position().x, t.size().width);
+                let (y, h) = (t.absolute_position().y, t.size().height);
+                assert!(
+                    x >= p.x - 0.5
+                        && x + w <= p.x + s.width + 0.5
+                        && y >= p.y - 0.5
+                        && y + h <= p.y + s.height + 0.5,
+                    "{width}x{height}, {label}: a text at ({x:.0}, {y:.0}) {w:.0}x{h:.0} leaves \
+                     the row at ({:.0}, {:.0}) {:.0}x{:.0}",
+                    p.x,
+                    p.y,
+                    s.width,
+                    s.height
+                );
+            }
+            // the first line: the key, the name and the posterior; the name takes what the
+            // posterior leaves, and is not cut down to its ellipsis
+            let top = texts
+                .iter()
+                .map(|t| t.absolute_position().y)
+                .fold(f32::MAX, f32::min);
+            let mut line: Vec<(f32, f32)> = texts
+                .iter()
+                .filter(|t| t.absolute_position().y < top + 8.0)
+                .map(|t| (t.absolute_position().x, t.size().width))
+                .collect();
+            line.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(line.len(), 3, "{label}: {line:?}");
+            assert!(
+                line[1].1 >= 64.0,
+                "{width}x{height}, {label}: the name is {:.0} px wide",
+                line[1].1
+            );
+            // the Arabic name has the line below to itself
+            let arabic = row
+                .query_descendants()
+                .match_id("CandidateRow::name-ar")
+                .find_all();
+            assert_eq!(arabic.len(), 1, "{width}x{height}, {label}: no Arabic name");
+            assert!(
+                arabic[0].absolute_position().y >= top + 8.0,
+                "{width}x{height}, {label}: the Arabic name shares the first line"
+            );
+        }
+    }
+}
+
+/// The card of what the channels read gave an unresolved identity in the core's own account:
+/// its best hypothesis, a gap in nats against G_∅, a logit against L_id, a margin against τ_m.
+/// Each says in a sentence of words what Mizan found, and a student number no roster entry
+/// matches says just that.
+#[test]
+fn req_a11_real_backend_an_identity_says_what_was_read_in_words() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&MIDTERM, dir.path());
+    let h = harness(AppBackend::project(&built.project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    let rv = ui.global::<ReviewVM>();
+    h.shell.set_lane(Lane::Identity);
+    h.shell.navigate(Page::Review);
+    let items: Vec<(ItemId, String)> = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Identity)
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .filter(|i| i.kind == ReviewKind::Identity)
+        .map(|i| (i.id, i.detail.clone()))
+        .collect();
+    assert!(!items.is_empty(), "the exam has identities to decide");
+    let mut not_listed = None;
+    for (id, detail) in &items {
+        assert!(h.item(*id).identity.is_some(), "{detail}: no evidence");
+        h.shell.select_item(Some(*id));
+        settle();
+        let said = rv.get_hypothesis().to_string();
+        assert!(said.starts_with(char::is_uppercase), "{detail}: {said:?}");
+        for w in ["hypothesis", " nat", "logit", "τ", "G_∅", "[", "→"] {
+            assert!(!said.contains(w), "{detail}: {said:?} says {w:?}");
+        }
+        if detail.contains("not on roster") {
+            not_listed = Some(said);
+        }
+    }
+    assert_eq!(
+        not_listed.as_deref(),
+        Some("No student on the roster matches the number read")
     );
 }
 
@@ -562,7 +996,7 @@ fn req_a11_real_backend_adds_scans_from_the_scan_screen() {
             .expect("project")
     };
     let first_page = page_of(&h, bk);
-    one(ui, "Accept suggestion").invoke_accessible_default_action();
+    one(ui, &accept_suggestion(ui)).invoke_accessible_default_action();
     let before = h.app.borrow().review_history(&h.exam).len();
     assert_eq!(before, 1);
 
@@ -612,8 +1046,8 @@ fn req_a11_real_backend_adds_scans_from_the_scan_screen() {
             .unwrap_or_else(|| panic!("no {label} line"))
     };
     assert_eq!(recon("Booklets"), "8");
-    assert_eq!(recon("Blank backs dropped (CAP-012)"), "1");
-    assert_eq!(recon("Read turned upright (REG-002)"), "1");
+    assert_eq!(recon("Blank backs dropped"), "1");
+    assert_eq!(recon("Read turned upright"), "1");
     let activity = batch.activity.join("\n");
     assert!(activity.contains("5 → 8 booklets"), "{activity}");
     assert!(activity.contains("1 decision kept"), "{activity}");
@@ -666,6 +1100,139 @@ fn req_a11_real_backend_adds_scans_from_the_scan_screen() {
     if let Some(id) = h.shell.current_item() {
         assert!(h.app.borrow().review_item(&h.exam, id).is_some());
     }
+}
+
+/// The Batch reconciliation line `label` as the Scan screen shows it.
+fn recon_line(ui: &AppWindow, label: &str) -> String {
+    let recon = ui.global::<ScanVM>().get_recon();
+    let line = recon.iter().find(|kv| kv.label == label);
+    line.map(|kv| kv.value.to_string())
+        .unwrap_or_else(|| panic!("no {label:?} line"))
+}
+
+/// The Scan screen of a six-sheet quiz graded in two batches, the second with a page scanned
+/// turned and a blank back.
+fn two_batch_quiz(dir: &Path) -> Harness {
+    let spec = synth::Spec {
+        sheets: 6,
+        folder: "two-batch-quiz",
+        ..synth::BARE
+    };
+    let built = synth::build_in_two_batches(&spec, dir, 3);
+    let h = harness(AppBackend::project(&built.project, "principal:a11").expect("open"));
+    tab(&h.ui, "Scan").invoke_accessible_default_action();
+    h
+}
+
+/// The PAGES tile of a finished batch shows the pages read, as the Batch reconciliation counts
+/// them, and its caption the pages found, blank and refused, each figure joined to its word by
+/// a no-break space: a blank back is no page read. A screen reader hears the whole caption,
+/// and the pipeline's progress names the pages read.
+#[test]
+fn req_a11_real_scan_pages_tile_counts_the_pages_read() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let h = two_batch_quiz(dir.path());
+    let ui = &h.ui;
+    assert_eq!(recon_line(ui, "Pages read"), "6 of 7");
+    assert_eq!(recon_line(ui, "Blank backs dropped"), "1");
+    let sc = ui.global::<ScanVM>();
+    assert_eq!(sc.get_pages_value(), "6");
+    assert_eq!(
+        sc.get_pages_caption(),
+        "of 7\u{a0}found · 1\u{a0}blank, 0\u{a0}refused"
+    );
+    // read out whole, however narrow the tile: the tile, and the pipeline's progress
+    one(
+        ui,
+        "PAGES: 6, of 7\u{a0}found · 1\u{a0}blank, 0\u{a0}refused",
+    );
+    assert_eq!(
+        one(ui, "Pages recognised").accessible_value().as_deref(),
+        Some("6 of 7\u{a0}found · 1\u{a0}blank, 0\u{a0}refused")
+    );
+}
+
+/// The Scan log of a finished batch says the whole run's time right under its header, before
+/// the pages' notices (here a page read turned and a blank back), however many they are.
+#[test]
+fn req_a11_real_scan_log_keeps_the_total_under_its_header() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let h = two_batch_quiz(dir.path());
+    let log: Vec<String> =
+        h.ui.global::<ScanVM>()
+            .get_activity()
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+    assert!(log[0].ends_with(" workers"), "{log:?}");
+    assert!(
+        log[1].starts_with("graded in ")
+            && log[1].ends_with(" ms (files read to results saved; exports left out)"),
+        "{log:?}"
+    );
+    for code in ["REG-002 ", "CAP-012 "] {
+        let at = log.iter().position(|l| l.starts_with(code));
+        assert!(at.is_some_and(|at| at > 1), "{code}: {log:?}");
+    }
+}
+
+/// The Batch reconciliation counts the answers Mizan sent to the reviewer: every question it
+/// did not accept on its own, whichever lane holds it; a decision sends none back.
+#[test]
+fn req_a11_real_scan_counts_the_answers_sent_for_review() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 8,
+        folder: "answers-quiz",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let h = harness(AppBackend::project(&built.project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    let (sent, questions) = h
+        .app
+        .borrow()
+        .with_project(&h.exam, |p| {
+            let all: Vec<_> = p
+                .session
+                .booklets
+                .iter()
+                .flat_map(|b| &b.questions)
+                .collect();
+            let sent = all
+                .iter()
+                .filter(|q| q.status != ResponseStatus::Auto)
+                .count();
+            (sent, all.len())
+        })
+        .expect("project");
+    assert!(sent > 0 && sent < questions, "{sent} of {questions}");
+    let line = format!("{sent} of {questions}");
+    tab(ui, "Scan").invoke_accessible_default_action();
+    assert_eq!(recon_line(ui, "Answers sent to you"), line);
+    h.shell.navigate(Page::Review);
+    one(ui, &accept_suggestion(ui)).invoke_accessible_default_action();
+    assert_eq!(h.app.borrow().review_history(&h.exam).len(), 1);
+    tab(ui, "Scan").invoke_accessible_default_action();
+    assert_eq!(recon_line(ui, "Answers sent to you"), line);
+}
+
+/// The Batch reconciliation of a graded exam groups its figures by thousands, as the tiles over
+/// it do: 34 sheets of 30 questions send some of their 1,020 answers to the reviewer.
+#[test]
+fn req_a11_real_scan_groups_the_answers_it_counts_by_thousands() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 34,
+        folder: "thousands-quiz",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let h = harness(AppBackend::project(&built.project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    tab(ui, "Scan").invoke_accessible_default_action();
+    let line = recon_line(ui, "Answers sent to you");
+    assert!(line.ends_with(" of 1,020"), "{line}");
 }
 
 /// Settles every open item through the backend: the suggestion where there is one, else the
@@ -845,7 +1412,7 @@ fn req_a11_real_backend_empty_workspace_shows_no_demo_data() {
     h.shell.navigate(Page::Setup);
     for (i, step) in [
         "Template",
-        "Forms and key",
+        "Versions and key",
         "CLO mapping",
         "Roster",
         "Policies",
@@ -878,6 +1445,80 @@ fn req_a11_real_backend_empty_workspace_shows_no_demo_data() {
     assert!(with_prefix(ui, "Help for").is_empty());
     assert!(!shown(ui, "audit head"));
     assert!(!shown(ui, "Two-person rule"));
+}
+
+/// An empty exams folder says what goes there in one sentence, 134 or 169 characters long
+/// (without or with Open another folder…), and a line the page's width, 979 px at 1440 × 900, is
+/// hard to follow back to the next. The sentence wraps within 560 px, centred under the title,
+/// with room for each of its lines.
+#[test]
+fn req_a11_real_backend_empty_workspace_wraps_its_sentence_at_a_reading_width() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spawn, _held) = held_spawner();
+    let mut app = AppBackend::workspace(dir.path(), "principal:a11");
+    app.set_spawner(spawn);
+    let h = harness_for(app, ExamId("none".into()));
+    let ui = &h.ui;
+    h.shell.navigate(Page::Exams);
+    for (width, height) in [(1440.0, 900.0), (1280.0, 800.0)] {
+        ui.window().set_size(slint::LogicalSize::new(width, height));
+        settle();
+        // the sentence has two forms (with Open another folder… and without): one is shown
+        let m = with_prefix(ui, "Each exam graded into this folder is listed here.");
+        assert_eq!(
+            m.len(),
+            1,
+            "at {width} × {height}: {:?}",
+            m.iter().map(|(l, _)| l).collect::<Vec<_>>()
+        );
+        let t = &m[0].1;
+        let (p, s) = (t.absolute_position(), t.size());
+        assert!(
+            s.width <= 560.5,
+            "at {width} × {height} the sentence is {} px wide",
+            s.width
+        );
+        let title = one(ui, "No exams in this folder yet");
+        let (tp, ts) = (title.absolute_position(), title.size());
+        let off = (p.x + s.width / 2.0) - (tp.x + ts.width / 2.0);
+        assert!(
+            off.abs() <= 1.0,
+            "at {width} × {height} the sentence's centre is {off} px from the title's"
+        );
+        // on two lines at least, each with its room
+        assert!(
+            s.height > 28.0,
+            "at {width} × {height} the sentence is {} px high",
+            s.height
+        );
+    }
+}
+
+/// Settings names the exams folder whole, as it names the folder of Mizan's own data: a long
+/// path was cut to its last folders there, as the status bar cuts it, which left the instructor
+/// guessing which folder it was.
+#[test]
+fn req_a11_real_settings_names_the_exams_folder_whole() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let ws = dir
+        .path()
+        .join("a folder with a long name")
+        .join("and another long folder")
+        .join("OMR Exams");
+    std::fs::create_dir_all(&ws).expect("exams folder");
+    let (spawn, _held) = held_spawner();
+    let mut app = AppBackend::workspace(&ws, "principal:a11");
+    app.set_spawner(spawn);
+    let h = harness_for(app, ExamId("none".into()));
+    h.shell.navigate(Page::Settings);
+    settle();
+    let whole = shell_slint::bind::home_path(&ws);
+    assert!(
+        all_texts(&h.ui)
+            .iter()
+            .any(|t| shell_slint::bidi::plain(t) == whole),
+        "Settings names the exams folder as {whole:?}"
+    );
 }
 
 /// G-2: nothing of one exam stays on screen when another, or none, is shown: a graded exam's
@@ -1163,6 +1804,805 @@ fn req_a11_real_backend_edge_projects_never_panic() {
 }
 
 #[test]
+fn req_a11_real_backend_an_override_reason_is_chosen_from_the_keyboard() {
+    // The reason chips took no keyboard: an answer typed against the engine's reading waited on
+    // "Choose a reason" until the mouse chose one. Shift+Tab from the note reaches them, and
+    // Space chooses, as on every other control of the pane.
+    use slint::platform::Key;
+    use support::a11::{chord, hold, settle, special};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 6,
+        folder: "reason-keys",
+        ..synth::BARE
+    };
+    let scans = synth::write_scans(&spec, &dir.path().join("scans"));
+    let project = dir.path().join("reason-keys/project.omrproj");
+    grade(&synth::definition(&spec), &scans, &project);
+    let h = harness(AppBackend::project(&project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    ui.window()
+        .set_size(slint::LogicalSize::new(1600.0, 1100.0));
+    let rv = ui.global::<ReviewVM>();
+    h.shell.navigate(Page::Review);
+    let (lane, id) = Lane::ALL
+        .iter()
+        .find_map(|&l| {
+            let q = h.app.borrow().review_queue(&h.exam, l);
+            q.groups
+                .iter()
+                .flat_map(|g| &g.items)
+                .find(|i| i.kind == ReviewKind::Mark)
+                .map(|i| (l, i.id))
+        })
+        .expect("a mark item");
+    h.shell.set_lane(lane);
+    h.shell.select_item(Some(id));
+    let it = h.item(id);
+    let sugg = it.suggestion.as_ref().map(|s| s.decision);
+    let o = (0..it.bubbles.len() as u8)
+        .find(|&o| {
+            Some(Decision::Option(o)) != sugg
+                && h.app
+                    .borrow()
+                    .needs_reason(&h.exam, id, Decision::Option(o))
+        })
+        .expect("an option that overrides the engine");
+    // Shift+Tab from the note passes the rescan, escalate and defer buttons, and the group
+    // button when it can be pressed (Accept waits for a reason and takes no keyboard): the last
+    // reason chip comes next
+    let to_last_reason = || {
+        click(ui, &one(ui, "Reviewer note (personal data, PDPL)"));
+        settle();
+        let buttons = 2 + usize::from(rv.get_has_scan()) + usize::from(rv.get_group_enabled());
+        for _ in 0..=buttons {
+            chord(ui, Key::Shift, &char::from(Key::Tab).to_string());
+        }
+    };
+    // the answer's key: the commit waits for a reason
+    one(ui, &accept_suggestion(ui));
+    key(ui, &letter(o));
+    assert_eq!(h.shell.pending(), Some(Decision::Option(o)));
+    assert_eq!(one(ui, "Choose a reason").accessible_enabled(), Some(false));
+    let first: Vec<String> = with_prefix(ui, "Reason: ")
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
+    let more = format!("{} more reasons…", it.reasons.len() - first.len());
+    // the last chip lists every reason: held, Space does so once and chooses none of them
+    to_last_reason();
+    hold(ui, " ", 2);
+    one(ui, "Fewer reasons");
+    let all = with_prefix(ui, "Reason: ");
+    assert_eq!(all.len(), it.reasons.len());
+    assert!(
+        all.iter()
+            .all(|(_, r)| r.accessible_checked() == Some(false))
+    );
+    // a key the chip does not take is the canvas's: the answer is taken back, the chips go,
+    // and the next key reaches the canvas still
+    key(ui, &letter(o));
+    assert_eq!(h.shell.pending(), None);
+    key(ui, &letter(o));
+    assert_eq!(h.shell.pending(), Some(Decision::Option(o)));
+    // "Fewer reasons" goes with the reasons it hid: the canvas takes the keys (F1 opens the
+    // code help)
+    to_last_reason();
+    key(ui, " ");
+    one(ui, &more);
+    special(ui, Key::F1);
+    assert!(rv.get_help_open(), "F1 after the list was shortened");
+    special(ui, Key::F1);
+    // listed again, the keyboard stays where the switch was: Space chooses the reason now
+    // there, one the first chips did not show, and hands the keys to the canvas
+    to_last_reason();
+    key(ui, " ");
+    key(ui, " ");
+    let chosen: Vec<String> = with_prefix(ui, "Reason: ")
+        .into_iter()
+        .filter(|(_, r)| r.accessible_checked() == Some(true))
+        .map(|(l, _)| l)
+        .collect();
+    assert_eq!(chosen.len(), 1, "{chosen:?}");
+    assert!(!first.contains(&chosen[0]), "{} was shown first", chosen[0]);
+    let accept = format!("Accept {}", it.bubbles[usize::from(o)].label);
+    assert_eq!(one(ui, &accept).accessible_enabled(), Some(true));
+    special(ui, Key::Return);
+    let last = h
+        .app
+        .borrow()
+        .review_history(&h.exam)
+        .pop()
+        .expect("recorded");
+    assert!(matches!(
+        last.action,
+        ReviewAction::Resolve { decision: Decision::Option(d), .. } if d == o
+    ));
+    assert_eq!(
+        last.reason.map(|r| format!("Reason: {}", words(&r))),
+        Some(chosen[0].clone())
+    );
+}
+
+#[test]
+fn req_a11_real_backend_the_reason_warning_goes_once_a_reason_is_chosen() {
+    // "This overrides the engine's suggestion: choose a reason first" stayed on the status line
+    // once the reason was chosen, beside an Accept that no longer waited for one.
+    use slint::platform::Key;
+    use support::a11::special;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 6,
+        folder: "reason-warning",
+        ..synth::BARE
+    };
+    let scans = synth::write_scans(&spec, &dir.path().join("scans"));
+    let project = dir.path().join("reason-warning/project.omrproj");
+    grade(&synth::definition(&spec), &scans, &project);
+    let h = harness(AppBackend::project(&project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    let app = ui.global::<App>();
+    h.shell.navigate(Page::Review);
+    let (id, d) = an_override(&h, Lane::Marks, ReviewKind::Mark);
+    let Decision::Option(o) = d else {
+        panic!("a mark item's answer: {d:?}")
+    };
+    h.shell.set_lane(Lane::Marks);
+    h.shell.select_item(Some(id));
+    key(ui, &letter(o));
+    assert_eq!(h.shell.pending(), Some(d));
+    // Enter before a reason is chosen: the status line asks for one
+    special(ui, Key::Return);
+    assert_eq!(
+        app.get_message(),
+        "This overrides the engine's suggestion: choose a reason first"
+    );
+    let it = h.item(id);
+    let code = it.reasons.first().expect("reason codes");
+    one(ui, &format!("Reason: {}", words(code))).invoke_accessible_default_action();
+    assert_eq!(app.get_message(), "", "a reason is chosen");
+    // what the status line says next stays: the decision recorded
+    let accept = format!("Accept {}", it.bubbles[usize::from(o)].label);
+    one(ui, &accept).invoke_accessible_default_action();
+    assert!(
+        app.get_message().starts_with("Recorded "),
+        "{}",
+        app.get_message()
+    );
+}
+
+/// The window of `app` drawn by the software renderer at `width` × `height`, as the user sees
+/// it: real fonts, where the testing backend's fixed text metrics would make the screens
+/// shorter. Slint keeps one platform per thread, so a test makes one such window; drawing it
+/// ([`screenshot::capture`]) lets it settle.
+fn drawn(
+    app: AppBackend,
+    width: u32,
+    height: u32,
+) -> (
+    Harness,
+    std::rc::Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+) {
+    use shell_slint::screenshot;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let window = screenshot::install_platform().expect("headless platform");
+    window.set_size(slint::PhysicalSize::new(width, height));
+    let exam = app.default_exam().expect("an exam");
+    let ui = AppWindow::new().expect("window");
+    ui.global::<shell_slint::ui::Theme>()
+        .set_reduce_motion(true);
+    let app = Rc::new(RefCell::new(app));
+    let dynamic: Rc<RefCell<dyn Backend>> = app.clone();
+    let shell = shell_slint::bind::Shell::bind(&ui, dynamic);
+    ui.show().expect("show");
+    let h = Harness {
+        ui,
+        app,
+        shell,
+        exam,
+    };
+    (h, window)
+}
+
+/// An open item of `kind` in `lane` and a decision on it that overrides the engine: the pane
+/// asks for a reason.
+fn an_override(h: &Harness, lane: Lane, kind: ReviewKind) -> (ItemId, Decision) {
+    let q = h.app.borrow().review_queue(&h.exam, lane);
+    q.groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .filter(|i| i.kind == kind)
+        .find_map(|i| {
+            let it = h.item(i.id);
+            let listed = it
+                .identity
+                .as_ref()
+                .map_or(0, |e| e.candidates.len().min(3)) as u8;
+            let choices: Vec<Decision> = if kind == ReviewKind::Identity {
+                (0..listed)
+                    .map(Decision::Candidate)
+                    .chain([Decision::NotOnRoster])
+                    .collect()
+            } else {
+                (0..it.bubbles.len() as u8).map(Decision::Option).collect()
+            };
+            choices
+                .into_iter()
+                .find(|&d| h.app.borrow().needs_reason(&h.exam, i.id, d))
+                .map(|d| (i.id, d))
+        })
+        .expect("an item with a decision that overrides the engine")
+}
+
+/// What of the screen on show lies outside its body, between the top bar's bottom and the status
+/// bar's top: every element with an accessible role that reaches past either, as "label (role)
+/// from y to y", and every scrolling list that does. The bars and the navigation rail are left
+/// out, and so is what a scrolling list holds: the list clips what it scrolls away.
+fn outside_the_body(ui: &AppWindow) -> Vec<String> {
+    use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+    use std::collections::BTreeSet;
+    // an element is reported once per level of its inheritance chain: told apart by place
+    let place = |e: &ElementHandle| {
+        let (p, s) = (e.absolute_position(), e.size());
+        (
+            e.accessible_label().unwrap_or_default().to_string(),
+            format!("{:?}", e.accessible_role()),
+            [p.x, p.y, s.width, s.height].map(|v| (v * 4.0) as i64),
+        )
+    };
+    let edge = |kind: &str, bottom: bool| {
+        ElementHandle::find_by_element_type_name(ui, kind)
+            .map(|e| e.absolute_position().y + if bottom { e.size().height } else { 0.0 })
+            .fold(f32::NAN, f32::max)
+    };
+    let (top, foot) = (edge("TopBar", true), edge("StatusBar", false));
+    assert!(
+        top.is_finite() && foot.is_finite(),
+        "a top bar and a status bar"
+    );
+    let mut found = Vec::new();
+    let mut held = BTreeSet::new();
+    for kind in ["TopBar", "StatusBar", "NavRail", "ScrollView"] {
+        for e in ElementHandle::find_by_element_type_name(ui, kind) {
+            held.insert(place(&e));
+            held.extend(e.query_descendants().find_all().iter().map(place));
+            let (p, s) = (e.absolute_position(), e.size());
+            if kind == "ScrollView" && (p.y < top - 0.5 || p.y + s.height > foot + 0.5) {
+                found.push(format!(
+                    "a scrolling list from {:.0} to {:.0}",
+                    p.y,
+                    p.y + s.height
+                ));
+            }
+        }
+    }
+    for e in ElementQuery::from_root(ui).match_descendants().find_all() {
+        if matches!(e.accessible_role(), None | Some(AccessibleRole::None))
+            || e.computed_opacity() <= 0.0
+        {
+            continue;
+        }
+        let (p, s) = (e.absolute_position(), e.size());
+        if s.width <= 0.0 || s.height <= 0.0 || held.contains(&place(&e)) {
+            continue;
+        }
+        if p.y < top - 0.5 || p.y + s.height > foot + 0.5 {
+            let item = format!(
+                "{:?} ({:?}) from {:.0} to {:.0}",
+                e.accessible_label().unwrap_or_default().as_str(),
+                e.accessible_role().unwrap_or(AccessibleRole::None),
+                p.y,
+                p.y + s.height
+            );
+            if !found.contains(&item) {
+                found.push(item);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn req_a11_real_backend_review_keeps_every_control_above_the_status_bar() {
+    // Drawn with real fonts, the decision pane of an override ran past the status bar, at
+    // 1280 × 800 already with the first reasons shown: the note and the buttons over it lay
+    // under the bar and off the window, out of the pointer's reach. Nothing of Review may lie
+    // outside the screen's body, every reason shown or not, for a mark and for an identity;
+    // what a scrolling list holds is the list's to show.
+    use shell_slint::screenshot;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "fit-review",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let app = AppBackend::project(&built.exam_dir, "principal:a11").expect("open");
+    let (h, window) = drawn(app, 1440, 900);
+    let ui = &h.ui;
+    h.shell.navigate(Page::Review);
+    let rv = ui.global::<ReviewVM>();
+    let mark = (Lane::Marks, an_override(&h, Lane::Marks, ReviewKind::Mark));
+    let identity = (
+        Lane::Identity,
+        an_override(&h, Lane::Identity, ReviewKind::Identity),
+    );
+    let mut found = Vec::new();
+    for (width, height) in [(1440, 900), (1280, 800)] {
+        window.set_size(slint::PhysicalSize::new(width, height));
+        for (lane, (id, d)) in [mark, identity] {
+            for every in [false, true] {
+                h.shell.set_lane(lane);
+                h.shell.select_item(Some(id));
+                // drawn before the decision, as the reviewer sees the item: the pane opens at its
+                // top and shows its end, the reasons and the note in view, once a reason is asked
+                screenshot::capture(&window);
+                h.shell.choose(d);
+                screenshot::capture(&window);
+                assert!(rv.get_reason_needed(), "{lane:?}: {d:?} asks for a reason");
+                if every {
+                    // the last chip lists every reason
+                    let reasons = rv.get_reasons();
+                    let switch = reasons
+                        .row_data(reasons.row_count() - 1)
+                        .expect("the reasons' last chip")
+                        .label;
+                    one(ui, &switch).invoke_accessible_default_action();
+                    screenshot::capture(&window);
+                    one(ui, "Fewer reasons");
+                }
+                let what = if every {
+                    "every reason"
+                } else {
+                    "the first reasons"
+                };
+                found.extend(
+                    outside_the_body(ui)
+                        .into_iter()
+                        .map(|f| format!("{width}x{height}, {lane:?} with {what}: {f}")),
+                );
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "outside the screen's body:\n{}",
+        found.join("\n")
+    );
+}
+
+const NOTE: &str = "Reviewer note (personal data, PDPL)";
+
+/// The decision pane's box: left, top, right and bottom.
+fn decision_pane(ui: &AppWindow) -> [f32; 4] {
+    use i_slint_backend_testing::ElementHandle;
+    let e = ElementHandle::find_by_element_type_name(ui, "DecisionPane")
+        .next()
+        .expect("the decision pane");
+    let (p, s) = (e.absolute_position(), e.size());
+    [p.x, p.y, p.x + s.width, p.y + s.height]
+}
+
+/// The top of what the decision pane shows first: its topmost element with a label.
+fn first_in_pane(ui: &AppWindow) -> f32 {
+    use i_slint_backend_testing::{AccessibleRole, ElementQuery};
+    let [left, top, right, _] = decision_pane(ui);
+    ElementQuery::from_root(ui)
+        .match_descendants()
+        .find_all()
+        .into_iter()
+        .filter(|e| {
+            let x = e.absolute_position().x;
+            !matches!(e.accessible_role(), None | Some(AccessibleRole::None))
+                && e.accessible_label().is_some_and(|l| !l.is_empty())
+                && (left..right).contains(&x)
+                && e.absolute_position().y + e.size().height > top
+        })
+        .map(|e| e.absolute_position().y)
+        .fold(f32::MAX, f32::min)
+}
+
+/// Where `label` is in the window: its top and bottom.
+fn span(ui: &AppWindow, label: &str) -> (f32, f32) {
+    let e = one(ui, label);
+    let (p, s) = (e.absolute_position(), e.size());
+    (p.y, p.y + s.height)
+}
+
+#[test]
+fn req_a11_real_backend_the_decision_pane_opens_at_its_top_and_ends_where_it_asks() {
+    // The decision pane of an identity override is taller than the window: in an 800 px window
+    // the note and the buttons over it lay under the status bar, and in a 900 px one the
+    // keyboard legend under them. The pane scrolls: an item that asks for a reason shows the
+    // pane's end, where Accept and the note are, and the next item opens at the pane's top,
+    // where its suggestion is. In a 900 px window an identity's column is taller than the pane
+    // before it asks for anything, so an identity opened after that end would show its own end
+    // instead; another exam's item with the same number is another item too.
+    use shell_slint::screenshot;
+    let dir = tempfile::tempdir().expect("temp dir");
+    // the exam graded into two folders: two exams, the same items in each
+    for folder in ["pane-ends", "pane-ends-again"] {
+        let spec = synth::Spec {
+            sheets: 12,
+            folder,
+            ..MIDTERM
+        };
+        synth::build(&spec, dir.path());
+    }
+    let app = AppBackend::workspace(dir.path(), "principal:a11");
+    let exams: Vec<ExamId> = app.dashboard().exams.into_iter().map(|e| e.id).collect();
+    let (h, window) = drawn(app, 1280, 800);
+    let ui = &h.ui;
+    h.shell.navigate(Page::Review);
+    let (id, d) = an_override(&h, Lane::Identity, ReviewKind::Identity);
+    let other = exams
+        .into_iter()
+        .find(|e| *e != h.exam)
+        .expect("a second exam");
+    let twin = h.app.borrow().review_item(&other, id);
+    assert!(
+        twin.is_some_and(|t| t.kind == ReviewKind::Identity && t.serial == h.item(id).serial),
+        "the second exam has the same identity item"
+    );
+    for (width, height) in [(1280, 800), (1440, 900)] {
+        window.set_size(slint::PhysicalSize::new(width, height));
+        h.shell.select_exam(&h.exam);
+        h.shell.set_lane(Lane::Identity);
+        h.shell.select_item(Some(id));
+        screenshot::capture(&window);
+        let [_, top, _, bottom] = decision_pane(ui);
+        let first = first_in_pane(ui);
+        assert!(
+            first >= top,
+            "{width}x{height}: the pane shows its first line at {first}"
+        );
+        h.shell.choose(d);
+        screenshot::capture(&window);
+        one(ui, "Choose a reason");
+        let (note_top, note_bottom) = span(ui, NOTE);
+        assert!(
+            note_top >= top && note_bottom <= bottom - 16.0,
+            "{width}x{height}: asked for a reason, the note is from {note_top} to {note_bottom}, \
+             in a pane from {top} to {bottom}"
+        );
+        // the other exam's item of the same number, opened at once (as a run's notice opens the
+        // review of its exam): the pane's top again
+        h.shell.select_exam(&other);
+        h.shell.set_lane(Lane::Identity);
+        h.shell.select_item(Some(id));
+        screenshot::capture(&window);
+        assert_eq!(
+            first_in_pane(ui),
+            first,
+            "{width}x{height}: the next item opens scrolled"
+        );
+    }
+}
+
+/// The label of the decision pane's first control: its topmost button, the leftmost of a row.
+fn first_control(ui: &AppWindow) -> String {
+    use i_slint_backend_testing::{AccessibleRole, ElementQuery};
+    let [left, top, right, bottom] = decision_pane(ui);
+    ElementQuery::from_root(ui)
+        .match_descendants()
+        .match_accessible_role(AccessibleRole::Button)
+        .find_all()
+        .into_iter()
+        .filter(|e| {
+            let p = e.absolute_position();
+            (left..right).contains(&p.x) && (top..bottom).contains(&p.y)
+        })
+        .min_by(|a, b| {
+            let (p, q) = (a.absolute_position(), b.absolute_position());
+            p.y.total_cmp(&q.y).then(p.x.total_cmp(&q.x))
+        })
+        .and_then(|e| e.accessible_label())
+        .map(|l| l.to_string())
+        .expect("a control in the decision pane")
+}
+
+#[test]
+fn req_a11_real_backend_tab_brings_the_pane_controls_into_view_and_a_reason_folds_the_list() {
+    // With every reason listed, the decision pane of an override runs past an 800 px window:
+    // Tab took the keyboard to controls under the status bar, the note among them, where nobody
+    // saw it. The list grows where it is; each control the keyboard reaches, on to the note and
+    // back to the pane's first control, comes into view whole, its focus ring with it, also
+    // from a pane scrolled to its top by hand and Accept too once a reason and its note are
+    // given; and a reason chosen folds the list back to the first reasons and the chosen one.
+    // For a mark and for an identity, whose candidates the pane scrolls away.
+    use shell_slint::screenshot;
+    use shell_slint::ui::Theme;
+    use slint::platform::{Key, WindowEvent};
+    use support::a11::{chord, special};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "pane-keys",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let app = AppBackend::project(&built.exam_dir, "principal:a11").expect("open");
+    let (h, window) = drawn(app, 1280, 800);
+    let ui = &h.ui;
+    let rv = ui.global::<ReviewVM>();
+    h.shell.navigate(Page::Review);
+    screenshot::capture(&window);
+    // the control whose focus ring is drawn: the ring is 2 px wide and 2 px off the control's
+    // edge, so the pixel 3 px left of the control's middle is the ring's colour
+    let focus = ui.global::<Theme>().get_focus();
+    let [left, top, right, bottom] = decision_pane(ui);
+    let ringed = || {
+        screenshot::capture(&window);
+        let px = screenshot::capture(&window);
+        let w = window.size().width as usize;
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 16;
+        i_slint_backend_testing::ElementQuery::from_root(ui)
+            .match_descendants()
+            .find_all()
+            .into_iter()
+            .filter(|e| {
+                use i_slint_backend_testing::AccessibleRole as R;
+                !matches!(
+                    e.accessible_role(),
+                    None | Some(R::None) | Some(R::Text) | Some(R::Image)
+                )
+            })
+            .find_map(|e| {
+                let (p, s) = (e.absolute_position(), e.size());
+                let (x, y) = (p.x - 3.0, p.y + s.height / 2.0);
+                if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+                    return None;
+                }
+                let c = px[y as usize * w + x as usize];
+                (near(c.r, focus.red()) && near(c.g, focus.green()) && near(c.b, focus.blue()))
+                    .then(|| {
+                        let label = e.accessible_label().unwrap_or_default().to_string();
+                        (label, p.y, p.y + s.height)
+                    })
+            })
+    };
+    // Tab, or Shift+Tab, until the keyboard is on `end`: each control it reaches is drawn whole
+    // in the pane, with its ring; the controls reached, in order
+    let walk = |back: bool, end: &str| {
+        let mut reached: Vec<String> = Vec::new();
+        while reached.last().map(String::as_str) != Some(end) {
+            assert!(
+                reached.len() < 40,
+                "the keyboard never reached {end:?}: {reached:?}"
+            );
+            if back {
+                chord(ui, Key::Shift, &char::from(Key::Tab).to_string());
+            } else {
+                special(ui, Key::Tab);
+            }
+            let (label, from, to) = ringed().unwrap_or_else(|| {
+                panic!("after {reached:?}, the keyboard went to a control nobody sees")
+            });
+            assert!(
+                from >= top - 0.5 && to <= bottom + 0.5,
+                "{label:?} took the keyboard from {from} to {to}, in a pane from {top} to {bottom}"
+            );
+            reached.push(label);
+        }
+        reached
+    };
+    for (lane, kind) in [
+        (Lane::Marks, ReviewKind::Mark),
+        (Lane::Identity, ReviewKind::Identity),
+    ] {
+        let (id, d) = an_override(&h, lane, kind);
+        h.shell.set_lane(lane);
+        h.shell.select_item(Some(id));
+        screenshot::capture(&window);
+        let start = first_control(ui);
+        h.shell.choose(d);
+        screenshot::capture(&window);
+        let it = h.item(id);
+        // the switch, from the note: Shift+Tab passes the rescan, escalate and defer buttons, and
+        // a mark's group button when it can be pressed (Accept waits for a reason and takes no
+        // keyboard)
+        click(ui, &one(ui, NOTE));
+        screenshot::capture(&window);
+        let group = rv.get_kind() == 0 && rv.get_group_enabled();
+        let buttons = 2 + usize::from(rv.get_has_scan()) + usize::from(group);
+        for _ in 0..=buttons {
+            chord(ui, Key::Shift, &char::from(Key::Tab).to_string());
+        }
+        screenshot::capture(&window);
+        let shown = first_in_pane(ui);
+        key(ui, " ");
+        screenshot::capture(&window);
+        one(ui, "Fewer reasons");
+        assert_eq!(
+            with_prefix(ui, "Reason: ").len(),
+            it.reasons.len(),
+            "{lane:?}: every reason listed"
+        );
+        assert_eq!(
+            first_in_pane(ui),
+            shown,
+            "{lane:?}: every reason listed, the pane moved"
+        );
+        // on from the reason in the switch's place to the note, and back to the pane's first
+        // control
+        walk(false, NOTE);
+        walk(true, &start);
+        // a reason chosen: the list folds to the first reasons and the chosen one
+        one(ui, "Reason: Other").invoke_accessible_default_action();
+        screenshot::capture(&window);
+        let mut first: Vec<String> = it.reasons.iter().take(4).cloned().collect();
+        if !first.iter().any(|r| r == "OTHER") {
+            first.push("OTHER".into());
+        }
+        let shown: Vec<String> = with_prefix(ui, "Reason: ")
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        let mut wanted: Vec<String> = first
+            .iter()
+            .map(|r| format!("Reason: {}", words(r)))
+            .collect();
+        wanted.sort();
+        assert_eq!(shown, wanted, "{lane:?}: the reasons once Other is chosen");
+        let more = format!("{} more reasons…", it.reasons.len() - first.len());
+        one(ui, &more);
+        one(ui, "Write why in the note");
+        let (note_top, note_bottom) = span(ui, NOTE);
+        assert!(
+            note_top >= top && note_bottom <= bottom - 16.0,
+            "{lane:?}: the note asked for is from {note_top} to {note_bottom}, in a pane from \
+             {top} to {bottom}"
+        );
+        // the note written, Accept takes the keyboard too. Every reason listed again, back to
+        // the pane's first control, the pane scrolled to its top by hand, and on to the note:
+        // Accept and the reasons under the pane's first screen come into view as they are
+        // reached
+        click(ui, &one(ui, NOTE));
+        one(ui, NOTE).set_accessible_value("Synthetic note");
+        one(ui, &more).invoke_accessible_default_action();
+        screenshot::capture(&window);
+        let accept = rv.get_accept_label().to_string();
+        walk(true, &start);
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: slint::LogicalPosition::new((left + right) / 2.0, (top + bottom) / 2.0),
+            delta_x: 0.0,
+            delta_y: 2000.0,
+        });
+        screenshot::capture(&window);
+        let reached = walk(false, NOTE);
+        assert!(
+            reached.contains(&accept),
+            "{lane:?}: the keyboard passed {accept:?} by: {reached:?}"
+        );
+    }
+}
+
+fn joined(paths: &[std::path::PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| p.to_str().expect("utf-8 path"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Reads the typed workbooks; a small synthetic class may not tell a learning objective's
+/// questions apart (the equal split is never assumed), and then the refusal names the objective
+/// and suggests its split, which the instructor gives as an explicit choice.
+fn read_export_with_suggested_points(ui: &AppWindow) {
+    one(ui, "Read export").invoke_accessible_default_action();
+    settle();
+    let rm = ui.global::<RemarkVM>();
+    let message = || ui.global::<App>().get_message().to_string();
+    if !rm.get_refused() {
+        // a class large enough to tell every question apart
+        assert!(rm.get_has(), "{}", message());
+        return;
+    }
+    assert!(
+        rm.get_refusal().contains("learning objective")
+            && rm.get_refusal().contains("split equally"),
+        "{}",
+        rm.get_refusal()
+    );
+    assert!(!rm.get_suggestion().is_empty(), "the split is suggested");
+    one(ui, "Use the suggested points").invoke_accessible_default_action();
+    settle();
+    assert!(rm.get_has() && !rm.get_refused(), "{}", message());
+}
+
+/// The ink of the last line of the text `v` in a drawn window `width` pixels wide: the left and
+/// right edges of what differs by more than 40 on a channel from the colour 4 px left of `v`
+/// beside that line, in the band from 16 px to 2 px above `v`'s foot.
+fn last_line_ink(
+    px: &[slint::Rgb8Pixel],
+    width: u32,
+    v: &i_slint_backend_testing::ElementHandle,
+) -> (f32, f32) {
+    settle();
+    let at = |x: f32, y: f32| {
+        let c = px[y as usize * width as usize + x as usize];
+        (c.r, c.g, c.b)
+    };
+    let (p, s) = (v.absolute_position(), v.size());
+    let foot = p.y + s.height;
+    let paper = at(p.x - 4.0, foot - 9.0);
+    let inked = |x: i32| {
+        ((foot - 16.0) as i32..(foot - 2.0) as i32).any(|y| {
+            let c = at(x as f32, y as f32);
+            c.0.abs_diff(paper.0) > 40 || c.1.abs_diff(paper.1) > 40 || c.2.abs_diff(paper.2) > 40
+        })
+    };
+    let columns = p.x.floor() as i32..(p.x + s.width).ceil() as i32;
+    let (Some(left), Some(right)) = (
+        columns.clone().find(|&x| inked(x)),
+        columns.rev().find(|&x| inked(x)),
+    ) else {
+        panic!(
+            "{:?}: no ink in its last line",
+            v.accessible_label().unwrap_or_default().as_str()
+        );
+    };
+    (left as f32, right as f32 + 1.0)
+}
+
+#[test]
+fn req_a11_real_a_wrapped_remark_fact_starts_its_lines_at_its_left_edge() {
+    // Drawn with real fonts at 1280 × 800, Setup's Remark import says where a version's points
+    // came from in a fact two lines long, and both lines kept the right edge of the facts around
+    // it: the second started far right of the first, "allow)" alone at the end. A fact that wraps
+    // starts its lines at its left edge, as a paragraph does.
+    use shell_slint::screenshot;
+    use support::synthetic_remark as remark;
+    let dir = tempfile::tempdir().expect("temp dir");
+    // the whole quiz and its three workbooks, as the screenshots' workspace has them: rows
+    // enough for the totals to allow one split of each group's points, which the fact says at
+    // length
+    let built = synth::build(&synth::QUIZ, dir.path());
+    let books = remark::write_books_with(&synth::QUIZ, &dir.path().join("remark"), true);
+    let app = AppBackend::project(&built.exam_dir, "principal:a11").expect("open");
+    let (h, window) = drawn(app, 1280, 800);
+    let ui = &h.ui;
+    click(ui, &tab(ui, "Setup"));
+    click(ui, &one(ui, "Import from Remark export…"));
+    one(ui, "Remark workbooks").set_accessible_value(joined(&books));
+    read_export_with_suggested_points(ui);
+    let points = ui
+        .global::<RemarkVM>()
+        .get_facts()
+        .iter()
+        .find(|f| f.label == "Points")
+        .expect("the import's Points fact")
+        .value;
+    assert!(
+        points.starts_with("from the learning-objective groups"),
+        "{points}"
+    );
+    let v = one(ui, &points);
+    let (p, s) = (v.absolute_position(), v.size());
+    assert!(
+        p.x >= 0.0 && p.y >= 0.0 && p.x + s.width <= 1280.0 && p.y + s.height <= 800.0,
+        "the fact at x {}..{}, y {}..{}, outside the window",
+        p.x,
+        p.x + s.width,
+        p.y,
+        p.y + s.height
+    );
+    assert!(
+        s.height > 30.0,
+        "the fact on one line, {} px high",
+        s.height
+    );
+    let px = screenshot::capture(&window);
+    let (start, _) = last_line_ink(&px, window.size().width, &v);
+    assert!(
+        start - p.x <= 3.0,
+        "the fact's last line starts at x {start}, {} px right of its left edge",
+        start - p.x
+    );
+}
+
+#[test]
 fn req_a11_real_backend_grades_live_through_pump() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spec = synth::Spec {
@@ -1271,6 +2711,7 @@ fn req_a11_real_backend_replaces_the_key_from_setup_and_names_a_tampered_project
         one(ui, "Replace key…").invoke_accessible_default_action();
         one(ui, "Key file").set_accessible_value(key.to_str().unwrap());
         one(ui, "Replace and rescore").invoke_accessible_default_action();
+        settle();
         let msg = ui.global::<App>().get_message().to_string();
         assert!(
             msg.contains("in force") && msg.contains("rescored"),
@@ -1376,7 +2817,7 @@ fn req_a11_real_backend_creates_an_exam_from_the_new_exam_form() {
         sc.get_remaining_value(),
     ];
     assert_eq!(tiles.map(|t| t.to_string()), ["–", "–", "–"]);
-    assert_eq!(sc.get_auto_caption(), "questions · AR –");
+    assert_eq!(sc.get_auto_caption(), "questions · AR\u{a0}–");
     assert_eq!(sc.get_remaining_caption(), "reading inputs");
     run_held(&h, &held);
     // the status line no longer says the run is grading
@@ -1435,7 +2876,12 @@ fn req_a11_real_backend_new_exam_reads_the_named_key_sheets() {
     one(ui, "Exam title").set_accessible_value(spec.title);
     one(ui, "Course code").set_accessible_value(spec.course_code);
     one(ui, "Number of questions").set_accessible_value("30");
-    one(ui, "Versions").set_accessible_value("A, B");
+    // the field, not the exams table's column of the same name
+    by_label(ui, "Versions")
+        .into_iter()
+        .find(|e| e.accessible_role() == Some(i_slint_backend_testing::AccessibleRole::TextInput))
+        .expect("the Versions field")
+        .set_accessible_value("A, B");
     let both = format!(
         "{};{}",
         keys[0].to_str().unwrap(),
@@ -1479,6 +2925,7 @@ fn req_a11_real_backend_new_exam_reads_the_named_key_sheets() {
     let su = ui.global::<SetupVM>();
     assert!(su.get_has_keysheets());
     one(ui, "Confirm every version").invoke_accessible_default_action();
+    settle();
     let msg = ui.global::<App>().get_message().to_string();
     assert!(
         msg.contains("Key confirmed") && msg.contains("published from the key sheets"),
@@ -1704,6 +3151,7 @@ fn req_a11_real_backend_confirms_the_key_from_key_sheets() {
     let confirm = one(ui, "Confirm version A");
     assert_eq!(confirm.accessible_enabled(), Some(true));
     confirm.invoke_accessible_default_action();
+    settle();
     let msg = ui.global::<App>().get_message().to_string();
     assert!(
         msg.contains("Version A confirmed") && msg.contains("B waits"),
@@ -1718,6 +3166,7 @@ fn req_a11_real_backend_confirms_the_key_from_key_sheets() {
     one(ui, "Key sheets version B, ready to confirm").invoke_accessible_default_action();
     assert_eq!(su.get_ks_version_letter(), "B");
     one(ui, "Confirm version B").invoke_accessible_default_action();
+    settle();
     let msg = ui.global::<App>().get_message().to_string();
     assert!(
         msg.contains("Key confirmed") && msg.contains("published"),
@@ -1834,6 +3283,7 @@ fn req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup() {
     assert!(su.get_ks_bar_open());
     one(ui, "Key-sheet files").set_accessible_value(scans.join("scan-000.jpg").to_str().unwrap());
     one(ui, "Read key sheets").invoke_accessible_default_action();
+    settle();
     let msg = ui.global::<App>().get_message().to_string();
     assert!(msg.contains("No key could be read"), "{msg}");
     assert!(su.get_ks_open());
@@ -1857,6 +3307,7 @@ fn req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup() {
     );
     one(ui, "Key-sheet files").set_accessible_value(&both);
     one(ui, "Read key sheets").invoke_accessible_default_action();
+    settle();
     let msg = ui.global::<App>().get_message().to_string();
     assert!(
         msg.contains("version A and B") && msg.contains("nothing changes until you confirm"),
@@ -1873,6 +3324,7 @@ fn req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup() {
     assert_eq!(rows.len(), usize::from(synth::QUESTIONS));
     assert!(rows.iter().all(|l| l.contains(", read, key ")), "{rows:?}");
     one(ui, "Confirm every version").invoke_accessible_default_action();
+    settle();
     let msg = ui.global::<App>().get_message().to_string();
     assert!(
         msg.contains("in force") && msg.contains("confirmed by you"),
@@ -1932,6 +3384,83 @@ fn req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup() {
             );
         }
     }
+}
+
+/// Key sheets read in Setup whose run cannot start (the system gives no thread for it) leave the
+/// exam as it was saved, without them: the status line says that the exam keeps its key and what
+/// to do, and their card closes, as it does when they are put aside. It stayed open on a key that
+/// was no longer there to confirm.
+#[test]
+fn req_a11_real_key_sheets_whose_run_cannot_start_close_their_card() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 8,
+        ..synth::QUIZ
+    };
+    let scans = synth::write_scans(&spec, &dir.path().join("scans"));
+    let project = dir.path().join("quiz/project.omrproj");
+    grade(&synth::definition(&spec), &scans, &project);
+    let keys = synth::write_key_sheets(&spec, &dir.path().join("keys"), false);
+    let mut app = AppBackend::project(&project, "principal:a11-instructor").expect("open");
+    app.set_spawner(Box::new(|_| Err("no threads left".into())));
+    let h = harness(app);
+    let ui = &h.ui;
+    tall(ui);
+    let su = ui.global::<SetupVM>();
+    h.shell.navigate(Page::Setup);
+    one(ui, "Read key from answer sheet…").invoke_accessible_default_action();
+    let both = format!(
+        "{};{}",
+        keys[0].to_str().unwrap(),
+        keys[1].to_str().unwrap()
+    );
+    one(ui, "Key-sheet files").set_accessible_value(&both);
+    one(ui, "Read key sheets").invoke_accessible_default_action();
+    settle();
+    assert!(su.get_ks_open() && su.get_ks_preview());
+    one(ui, "Confirm every version").invoke_accessible_default_action();
+    settle();
+    let msg = ui.global::<App>().get_message().to_string();
+    assert!(msg.contains("the exam keeps the key it had"), "{msg}");
+    assert!(
+        h.app.borrow().key_sheets(&h.exam).is_none(),
+        "the key sheets read are put aside"
+    );
+    assert!(!su.get_ks_open(), "the card of the key sheets put aside");
+}
+
+/// The template's digest takes one line of the Template card at 1280 × 800, as the card's other
+/// values do: the digest alone, in the typeface of figures, its label saying what it is. With
+/// "sha384 " before it, it wrapped to a second line in the narrow column.
+#[test]
+fn req_a11_real_the_template_digest_takes_one_line() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(
+        &synth::Spec {
+            sheets: 6,
+            ..MIDTERM
+        },
+        dir.path(),
+    );
+    let h = harness(AppBackend::project(&built.project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    ui.window().set_size(slint::LogicalSize::new(1280.0, 800.0));
+    settle();
+    h.shell.navigate(Page::Setup);
+    let value = ui
+        .global::<SetupVM>()
+        .get_template()
+        .iter()
+        .find(|kv| kv.label == "Digest")
+        .expect("the template's digest")
+        .value
+        .to_string();
+    let shown = one(ui, &value);
+    assert!(
+        shown.size().height < 20.0,
+        "the digest {value:?} is {} px tall",
+        shown.size().height
+    );
 }
 
 /// The Scan screen's tile images that are page thumbnails (wider than the 1 × 1 placeholder).
@@ -2087,6 +3616,104 @@ fn req_a11_real_backend_shows_no_control_that_is_not_built() {
     assert!(msg.contains("decides an identity item"), "{msg}");
 }
 
+/// A key file that is not there is refused in the Replace key bar: the bar stays open, the
+/// reason lies inside it, whole, just under its buttons, and is the path field's description;
+/// a key typed again takes it away.
+#[test]
+fn req_a11_real_a_key_file_not_found_is_said_in_the_replace_key_bar() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let h = inferred_key_exam(dir.path());
+    let ui = &h.ui;
+    h.shell.navigate(Page::Setup);
+    click(ui, &one(ui, "Replace key…"));
+    let missing = dir.path().join("no-such-key.csv");
+    one(ui, "Key file").set_accessible_value(missing.to_str().unwrap());
+    click(ui, &one(ui, "Replace and rescore"));
+    settle();
+    let why = ui.global::<App>().get_message().to_string();
+    assert!(why.contains("no-such-key.csv"), "{why}");
+    let line = said_in_bar(ui, &why);
+    assert!(ui.global::<SetupVM>().get_key_open(), "the bar stays open");
+    let field = one(ui, "Key file");
+    assert_eq!(field.accessible_description().unwrap_or_default(), why);
+    let (fy, fh) = (field.absolute_position().y, field.size().height);
+    let ly = line.absolute_position().y;
+    assert!(
+        ly >= fy + fh && ly <= fy + fh + 24.0,
+        "the reason at y {ly}, the field from {fy} to {}",
+        fy + fh
+    );
+    field.set_accessible_value(dir.path().join("key.csv").to_str().unwrap());
+    assert_eq!(
+        by_label(ui, &why).len(),
+        1,
+        "only the status line says it now"
+    );
+    assert!(
+        h.app
+            .borrow()
+            .results(&h.exam)
+            .expect("results")
+            .key_label
+            .to_uppercase()
+            .contains("INFERRED"),
+        "the key is unchanged"
+    );
+}
+
+/// Shift+Tab from the Replace key bar's field, its first control, took the keyboard to the bar's
+/// own Escape scope, which draws no ring: nothing on screen showed where it was. It goes on to
+/// the control before the bar, the top bar's last, whose ring shows.
+#[test]
+fn req_a11_real_shift_tab_out_of_the_replace_key_bar_shows_where_the_keyboard_went() {
+    use shell_slint::screenshot;
+    use slint::platform::Key;
+    use support::a11::chord;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&synth::BARE, dir.path());
+    let app = AppBackend::project(&built.project, "principal:a11").expect("open");
+    let (h, window) = drawn(app, 1280, 800);
+    let ui = &h.ui;
+    h.shell.navigate(Page::Setup);
+    click(ui, &one(ui, "Replace key…"));
+    settle();
+    // the pixels drawn in the focus ring's colour
+    let focus = ui.global::<shell_slint::ui::Theme>().get_focus();
+    let rings = || {
+        screenshot::capture(&window)
+            .iter()
+            .filter(|p| (p.r, p.g, p.b) == (focus.red(), focus.green(), focus.blue()))
+            .count()
+    };
+    let field = rings();
+    assert!(field >= 40, "the field's ring: {field} pixels");
+    chord(ui, Key::Shift, &char::from(Key::Tab).to_string());
+    settle();
+    let back = rings();
+    assert!(
+        back >= 40,
+        "Shift+Tab from the field: {back} pixels of a ring"
+    );
+}
+
+/// A click on the Replace key bar's background, its title, took the keyboard from its field:
+/// what was typed next went nowhere. The field keeps it, as on the New-exam card.
+#[test]
+fn req_a11_real_a_click_on_the_replace_key_bar_leaves_the_keyboard_in_its_field() {
+    use support::a11::type_text;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let h = inferred_key_exam(dir.path());
+    let ui = &h.ui;
+    h.shell.navigate(Page::Setup);
+    click(ui, &one(ui, "Replace key…"));
+    settle();
+    click(ui, &one(ui, "Replace key"));
+    type_text(ui, "x");
+    settle();
+    let typed = one(ui, "Key file").accessible_value().unwrap_or_default();
+    assert!(typed.contains('x'), "typed after the click: {typed:?}");
+}
+
 /// The code help (F1) of every item of a real session says what to do in this window, never
 /// "see Appendix A of the specification"; the inferred key's SCO-003 says Replace key…. Its
 /// notice has no scan: no paper, view chips or rescan action.
@@ -2134,6 +3761,149 @@ fn req_a11_real_backend_code_help_and_notices_without_a_scan() {
     assert!(seen_sco003, "the inferred key's notice is queued");
 }
 
+/// A real exam keeps no original beside an item's crop (the crop is the scan itself): no chip
+/// offers one, and F2 leaves the overlays on, on this item and the next.
+#[test]
+fn req_a11_real_backend_offers_no_original_scan_to_switch_to() {
+    use slint::platform::Key;
+    use support::a11::special;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let h = inferred_key_exam(dir.path());
+    let ui = &h.ui;
+    let rv = ui.global::<ReviewVM>();
+    h.shell.navigate(Page::Review);
+    let id = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Marks)
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .find(|i| i.kind == ReviewKind::Mark)
+        .map(|i| i.id)
+        .expect("a mark item");
+    h.shell.set_lane(Lane::Marks);
+    h.shell.select_item(Some(id));
+    assert!(h.item(id).original.is_none());
+    for chip in ["Registered, F2", "Original, F2"] {
+        assert!(by_label(ui, chip).is_empty(), "{chip} is offered");
+    }
+    special(ui, Key::F2);
+    assert!(rv.get_registered(), "F2 took the overlays away");
+    one(ui, "Overlay, Space");
+    special(ui, Key::DownArrow);
+    assert!(rv.get_registered(), "the next item lost its overlays");
+}
+
+/// A mark item's text summary wraps in the frame: a no-break space (U+00A0) joins each option's
+/// letter to its fill, so a line never ends on a letter whose fill starts the next.
+#[test]
+fn req_a11_real_backend_the_item_summary_keeps_each_letter_with_its_fill() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "item-summary",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let h = harness(AppBackend::project(&built.project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    h.shell.navigate(Page::Review);
+    h.shell.set_lane(Lane::Marks);
+    let id = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Marks)
+        .groups
+        .iter()
+        .flat_map(|g| &g.items)
+        .find(|i| i.kind == ReviewKind::Mark)
+        .map(|i| i.id)
+        .expect("a mark item");
+    h.shell.select_item(Some(id));
+    settle();
+    let summary = with_prefix(ui, "Item summary: ");
+    assert_eq!(summary.len(), 1, "one text summary of the item");
+    let text = &summary[0].0;
+    for o in 0..synth::OPTIONS {
+        let l = letter(o);
+        assert!(
+            text.contains(&format!("{l}\u{a0}0.")) || text.contains(&format!("{l}\u{a0}1.")),
+            "{l} is not joined to its fill: {text:?}"
+        );
+        assert!(
+            !text.contains(&format!("{l} 0.")) && !text.contains(&format!("{l} 1.")),
+            "a line can end on {l} and start on its fill: {text:?}"
+        );
+    }
+}
+
+/// An unresolved identity in a real exam: its code help (F1) named the write-in boxes and the
+/// seat map, which a real exam does not read, and D, which it refuses. The help names the
+/// student number and the keys it records, and ends where every key is listed, written as the
+/// system writes the shortcut; the Settings keymap offers the same keys.
+#[test]
+fn req_a11_real_backend_identity_help_and_keymap_name_what_a_real_exam_records() {
+    use shell_slint::platform::{self, Modifier, Platform, ShortcutKey};
+    use slint::platform::Key;
+    use support::a11::special;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 12,
+        folder: "identity-help",
+        ..MIDTERM
+    };
+    let built = synth::build(&spec, dir.path());
+    let h = harness(AppBackend::project(&built.project, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    let rv = ui.global::<ReviewVM>();
+    h.shell.navigate(Page::Review);
+    h.shell.set_lane(Lane::Identity);
+    let id = h
+        .app
+        .borrow()
+        .review_queue(&h.exam, Lane::Identity)
+        .groups
+        .iter()
+        .find(|g| g.code == "IDN-004")
+        .map(|g| g.items[0].id)
+        .expect("an unresolved identity");
+    h.shell.select_item(Some(id));
+    special(ui, Key::F1);
+    assert!(rv.get_help_open());
+    let help = rv.get_help_text().to_string();
+    for w in ["write-in", "seat map", "D = duplicate"] {
+        assert!(!help.contains(w), "the help names {w:?}: {help}");
+    }
+    assert!(
+        help.contains("student number") && help.contains("1–3") && help.contains("N = not on"),
+        "{help}"
+    );
+    let settings = platform::shortcut(Platform::current(), &[Modifier::Ctrl], ShortcutKey::Comma);
+    assert!(
+        help.ends_with(&format!(" Every key is listed in Settings ({settings}).")),
+        "{help}"
+    );
+    h.shell.set_platform(Platform::MacOs);
+    assert!(
+        rv.get_help_text()
+            .ends_with(" Every key is listed in Settings (⌘,)."),
+        "{}",
+        rv.get_help_text()
+    );
+    h.shell.set_platform(Platform::current());
+    // the keymap lists what an identity item takes
+    h.shell.navigate(Page::Settings);
+    assert!(by_label(ui, "Identity: candidate · N · D").is_empty());
+    one(ui, "Identity: candidate · N");
+    let texts = all_texts(ui);
+    assert!(
+        texts.iter().any(|t| t == "Not on roster")
+            && !texts.iter().any(|t| t.contains("duplicate")),
+        "{texts:?}"
+    );
+}
+
 /// The texts of a real session name no crate, CLI flag, backticked identifier or engine
 /// method: Results speaks of Setup's Replace key…, the Setup template card of its options in
 /// words.
@@ -2160,6 +3930,46 @@ fn req_a11_real_backend_texts_name_no_command_or_identifier() {
         "{}",
         rs.get_blackboard_note()
     );
+}
+
+/// The release readiness of Results says each check in words: no line names a catalogue code
+/// (three capitals, a hyphen and three digits), though the core's line of the probable mis-keys
+/// to decide names theirs. That line counts the high-confidence ones and says so: the table may
+/// flag a "Probable mis-key" of low confidence beside its 0. The Students tile adds up: one sheet's
+/// student is not on the roster, and the caption counts those who are.
+#[test]
+fn req_a11_real_backend_readiness_names_no_catalogue_code() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&MIDTERM, dir.path());
+    let h = harness(AppBackend::project(&built.exam_dir, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    tab(ui, "Results").invoke_accessible_default_action();
+    settle();
+    let rs = ui.global::<ResultsVM>();
+    assert_eq!(
+        (
+            rs.get_students().as_str(),
+            rs.get_students_caption().as_str()
+        ),
+        ("60", "59 of 62 on roster · 3 absent")
+    );
+    let checks: Vec<String> = rs
+        .get_readiness()
+        .iter()
+        .map(|c| c.text.to_string())
+        .collect();
+    assert!(
+        checks.iter().any(|c| c.contains("high-confidence mis-key")),
+        "{checks:?}"
+    );
+    for c in &checks {
+        let code = c.as_bytes().windows(7).any(|w| {
+            w[..3].iter().all(u8::is_ascii_uppercase)
+                && w[3] == b'-'
+                && w[4..].iter().all(u8::is_ascii_digit)
+        });
+        assert!(!code, "{c:?} names a code: {checks:?}");
+    }
 }
 
 /// A click on a Scan tile opens the item of that sheet, not the first item of its code in the
@@ -2216,4 +4026,178 @@ fn req_a11_real_backend_a_tile_opens_its_own_sheet() {
         assert_eq!(it.code, code, "{label}");
     }
     assert!(other_sheet > 0, "a sheet that is not the first of its code");
+}
+
+/// A CLO with no evidence read 0 %: the core gives it no average, no share and no verdict, and
+/// the window showed μ 0 % and π 0 % with "Insufficient evidence". Nor did a verdict say it was
+/// provisional while answers wait in Review. The synthetic midterm with CLO1's questions (1 to 8)
+/// unmapped: CLO1 reads μ –, π – and no CI, its pill "Not assessed" in the neutral tone; while
+/// answers wait in Review, every other CLO's note and label say provisional, and the summary
+/// counts the CLO not assessed and says why the verdicts are provisional; every item settled,
+/// none is.
+#[test]
+fn req_a11_real_an_unassessed_clo_reads_no_figure_and_open_answers_keep_verdicts_provisional() {
+    use shell_slint::ui::Tone;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&MIDTERM, dir.path());
+    let h = harness(AppBackend::project(&built.exam_dir, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    for q in 1..=8 {
+        h.app
+            .borrow_mut()
+            .set_mapping_weight(&h.exam, q, 0, None)
+            .expect("CLO1's mapping cleared");
+    }
+    assert!(h.open_items() > 0, "answers wait in Review");
+    let shown = || {
+        h.shell.navigate(Page::Outcomes);
+        let ov = ui.global::<OutcomesVM>();
+        let rows: Vec<_> = ov.get_clos().iter().collect();
+        (rows, ov.get_attained_summary().to_string())
+    };
+    let unassessed = |rows: &[shell_slint::ui::CloRow]| {
+        let c = rows.iter().find(|c| c.code == "CLO1").expect("CLO1's row");
+        assert_eq!(
+            [
+                &c.average_text,
+                &c.proportion_text,
+                &c.average_ci_text,
+                &c.proportion_ci_text
+            ]
+            .map(|t| t.as_str()),
+            ["μ –", "π –", "μ CI –", "π CI –"],
+            "{}",
+            c.label
+        );
+        for (meter, value) in [
+            ("CLO1 average", "μ –"),
+            ("CLO1 share at or above threshold", "π –"),
+        ] {
+            assert_eq!(one(ui, meter).accessible_value().as_deref(), Some(value));
+        }
+        assert_eq!(
+            (c.verdict.as_str(), c.verdict_tone, c.note.as_str()),
+            ("Not assessed", Tone::Neutral, "no items mapped")
+        );
+        assert!(
+            c.label.contains(
+                ", average – (95 % CI –), share at or above threshold – (95 % CI –), verdict on "
+            ) && c.label.contains(": Not assessed, n "),
+            "{}",
+            c.label
+        );
+        one(ui, &c.label);
+    };
+    let (rows, summary) = shown();
+    unassessed(&rows);
+    for c in rows.iter().filter(|c| c.code != "CLO1") {
+        assert!(c.note.ends_with(" · provisional"), "{}: {}", c.code, c.note);
+        assert!(
+            c.label.contains(&format!(": {}, provisional", c.verdict)),
+            "{}",
+            c.label
+        );
+    }
+    assert!(
+        summary.contains(" · 1 not assessed")
+            && summary.ends_with(" · provisional while answers wait in Review"),
+        "{summary}"
+    );
+    // every answer decided: nothing is provisional any more
+    resolve_everything(&h);
+    let (rows, summary) = shown();
+    unassessed(&rows);
+    for c in &rows {
+        assert!(
+            !c.note.contains("provisional") && !c.label.contains("provisional"),
+            "{}: {}",
+            c.code,
+            c.label
+        );
+    }
+    assert!(
+        summary.contains(" · 1 not assessed") && !summary.contains("provisional"),
+        "{summary}"
+    );
+}
+
+/// The B.1 table's Actual levels end their figures with the core's " *", which the exported
+/// sheet's footnote starts with, and the window's footnote under the table did not: the asterisk
+/// pointed to nothing on the screen. Where a cell carries one, the footnote starts with "* ".
+#[test]
+fn req_a11_real_the_b1_footnote_starts_with_the_asterisk_of_its_cells() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&MIDTERM, dir.path());
+    let h = harness(AppBackend::project(&built.exam_dir, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    ui.window()
+        .set_size(slint::LogicalSize::new(1600.0, 1100.0));
+    h.shell.navigate(Page::Outcomes);
+    let marked = all_texts(ui).iter().filter(|t| t.contains("% *")).count();
+    assert!(marked > 0, "a B.1 Actual level marks its figures with *");
+    let foot = ui.global::<OutcomesVM>().get_footnote().to_string();
+    assert!(foot.starts_with("* "), "{foot}");
+}
+
+/// Results' grade distribution runs from A+ to F, as the demo's does: on a real exam the chart
+/// ran from F to A+, the order the core lists its scale in, and its table view with it. The
+/// chart's A+ stands left of its F, and the table lists A+ above F.
+#[test]
+fn req_a11_real_the_grade_distribution_runs_from_a_plus_to_f() {
+    use i_slint_backend_testing::ElementHandle;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&MIDTERM, dir.path());
+    let h = harness(AppBackend::project(&built.exam_dir, "principal:a11").expect("open"));
+    let ui = &h.ui;
+    click(ui, &tab(ui, "Results"));
+    settle();
+    let chart = one(
+        ui,
+        "Grade distribution chart; the table view lists the same counts",
+    );
+    let texts = chart.query_descendants().match_inherits("Text").find_all();
+    let x = |letter: &str| {
+        texts
+            .iter()
+            .find(|t| t.accessible_label().as_deref() == Some(letter))
+            .unwrap_or_else(|| panic!("the chart's letter {letter}"))
+            .absolute_position()
+            .x
+    };
+    assert!(
+        x("A+") < x("F"),
+        "the grade chart runs from A+ to F: A+ at x {}, F at x {}",
+        x("A+"),
+        x("F")
+    );
+    // the table view lists the bands in the same order, top to bottom ("A+  أ+")
+    click(ui, &one(ui, "Grade table view"));
+    settle();
+    let table = ElementHandle::find_by_element_type_name(ui, "GradeTable")
+        .next()
+        .expect("the grade table");
+    let cells = table.query_descendants().match_inherits("Text").find_all();
+    let y = |letter: &str| {
+        cells
+            .iter()
+            .find(|t| {
+                t.accessible_label()
+                    .is_some_and(|l| l.starts_with(&format!("{letter} ")))
+            })
+            .unwrap_or_else(|| panic!("the table's row of {letter}"))
+            .absolute_position()
+            .y
+    };
+    assert!(
+        y("A+") < y("F"),
+        "the grade table lists A+ first: A+ at y {}, F at y {}",
+        y("A+"),
+        y("F")
+    );
+    // the Arabic grade is a run of its own, so its plus stands on its left, as the chart draws it
+    let first = cells
+        .iter()
+        .filter_map(|t| t.accessible_label())
+        .find(|l| l.starts_with("A+ "));
+    assert_eq!(first.as_deref(), Some("A+  \u{2068}أ+\u{2069}"));
 }

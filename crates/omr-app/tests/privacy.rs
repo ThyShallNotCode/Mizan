@@ -1,6 +1,8 @@
 //! Restricted data at rest and on its way out (PDPL; §14.2, §16.3, §19.3), proven on
 //! synthetic IAU sheets only:
-//! - SYS-015: a project or an export inside a sync folder is refused, with what to do (SEC-05);
+//! - SYS-015: a project or an export inside a sync folder is refused, with what to do, and an
+//!   export refused there makes no folder there, also when named through a folder not there yet;
+//!   on Windows the refusal names the sync folder as people see it, without `\\?\` (SEC-05);
 //! - the package and every export are private to the user: folders 0700, files 0600 (SEC-07);
 //! - review crops leave the project as a Restricted export with a signed manifest and an
 //!   `ExportCreated` event; text shown outside the exports masks student numbers, and showing
@@ -84,6 +86,92 @@ fn sync_folders_are_refused_for_projects_and_exports() {
     assert!(e.contains("SYS-015"), "{e}");
     assert!(!sync.join("results").join("results-INFERRED.csv").exists());
     p.close().unwrap();
+}
+
+/// An export refused in a sync folder makes nothing there: the folder it is asked to write to is
+/// checked before it is made, for the exports, the review crops and a signed report alike, and
+/// by the destination check itself, which the command line's other outputs use alone.
+#[test]
+fn an_export_refused_in_a_sync_folder_makes_no_folder_there() {
+    let d = tempfile::tempdir().unwrap();
+    let input = scans(d.path());
+    // a sync client's marker, as the location check's own tests fake one
+    let sync = d.path().join("sync");
+    std::fs::create_dir(&sync).unwrap();
+    std::fs::write(sync.join(".sync_1234.db"), b"").unwrap();
+    let mut p = grade(&def(), &[input], &d.path().join("out"), 2);
+    let new = sync.join("new");
+    let e = p.export(&new.join("results")).unwrap_err().to_string();
+    assert!(e.contains("SYS-015"), "{e}");
+    let ids: Vec<u64> = p.queue(None).iter().map(|i| i.id).collect();
+    let e = p
+        .export_crops(&new.join("crops"), &ids)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("SYS-015"), "{e}");
+    let files = [("report.csv".to_string(), b"question,answer\r\n".to_vec())];
+    let e = omr_app::export::write_signed(&p, &new.join("report"), "Quiz report", "report", &files)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("SYS-015"), "{e}");
+    let e = omr_app::keys::export_dir(&new.join("out"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("SYS-015"), "{e}");
+    let made: Vec<&str> = ["results", "crops", "report", "out"]
+        .into_iter()
+        .filter(|f| new.join(f).exists())
+        .collect();
+    assert!(
+        made.is_empty() && !new.exists(),
+        "the refused exports made these folders in the sync folder: {made:?}"
+    );
+    p.close().unwrap();
+}
+
+/// A destination named through a folder that is not there yet and back out of it (`gone/..`) is
+/// checked where it will be once made: in a sync folder it is refused, and nothing is made.
+#[test]
+fn an_export_named_through_a_folder_not_there_yet_is_checked_where_it_will_be() {
+    let d = tempfile::tempdir().unwrap();
+    // a sync client's marker, as the location check's own tests fake one
+    let sync = d.path().join("sync");
+    std::fs::create_dir(&sync).unwrap();
+    std::fs::write(sync.join(".sync_1234.db"), b"").unwrap();
+    let out = d.path().join("gone").join("..").join("sync").join("new");
+    let e = omr_app::keys::export_dir(&out)
+        .expect_err("a destination in a sync folder")
+        .to_string();
+    assert!(e.contains("SYS-015"), "{e}");
+    assert!(
+        !d.path().join("gone").exists() && !sync.join("new").exists(),
+        "the refused destination made folders"
+    );
+}
+
+/// On Windows the check reads a folder by its canonical path, which starts with `\\?\`; the
+/// refusal names the sync folder as people see it (`C:\…`), for a folder that is there and for
+/// one not made yet.
+#[cfg(windows)]
+#[test]
+fn a_refusal_names_the_sync_folder_as_people_see_it() {
+    let d = tempfile::tempdir().unwrap();
+    let sync = d.path().join("Dropbox");
+    std::fs::create_dir_all(sync.join(".dropbox")).unwrap();
+    // the folder's full name as the check reads it, without the prefix: the temp folder can be
+    // given by a short name (`RUNNER~1`) that the check reads in full
+    let real = std::fs::canonicalize(&sync).unwrap();
+    let seen = real.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    for dir in [sync.clone(), sync.join("results")] {
+        let e = omr_app::keys::export_dir(&dir)
+            .expect_err("a folder in a sync folder")
+            .to_string();
+        assert!(
+            e.contains(&format!("sync-client marker .dropbox in {seen}; ")),
+            "{e}"
+        );
+        assert!(!e.contains(r"\\?\"), "{e}");
+    }
 }
 
 #[cfg(unix)]

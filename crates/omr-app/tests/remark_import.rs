@@ -3,8 +3,10 @@
 //! learning-objective groups or solved from the totals, every total checked, refusals that
 //! name what to do (underdetermined points, keys that disagree, totals no points reproduce),
 //! key-sheet rows, header variants, Excel-typed IDs, `BLANK` versions, the footer, and the
-//! key, CLO and version-map files read back by the exam's own readers.
+//! key, CLO and version-map files read back by the exam's own readers and written as a set
+//! (the CLO file of an earlier import taken away by one without learning objectives).
 
+mod common;
 mod remark_common;
 
 use omr_app::exam::{KeyFilePoints, read_clo_csv, read_key_file_full, read_points_file};
@@ -13,6 +15,8 @@ use omr_app::remark::{
 };
 use omr_scoring::{Exact, exact, exact_text};
 use remark_common::{Book, Id, Student, letter, xlsx};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 /// A deterministic generator (no rand dependency in the fixture).
 struct Lcg(u64);
@@ -446,7 +450,8 @@ fn a_key_file_with_points_per_version_scores_each_version_with_its_own() {
     let (books, pa, pb) = arti_like();
     let imp = import_books(&books, &GivenPoints::new()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let files = imp.write(&dir.path().join("import")).unwrap();
+    common::private_key_dir();
+    let files = imp.write(&dir.path().join("import")).unwrap().files;
     // key.csv, clo.csv, version_map.csv and the signed manifest over them (F13)
     assert_eq!(files.len(), 4);
     assert!(files.iter().any(|f| f.ends_with("manifest.json")));
@@ -492,6 +497,221 @@ fn a_key_file_with_points_per_version_scores_each_version_with_its_own() {
     // Version B's question 6 (master item 10 + 5) evidences Q2; version A's Q1.
     assert!(ms.rows.iter().any(|r| r.item == 15 && r.clo == "Q2"));
     assert!(ms.rows.iter().any(|r| r.item == 5 && r.clo == "Q1"));
+}
+
+/// The files directly in `dir` (not its folders), with what each holds.
+fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|f| f.is_file())
+        .map(|f| {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&f).unwrap())
+        })
+        .collect()
+}
+
+/// The import's files are written as a set, as an export's are: an import that stops at a file
+/// it cannot write (a folder stands where that file's new contents go, as a full disk stops a
+/// write part way) puts none of them in place, not even those it got to first, and leaves no
+/// copy behind, in a fresh folder as in one an earlier import wrote. The error names what is in
+/// the way by its path, in words: where that file's new contents go, not the file itself, which
+/// a fresh folder does not hold; a folder there is said as a folder on every system.
+#[test]
+fn an_import_that_stops_part_way_leaves_the_folder_as_it_was() {
+    let (books, ..) = arti_like();
+    let imp = import_books(&books, &GivenPoints::new()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    common::private_key_dir();
+    // the third of key.csv, clo.csv, version_map.csv and manifest.json, whose new contents go to
+    // a copy beside it first
+    let stop = "version_map.csv";
+    let copy = |folder: &Path| folder.join(format!("{stop}.tmp"));
+    let fresh = dir.path().join("fresh");
+    std::fs::create_dir_all(copy(&fresh)).unwrap();
+    let e = imp.write(&fresh).unwrap_err();
+    let left: Vec<String> = files_in(&fresh).into_keys().collect();
+    assert!(
+        left.is_empty(),
+        "the import that stopped left these files: {left:?}"
+    );
+    let text = e.to_string();
+    assert_eq!(e.exit_code(), 8, "{text}");
+    assert_eq!(
+        text,
+        format!("i/o: {}: a folder, not a file", copy(&fresh).display())
+    );
+    // a folder an earlier import wrote, its key.csv marked so that replacing it shows
+    let earlier = dir.path().join("earlier");
+    imp.write(&earlier).unwrap();
+    std::fs::write(earlier.join("key.csv"), b"written by an earlier import").unwrap();
+    std::fs::create_dir(copy(&earlier)).unwrap();
+    let before = files_in(&earlier);
+    let text = imp.write(&earlier).unwrap_err().to_string();
+    assert!(
+        text.starts_with(&format!("i/o: {}: ", copy(&earlier).display())),
+        "{text}"
+    );
+    let now = files_in(&earlier);
+    let changed: Vec<&String> = before
+        .keys()
+        .chain(now.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|n| before.get(*n) != now.get(*n))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the import that stopped replaced or left these files: {changed:?}"
+    );
+}
+
+/// The workbooks of [`arti_like`] without their learning objectives (the Student Response Report
+/// only): imported, with no `clo.csv` to write.
+fn without_learning_objectives(books: &[Book]) -> RemarkImport {
+    let plain: Vec<Book> = books
+        .iter()
+        .map(|b| Book {
+            groups: Vec::new(),
+            ..b.clone()
+        })
+        .collect();
+    let imp = import_books(&plain, &GivenPoints::new()).unwrap();
+    assert!(imp.clo_csv().is_none());
+    imp
+}
+
+/// The files directly in `dir` by their SHA-384, `manifest.json` aside, and the files that
+/// manifest lists, by the SHA-384 it lists.
+fn held_and_listed(dir: &Path) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut held = files_in(dir);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&held.remove("manifest.json").expect("manifest.json")).unwrap();
+    let listed = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let text = |k: &str| f[k].as_str().unwrap().to_string();
+            (text("path"), text("sha384"))
+        })
+        .collect();
+    let held = held
+        .into_iter()
+        .map(|(name, bytes)| (name, omr_store::jcs::sha384_hex(&bytes)))
+        .collect();
+    (held, listed)
+}
+
+/// An import without learning objectives into a folder an earlier import with them wrote takes
+/// away the earlier `clo.csv` in the same step as it puts its own files in place, so that the
+/// folder holds the set its manifest lists and no CLO file of another import; an import that
+/// stops part way (a folder stands where `version_map.csv`'s new contents go) leaves the earlier
+/// set whole, its `clo.csv` included.
+#[test]
+fn an_import_without_learning_objectives_takes_away_the_clo_file_of_an_earlier_one() {
+    let (books, ..) = arti_like();
+    let with = import_books(&books, &GivenPoints::new()).unwrap();
+    let without = without_learning_objectives(&books);
+    let dir = tempfile::tempdir().unwrap();
+    common::private_key_dir();
+    let out = dir.path().join("import");
+    with.write(&out).unwrap();
+    let earlier = files_in(&out);
+    assert!(earlier.contains_key("clo.csv"), "{:?}", earlier.keys());
+    let block = out.join("version_map.csv.tmp");
+    std::fs::create_dir(&block).unwrap();
+    without.write(&out).unwrap_err();
+    let now = files_in(&out);
+    assert!(
+        now == earlier,
+        "the import that stopped changed the earlier set: {:?} became {:?}",
+        earlier.keys(),
+        now.keys()
+    );
+    std::fs::remove_dir(&block).unwrap();
+    let written = without.write(&out).unwrap();
+    let (held, listed) = held_and_listed(&out);
+    assert_eq!(
+        held.keys().collect::<Vec<_>>(),
+        listed.keys().collect::<Vec<_>>(),
+        "the folder holds other files than its manifest lists"
+    );
+    assert_eq!(held, listed);
+    assert_eq!(written.removed, Some(out.join("clo.csv")));
+    assert!(written.files.iter().all(|f| !f.ends_with("clo.csv")));
+}
+
+/// Only the `clo.csv` an earlier import wrote, as it wrote it, is taken away: one changed since
+/// (its domains corrected, as the import's summary asks), and one in a folder no import wrote,
+/// are left as they are.
+#[test]
+fn a_clo_file_the_import_did_not_write_as_it_is_there_is_left() {
+    let (books, ..) = arti_like();
+    let with = import_books(&books, &GivenPoints::new()).unwrap();
+    let without = without_learning_objectives(&books);
+    let dir = tempfile::tempdir().unwrap();
+    common::private_key_dir();
+    let changed = dir.path().join("changed");
+    with.write(&changed).unwrap();
+    let clo = changed.join("clo.csv");
+    let imported = std::fs::read_to_string(&clo).unwrap();
+    let corrected = imported.replace(",K,", ",S,");
+    assert_ne!(corrected, imported);
+    std::fs::write(&clo, &corrected).unwrap();
+    let written = without.write(&changed).unwrap();
+    assert!(
+        clo.is_file(),
+        "the import took away a clo.csv someone changed"
+    );
+    assert_eq!(std::fs::read_to_string(&clo).unwrap(), corrected);
+    assert_eq!(written.removed, None);
+    let own = dir.path().join("own");
+    let text = b"clo,domain,title,questions,weight,note\r\nQ1,K,Recall,1-10,1,\r\n";
+    let clo = common::write(&own, "clo.csv", text);
+    assert_eq!(without.write(&own).unwrap().removed, None);
+    assert_eq!(std::fs::read(&clo).unwrap(), text);
+}
+
+/// On Windows the `clo.csv` of an earlier import held open in another program cannot be taken
+/// away. The import finds that before it puts any file in place, so the earlier set stays whole,
+/// and names it by its path; once it is closed the import is written and the `clo.csv` taken
+/// away.
+#[cfg(windows)]
+#[test]
+fn an_earlier_clo_file_open_in_another_program_stops_the_import_before_a_file_is_replaced() {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// Others may read the file, and only read it.
+    const FILE_SHARE_READ: u32 = 0x1;
+    let (books, ..) = arti_like();
+    let with = import_books(&books, &GivenPoints::new()).unwrap();
+    let without = without_learning_objectives(&books);
+    let dir = tempfile::tempdir().unwrap();
+    common::private_key_dir();
+    let out = dir.path().join("import");
+    with.write(&out).unwrap();
+    let clo = out.join("clo.csv");
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&clo)
+        .unwrap();
+    let before = files_in(&out);
+    let e = without.write(&out).unwrap_err();
+    let text = e.to_string();
+    assert_eq!(e.exit_code(), 8, "{text}");
+    assert!(
+        text.starts_with(&format!("i/o: {}: ", clo.display())) && !text.contains("(os error"),
+        "{text}"
+    );
+    assert!(
+        files_in(&out) == before,
+        "the import that stopped changed the earlier set"
+    );
+    drop(open);
+    without.write(&out).unwrap();
+    assert!(!clo.exists());
 }
 
 #[test]
@@ -618,6 +838,18 @@ fn a_hundred_question_export_is_solved_from_the_totals() {
     assert_eq!(a.points, pts(&p));
     assert_eq!(a.points_source, PointsSource::SolvedFromTotals);
     assert_eq!((a.totals_reproduced, a.rows_checked), (220, 220));
+}
+
+#[test]
+fn an_export_longer_than_mizan_imports_is_refused_saying_why() {
+    let n = 201;
+    let k = key(n, 1);
+    let s = students(4, &k, "A", 9_000_000_000, 43, 3);
+    let e = import_books(&[plain(n, s, vec![1.0; n])], &GivenPoints::new()).unwrap_err();
+    assert!(
+        e.contains("has 201 questions") && e.contains("up to 200 questions"),
+        "{e}"
+    );
 }
 
 #[test]

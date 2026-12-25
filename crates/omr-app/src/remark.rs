@@ -46,8 +46,9 @@ pub const IMPORTED_STATUS: &str = "imported, needs review";
 /// The source of an imported row (§11.2 `source`).
 pub const IMPORTED_SOURCE: &str = "Remark import";
 
-/// What to do with a workbook that is not Remark's graded export (R10).
-const REMEDY_EXPORT: &str = "in Remark Office OMR, open the graded results and export the \
+/// What to do with a workbook that is not Remark's graded export (R10): the end of every
+/// refusal of one, after `; `.
+pub const REMEDY_EXPORT: &str = "in Remark Office OMR, open the graded results and export the \
     Advanced Grade reports to Excel (.xlsx) with the Student Response Report (answers and \
     answer key) included; give that workbook";
 
@@ -852,7 +853,11 @@ pub fn read_workbook_files(paths: &[PathBuf]) -> Result<Vec<RemarkWorkbook>, App
             )));
         }
         let meta = std::fs::metadata(p).map_err(|e| {
-            AppError::Input(format!("{}: {e}; check the path of the file", p.display()))
+            AppError::Input(format!(
+                "{}: {}; check the path of the file",
+                p.display(),
+                crate::export::io_words(&e)
+            ))
         })?;
         if meta.len() > MAX_WORKBOOK_BYTES {
             return Err(AppError::Input(format!(
@@ -861,7 +866,11 @@ pub fn read_workbook_files(paths: &[PathBuf]) -> Result<Vec<RemarkWorkbook>, App
             )));
         }
         let bytes = std::fs::read(p).map_err(|e| {
-            AppError::Input(format!("{}: {e}; check the path of the file", p.display()))
+            AppError::Input(format!(
+                "{}: {}; check the path of the file",
+                p.display(),
+                crate::export::read_words(p, &e)
+            ))
         })?;
         out.push(read_workbook(&name, &bytes)?);
     }
@@ -990,6 +999,17 @@ pub struct RemarkImport {
     pub notes: Vec<String>,
 }
 
+/// What [`RemarkImport::write`] did in its folder: the files it wrote, and the `clo.csv` of an
+/// earlier import it took away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenImport {
+    /// The paths written, `manifest.json` last.
+    pub files: Vec<PathBuf>,
+    /// The `clo.csv` an earlier import wrote into the folder, taken away: this import has no
+    /// learning objectives.
+    pub removed: Option<PathBuf>,
+}
+
 /// Points the instructor gives (`read_points_file`): form letter (`""` every version) →
 /// one optional exact value per question.
 pub type GivenPoints = BTreeMap<String, Vec<Option<String>>>;
@@ -1092,10 +1112,12 @@ fn prepare(workbooks: &[RemarkWorkbook], given: &GivenPoints) -> Result<Prepped,
             first.file, n, w.file, w.questions
         )));
     }
-    let questions = u16::try_from(n)
-        .ok()
-        .filter(|q| *q <= 200)
-        .ok_or_else(|| AppError::Input(format!("{}: {n} questions", first.file)))?;
+    let questions = u16::try_from(n).ok().filter(|q| *q <= 200).ok_or_else(|| {
+        AppError::Input(format!(
+            "{} has {n} questions; Mizan imports Remark exports of up to 200 questions",
+            first.file
+        ))
+    })?;
     // The version of each workbook: its rows' Version1, else the version whose key it shares.
     let mut version_of: Vec<Option<(String, String)>> = Vec::new();
     for w in workbooks {
@@ -2185,27 +2207,41 @@ impl RemarkImport {
     /// Writes `key.csv`, `clo.csv` (with learning objectives) and `version_map.csv` into `dir`
     /// (created private; sync and network folders refused, SYS-015; files owner-only: the key
     /// is exam-confidential), with `manifest.json` (§16.3: the classification label, every
-    /// file's SHA-384, the source workbooks' SHA-384, signed with this computer's key).
-    /// Returns the paths written.
-    pub fn write(&self, dir: &Path) -> Result<Vec<PathBuf>, AppError> {
+    /// file's SHA-384, the source workbooks' SHA-384, signed with this computer's key). The
+    /// files are written as a set, as an export's are ([`crate::export::write_all`]): each
+    /// file's new contents are written whole beside it first, and none is put in its place
+    /// before all of them are, so an import that stops (a full disk, a folder Mizan is not
+    /// allowed to write to) leaves no file of its own, and the files of an earlier import as
+    /// they were; the error names by its path the file, or what stands where its new contents
+    /// go. An import without learning objectives takes away in the same step the `clo.csv` an
+    /// earlier import wrote into `dir`, so that the folder holds the set its manifest lists:
+    /// only as that import wrote it (the earlier `manifest.json` lists it with the SHA-384 it
+    /// has), never a `clo.csv` someone wrote or changed. Returns the paths written, and the
+    /// `clo.csv` taken away.
+    pub fn write(&self, dir: &Path) -> Result<WrittenImport, AppError> {
         crate::keys::export_dir(dir)?;
+        let clo = self.clo_csv();
+        // the clo.csv of an earlier import, which this one does not write again
+        let gone: &[&str] = if clo.is_none() && earlier_clo(dir) {
+            &["clo.csv"]
+        } else {
+            &[]
+        };
         let mut files = vec![("key.csv", self.key_csv())];
-        if let Some(c) = self.clo_csv() {
+        if let Some(c) = clo {
             files.push(("clo.csv", c));
         }
         files.push(("version_map.csv", self.version_map_csv()));
-        let mut out = Vec::new();
-        let mut listed = Vec::new();
-        for (name, text) in &files {
-            let p = dir.join(name);
-            crate::keys::write_private(&p, text.as_bytes())?;
-            listed.push(serde_json::json!({
-                "path": name,
-                "sha384": omr_store::jcs::sha384_hex(text.as_bytes()),
-                "bytes": text.len(),
-            }));
-            out.push(p);
-        }
+        let listed: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(name, text)| {
+                serde_json::json!({
+                    "path": name,
+                    "sha384": omr_store::jcs::sha384_hex(text.as_bytes()),
+                    "bytes": text.len(),
+                })
+            })
+            .collect();
         let manifest = serde_json::json!({
             "format": "omr-remark-import/1",
             "classification": "restricted",
@@ -2223,11 +2259,41 @@ impl RemarkImport {
         let canonical = omr_store::jcs::value_to_jcs(&manifest)
             .map_err(|e| AppError::Internal(format!("manifest: {e}")))?;
         let signed = crate::export::sign_detached(canonical.as_bytes())?;
-        let p = dir.join("manifest.json");
-        crate::keys::write_private(&p, &signed)?;
-        out.push(p);
-        Ok(out)
+        let all: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, text)| (*name, text.as_bytes()))
+            .chain([("manifest.json", signed.as_slice())])
+            .collect();
+        crate::export::write_files(dir, &all, gone)
+            .map_err(|stop| crate::export::stopped_at(dir, stop))?;
+        Ok(WrittenImport {
+            files: all.iter().map(|(name, _)| dir.join(name)).collect(),
+            removed: gone.first().map(|name| dir.join(name)),
+        })
     }
+}
+
+/// Whether the `clo.csv` in `dir` is the one an earlier import wrote there, as it wrote it:
+/// `dir`'s `manifest.json` is an import's and lists `clo.csv` with the SHA-384 of the file there
+/// now. A `clo.csv` someone wrote or changed, or one beside another kind of manifest, never is.
+fn earlier_clo(dir: &Path) -> bool {
+    let Some(m) = std::fs::read(dir.join("manifest.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    else {
+        return false;
+    };
+    let listed = m["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["path"] == "clo.csv")
+        .and_then(|f| f["sha384"].as_str());
+    m["purpose"] == "remark-import"
+        && listed.is_some_and(|sha| {
+            std::fs::read(dir.join("clo.csv"))
+                .is_ok_and(|bytes| omr_store::jcs::sha384_hex(&bytes) == sha)
+        })
 }
 
 fn csv_text(s: &str) -> String {
@@ -2270,7 +2336,11 @@ pub fn import_files(
     let given = match points {
         Some(p) => {
             let bytes = std::fs::read(p).map_err(|e| {
-                AppError::Input(format!("{}: {e}; check the path of the file", p.display()))
+                AppError::Input(format!(
+                    "{}: {}; check the path of the file",
+                    p.display(),
+                    crate::export::read_words(p, &e)
+                ))
             })?;
             let q = u16::try_from(wbs.first().map_or(0, |w| w.questions)).unwrap_or(u16::MAX);
             exam::read_points_file(&bytes, q)?

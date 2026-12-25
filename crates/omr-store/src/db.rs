@@ -54,6 +54,9 @@ fn common(conn: &Connection) -> Result<()> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // Sorts, temporary tables and statement journals stay in memory: none of the exam's rows
+    // goes to the system's temporary folder.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(())
 }
 
@@ -72,8 +75,8 @@ pub fn open_writer(path: &Path) -> Result<Connection> {
 }
 
 /// Applies the writer pragmas: WAL, FULL, foreign keys, busy timeout, journal size limit,
-/// secure delete, 64 MiB cache, `fullfsync` (effective on macOS only), `trusted_schema = OFF`
-/// and `SQLITE_DBCONFIG_DEFENSIVE`.
+/// secure delete, 64 MiB cache, `fullfsync` (effective on macOS only), `trusted_schema = OFF`,
+/// `temp_store = MEMORY` and `SQLITE_DBCONFIG_DEFENSIVE`.
 pub fn configure_writer(conn: &Connection) -> Result<()> {
     common(conn)?;
     let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
@@ -181,4 +184,43 @@ pub fn snapshot_into(conn: &Connection, dest: &Path) -> Result<()> {
         .ok_or_else(|| StoreError::Invalid("snapshot path is not UTF-8".into()))?;
     conn.execute("VACUUM INTO ?1", [dest])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where a connection keeps its temporary data: 0 where the build decides, 1 in files, 2 in
+    /// memory.
+    fn temp_store(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// The writer and every reader keep their sorts, temporary tables and statement journals in
+    /// memory, so no row of an exam is written to the system's temporary folder, where a crash
+    /// would leave it. The setting holds in a build with `TEMP_STORE` 1 to 3; one built with 0
+    /// keeps them in files whatever the setting says.
+    #[test]
+    fn writer_and_readers_keep_temporary_data_in_memory() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("project.db");
+        let w = open_writer(&path).unwrap();
+        assert_eq!(temp_store(&w), 2);
+        let r = open_reader(&path, 0).unwrap();
+        assert_eq!(temp_store(&r), 2);
+        let options: Vec<String> = w
+            .prepare("PRAGMA compile_options")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            options
+                .iter()
+                .any(|o| ["TEMP_STORE=1", "TEMP_STORE=2", "TEMP_STORE=3"].contains(&o.as_str())),
+            "{options:?}"
+        );
+    }
 }

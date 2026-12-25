@@ -33,9 +33,6 @@ pub const SESSION_FILE: &str = "session.json";
 /// Page snapshot file name (in the package's `cache/`).
 pub const PAGES_FILE: &str = "pages.json";
 
-/// A booklet of the earlier run: its serial and its (page ID, template page) list.
-type StoredBooklet = (u32, Vec<(String, u16)>);
-
 /// Open exception rows by (page ID, question): (row ID, code, sub-reason).
 type PageQuestionRows = BTreeMap<(String, Option<u16>), Vec<(i64, String, Option<String>)>>;
 
@@ -87,6 +84,10 @@ impl std::fmt::Debug for StoreWriter {
 /// `cache/pages.json`): the snapshot is a cache bound to the chain, never an unauthenticated
 /// source of grades (§14.4).
 pub const SNAPSHOT_EVENT: &str = "SnapshotSaved";
+
+/// The event that ends what opening an exam wrote to bring the store back to the saved exam: the
+/// program wrote those entries, not the person they name.
+pub const REALIGNED_EVENT: &str = "StoreRealigned";
 
 /// What the chain says the session snapshot is (its latest [`SNAPSHOT_EVENT`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,6 +208,10 @@ fn store_err(e: omr_store::StoreError) -> AppError {
         E::Locked(_) => {
             "another program has the exam open for writing (an `omr` command or a desktop \
              window): close it and try again"
+        }
+        E::SchemaTooNew { .. } => {
+            "nothing was changed: open it with that newer version, or update Mizan on this \
+             computer"
         }
         _ => "",
     };
@@ -594,7 +599,9 @@ impl StoreWriter {
     }
 
     /// Recognition, booklets, identity, exceptions and the score run; maps the store's
-    /// exception rows onto the review items.
+    /// exception rows onto the review items. A first run (`prior` none) is checkpointed; a run
+    /// over an earlier one is not: its caller checkpoints it once the exam is saved, and it is
+    /// kept with that saved state or not at all ([`Self::keep`]).
     pub fn write_results(
         &mut self,
         session: &mut Session,
@@ -609,6 +616,9 @@ impl StoreWriter {
             self.identity_run.clone(),
             self.batch_id.clone(),
         );
+        if prior.is_some() {
+            self.held()?;
+        }
         // An appended batch re-runs the exam (§13.4 "re-recognition creates a new run"): the
         // earlier run's open exceptions are superseded by the operator who added the batch;
         // the new run raises its own, and human resolutions carry over onto them.
@@ -662,28 +672,14 @@ impl StoreWriter {
             })
             .map_err(store_err)?;
         // Booklets: an appended batch renumbers the serials of sheets without a printed serial
-        // (canonical rank), creates the new booklets and re-attaches only the pages that moved.
-        let before: BTreeMap<&str, StoredBooklet> = prior
-            .map(|p| {
-                p.booklets
-                    .iter()
-                    .map(|b| {
-                        let pages = b
-                            .pages
-                            .iter()
-                            .enumerate()
-                            .map(|(k, &pi)| (p.pages[pi].page_id.clone(), k as u16 + 1))
-                            .collect();
-                        (b.booklet_id.as_str(), (b.serial, pages))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // (canonical rank), creates the new booklets and re-attaches only the pages that moved. The
+        // store says which are new: an older build may have left it booklets of a run that stopped.
+        let stored = (self.project.reader().booklet_pages(&exam)).map_err(store_err)?;
         if prior.is_some() {
             let kept: Vec<(String, u32)> = session
                 .booklets
                 .iter()
-                .filter(|b| before.contains_key(b.booklet_id.as_str()))
+                .filter(|b| stored.contains_key(&b.booklet_id))
                 .map(|b| (b.booklet_id.clone(), b.serial))
                 .collect();
             let top = session.booklets.iter().map(|b| b.serial).max().unwrap_or(0);
@@ -698,7 +694,7 @@ impl StoreWriter {
             self.project
                 .bulk(|tx| {
                     for b in chunk {
-                        let known = before.get(b.booklet_id.as_str());
+                        let known = stored.get(&b.booklet_id);
                         if known.is_none() {
                             tx.create_booklet(
                                 &BookletRecord {
@@ -715,7 +711,7 @@ impl StoreWriter {
                         for (k, &p) in b.pages.iter().enumerate() {
                             let page_id = &session.pages[p].page_id;
                             let page_no = k as u16 + 1;
-                            if known.is_some_and(|(_, pages)| {
+                            if known.is_some_and(|pages| {
                                 pages.iter().any(|(id, n)| id == page_id && *n == page_no)
                             }) {
                                 continue;
@@ -1039,7 +1035,11 @@ impl StoreWriter {
                 .collect();
             self.resolve(&carried, &Reason::code("RERUN_ACCEPTED"), "carried_over")?;
         }
-        self.checkpoint()?;
+        // A run that grades the exam again is checkpointed by its caller once the exam is saved
+        // with it, so that a checkpoint that cannot be kept leaves the exam as the run saved it.
+        if prior.is_none() {
+            self.checkpoint()?;
+        }
         Ok(())
     }
 
@@ -1082,7 +1082,6 @@ impl StoreWriter {
         index_sha384: &str,
         secret_sha384: Option<&str>,
     ) -> Result<i64, AppError> {
-        let exam = self.exam.to_string();
         let mut payload = json!({
             "session_sha384": session_sha384,
             "pages_sha384": pages_sha384,
@@ -1091,18 +1090,51 @@ impl StoreWriter {
         if let Some(s) = secret_sha384 {
             payload["secret_sha384"] = json!(s);
         }
+        self.own_event(SNAPSHOT_EVENT, payload)
+    }
+
+    /// An event of the program's own, nobody's decision (decision lane). Returns its position.
+    pub(crate) fn own_event(
+        &mut self,
+        ty: &str,
+        payload: serde_json::Value,
+    ) -> Result<i64, AppError> {
+        let exam = self.exam.to_string();
         self.project
             .decision(|tx| {
-                tx.append_event(&NewEvent::new(
-                    SNAPSHOT_EVENT,
-                    "exam",
-                    &exam,
-                    Actor::system(),
-                    payload,
-                ))
-                .map(|e| e.seq)
+                tx.append_event(&NewEvent::new(ty, "exam", &exam, Actor::system(), payload))
+                    .map(|e| e.seq)
             })
             .map_err(store_err)
+    }
+
+    /// The project, for what an action or a run over an earlier one writes: one transaction
+    /// with the saved state of the exam that records it, which [`Self::keep`] commits. A program
+    /// that ends before that leaves the exam as it was last saved.
+    fn held(&mut self) -> Result<&mut Project, AppError> {
+        if !self.project.in_group() {
+            self.project.begin_group().map_err(store_err)?;
+        }
+        Ok(&mut self.project)
+    }
+
+    /// True while something is written that is not kept yet.
+    pub fn unkept(&self) -> bool {
+        self.project.in_group()
+    }
+
+    /// True once a write since the exam was last saved was refused: all of them are lost, and
+    /// every later one is refused, until the exam is opened again.
+    pub fn lost(&self) -> bool {
+        self.project.in_group() && self.project.conn().is_autocommit()
+    }
+
+    /// Keeps what was written since the exam was last saved.
+    pub fn keep(&mut self) -> Result<(), AppError> {
+        if self.project.in_group() {
+            self.project.commit_group().map_err(store_err)?;
+        }
+        Ok(())
     }
 
     /// The reader of the open project (consistency checks).
@@ -1134,7 +1166,7 @@ impl StoreWriter {
             actor: self.actor.clone(),
             resolves: resolves.to_vec(),
         };
-        self.project
+        self.held()?
             .decision(|tx| tx.record_review_action(&a).map(|_| ()))
             .map_err(store_err)
     }
@@ -1150,7 +1182,7 @@ impl StoreWriter {
             return Ok(());
         }
         let me = self.actor.clone();
-        self.project
+        self.held()?
             .decision(|tx| tx.resolve_exceptions(ids, &me, reason.clone(), decision))
             .map_err(store_err)
     }
@@ -1161,7 +1193,7 @@ impl StoreWriter {
             return Ok(());
         }
         let me = self.actor.clone();
-        self.project
+        self.held()?
             .decision(|tx| tx.reopen_exceptions(ids, &me, Reason::code("CLERICAL_CORRECTION")))
             .map_err(store_err)
     }
@@ -1175,7 +1207,7 @@ impl StoreWriter {
     ) -> Result<(), AppError> {
         let me = self.actor.clone();
         let run = self.identity_run.clone();
-        self.project
+        self.held()?
             .decision(|tx| {
                 tx.put_identity_decision(
                     &IdentityDecisionRecord {
@@ -1209,7 +1241,7 @@ impl StoreWriter {
         let me = self.actor.clone();
         let text = note.trim().to_string();
         let r = self
-            .project
+            .held()?
             .decision(|tx| tx.put_note(&text, &me))
             .map_err(store_err)?;
         Ok(Reason::with_note(code, &r))
@@ -1227,7 +1259,7 @@ impl StoreWriter {
     ) -> Result<(), AppError> {
         let me = self.actor.clone();
         let run = self.identity_run.clone();
-        self.project
+        self.held()?
             .decision(|tx| {
                 tx.put_identity_decision(
                     &IdentityDecisionRecord {
@@ -1264,7 +1296,7 @@ impl StoreWriter {
         reason: &Reason,
     ) -> Result<(), AppError> {
         let me = self.actor.clone();
-        self.project
+        self.held()?
             .decision(|tx| {
                 tx.append_event(
                     &NewEvent::new(ty, entity, id, me.clone(), payload).with_reason(reason.clone()),
@@ -1279,13 +1311,19 @@ impl StoreWriter {
     pub fn put_scoring_setup(&mut self, s: &Scoring) -> Result<(), AppError> {
         let me = self.actor.clone();
         let exam = self.exam;
-        self.project
+        self.held()?
             .decision(|tx| {
                 tx.put_form_map(&exam, &s.forms, None, "en", &me)?;
                 tx.put_policy_version(&exam, &s.policy, &me)?;
                 Ok(())
             })
             .map_err(store_err)
+    }
+
+    /// The number after the exam's last published key version (1: none is published).
+    pub fn next_key_version(&self) -> Result<u32, AppError> {
+        let published = self.reader().key_versions(&self.exam).map_err(store_err)?;
+        Ok(published.iter().max().map_or(1, |top| top + 1))
     }
 
     /// Publishes a key version (`KeyVersionPublished`, payload hash only, §19.3).
@@ -1296,7 +1334,7 @@ impl StoreWriter {
     ) -> Result<(), AppError> {
         let me = self.actor.clone();
         let exam = self.exam;
-        self.project
+        self.held()?
             .decision(|tx| {
                 tx.put_key_version(&exam, key, &me, Some(reason.clone()))
                     .map(|_| ())
@@ -1314,7 +1352,7 @@ impl StoreWriter {
     ) -> Result<(), AppError> {
         let me = self.actor.clone();
         let exam = self.exam;
-        self.project
+        self.held()?
             .decision(|tx| {
                 tx.put_key_version_from(&exam, key, &me, reason.cloned(), Some(provenance))
                     .map(|_| ())
@@ -1325,7 +1363,7 @@ impl StoreWriter {
     /// Stores an outcome mapping set (§11.2), as a graded exam with a key does.
     pub fn put_mapping_set(&mut self, m: &omr_outcomes::MappingSet) -> Result<(), AppError> {
         let me = self.actor.clone();
-        self.project
+        self.held()?
             .decision(|tx| tx.put_mapping_set(m, &me).map(|_| ()))
             .map_err(store_err)
     }
@@ -1339,7 +1377,7 @@ impl StoreWriter {
         payload: serde_json::Value,
     ) -> Result<(), AppError> {
         let me = self.actor.clone();
-        self.project
+        self.held()?
             .decision(|tx| {
                 tx.append_event(&NewEvent::new(ty, entity, id, me.clone(), payload))
                     .map(|_| ())
@@ -1351,7 +1389,7 @@ impl StoreWriter {
     pub fn put_score_run(&mut self, run: &omr_scoring::ScoreRun) -> Result<(), AppError> {
         let me = self.actor.clone();
         let exam = self.exam;
-        self.project
+        self.held()?
             .decision(|tx| tx.put_score_run(&exam, run, &me).map(|_| ()))
             .map_err(store_err)
     }
@@ -1383,7 +1421,7 @@ impl StoreWriter {
         if exists {
             return Ok(());
         }
-        self.project
+        self.held()?
             .decision(|tx| tx.record_export(&rec, &me).map(|_| ()))
             .map_err(store_err)
     }
@@ -1468,5 +1506,33 @@ impl PipeCap011 for Exception {
         Exception::must("CAP-011", omr_model::Severity::Info, omr_model::Scope::Page)
             .with_target(self.target)
             .with_detail(self.detail)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A project a newer version saved is refused with what to do (R10): nothing was changed,
+    /// and the newer version opens it.
+    #[test]
+    fn a_newer_versions_project_says_what_to_do() {
+        let e = store_error(omr_store::StoreError::SchemaTooNew {
+            found: 99,
+            supported: 4,
+        });
+        let AppError::Store(m) = e else {
+            panic!("{e}");
+        };
+        assert!(m.starts_with("SYS-016 "), "{m}");
+        assert!(m.contains("saved by a newer version of Mizan"), "{m}");
+        assert!(
+            m.ends_with(
+                "; nothing was changed: open it with that newer version, or update Mizan on this \
+                 computer"
+            ),
+            "{m}"
+        );
+        assert!(!m.contains("read-only"), "{m}");
     }
 }

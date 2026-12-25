@@ -1,12 +1,15 @@
 //! Review findings turned into regression tests (synthetic sheets only, no real data): a
 //! rescanned sheet (same verified serial, different bytes), forms declared in another order
-//! than printed, a sheet of an older template revision, a blank booklet, and review-state and
-//! key-editing invariants.
+//! than printed, a sheet of an older template revision, a blank booklet, one blank on two pages, a
+//! page scanned at too low a resolution, and review-state and key-editing invariants.
+
+mod common;
 
 use omr_app::model::PageStatus;
+use omr_app::store::REALIGNED_EVENT;
 use omr_app::{
     Action, Decision, ExamDefinition, ExamProject, FormKey, GradeOptions, IdSchemeChoice, ItemKind,
-    KeySource, RosterStudent, TemplateChoice,
+    ItemState, KeySource, RosterStudent, TemplateChoice,
 };
 use omr_forms::{ExamKey, Template, TemplateSpec};
 use omr_model::{CancelMode, ExamId, TemplateRevision};
@@ -56,7 +59,18 @@ fn corpus(
     revision: u16,
     blank: bool,
 ) -> (PathBuf, BTreeMap<u32, PageTruth>) {
-    let t = Template::build(spec(revision)).unwrap();
+    corpus_of(spec(revision), dir, sheets, seed, blank)
+}
+
+/// The same, on the sheets of `spec`.
+fn corpus_of(
+    spec: TemplateSpec,
+    dir: &Path,
+    sheets: u32,
+    seed: u64,
+    blank: bool,
+) -> (PathBuf, BTreeMap<u32, PageTruth>) {
+    let t = Template::build(spec).unwrap();
     let mut cfg = CorpusConfig::standard(sheets, seed);
     cfg.roster = roster_ids();
     cfg.threads = 2;
@@ -119,6 +133,7 @@ fn definition(forms: &[&str]) -> ExamDefinition {
 }
 
 fn grade(def: &ExamDefinition, inputs: &[PathBuf], out: &Path) -> ExamProject {
+    common::private_key_dir();
     let opts = GradeOptions {
         threads: 2,
         project_dir: Some(out.join("project.omrproj")),
@@ -294,6 +309,9 @@ fn a_blank_booklet_is_never_scored_zero_before_review() {
         omr_scoring::AssessmentStatus::Provisional,
         "an open MRK-015 holds the booklet's score"
     );
+    // what acknowledging it does, as Review says it before the click
+    let notice = p.review_item_vm(blank[0]).unwrap().notice.unwrap();
+    assert_eq!(notice.consequence, "The booklet is scored as marked");
     p.apply(
         blank[0],
         Action::Resolve {
@@ -306,6 +324,129 @@ fn a_blank_booklet_is_never_scored_zero_before_review() {
     assert_eq!(status(&p, bi), omr_scoring::AssessmentStatus::Scored);
     p.undo().unwrap();
     assert_eq!(status(&p, bi), omr_scoring::AssessmentStatus::Provisional);
+}
+
+/// A booklet blank on both its pages is one notice: acknowledged, the exam opens again with nothing
+/// to take back, the decision can be undone, and scans can be added. It was a notice a page, on the
+/// same stored rows: opening the exam reopened them, undo was refused for good, and so were later
+/// scans.
+#[test]
+fn a_booklet_blank_on_both_pages_is_one_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut two_pages = spec(1);
+    two_pages.questions = 150;
+    let (images, _) = corpus_of(two_pages.clone(), &dir.path().join("corpus"), 2, 21, true);
+    let files = files_of(&images);
+    let (first, late) = files.split_at(2);
+    let mut def = definition(&["A", "B"]);
+    def.questions = two_pages.questions;
+    def.template = TemplateChoice::Generated(Box::new(two_pages));
+    def.key = KeySource::None;
+    def.exam_id = def.derived_exam_id();
+    let out = dir.path().join("out");
+    let mut p = grade(&def, first, &out);
+    assert_eq!(p.session.booklets[0].pages.len(), 2);
+    let blank = p.session.booklets[0].booklet_id.clone();
+    // The notices of the first sheet, and of the sheets added later.
+    let notices = |p: &ExamProject| -> [Vec<(u64, ItemState)>; 2] {
+        let of = |first: bool| {
+            let items = p.session.review.items.iter();
+            items
+                .filter(|i| i.code == "MRK-015")
+                .filter(|i| (p.session.booklets[i.booklet.unwrap()].booklet_id == blank) == first)
+                .map(|i| (i.id, i.state))
+                .collect()
+        };
+        [of(true), of(false)]
+    };
+    let [(id, ItemState::Open)] = notices(&p)[0][..] else {
+        panic!("one notice, not {:?}", notices(&p));
+    };
+    let acknowledge = |p: &mut ExamProject| {
+        let decision = Decision::Acknowledge;
+        let (accepted_suggestion, note) = (true, String::new());
+        p.apply(
+            id,
+            Action::Resolve {
+                decision,
+                accepted_suggestion,
+                note,
+            },
+        )
+        .unwrap();
+    };
+    acknowledge(&mut p);
+    p.close().unwrap();
+    let mut p = ExamProject::open(&out.join("project.omrproj"), "principal:test").unwrap();
+    let log = p.store().unwrap().events().unwrap();
+    assert!(
+        log.iter().all(|e| e.event_type != REALIGNED_EVENT),
+        "nothing to take back"
+    );
+    p.undo().unwrap();
+    acknowledge(&mut p);
+    p.add_scans(late, &common::options(&out, 2), &|_| {})
+        .unwrap();
+    let states = notices(&p).map(|n| n.into_iter().map(|(_, s)| s).collect::<Vec<_>>());
+    assert_eq!(states, [[ItemState::Resolved], [ItemState::Open]]);
+}
+
+/// §8.9 CAP-002: a page scanned at too low a resolution gives the scanner settings that read
+/// well, where it is refused (below 100 dpi, held in Review) and where it is read with a warning
+/// (up to 150 dpi).
+#[test]
+fn a_page_scanned_at_too_low_a_resolution_gives_the_scanner_settings() {
+    const SETTINGS: &str = "200 to 300 dpi in greyscale, or 600 dpi in black and white";
+    let dir = tempfile::tempdir().unwrap();
+    let (images, _) = corpus(&dir.path().join("corpus"), 2, 18, 1, false);
+    let files = files_of(&images);
+    // The corpus is drawn at 200 dpi: its two sheets again, at 75 dpi and at 125 dpi.
+    let low = dir.path().join("low");
+    for (file, num, name) in [
+        (&files[0], 3, "sheet-75dpi.png"),
+        (&files[1], 5, "sheet-125dpi.png"),
+    ] {
+        let img = image::open(file).unwrap().into_luma8();
+        let (w, h) = (img.width() as usize, img.height() as usize);
+        let gray = omr_imaging::GrayImage::from_raw(w, h, img.into_raw()).unwrap();
+        common::write(&low, name, &common::png(&common::rescale(&gray, num, 8)));
+    }
+    let p = grade(&definition(&["A", "B"]), &[low], &dir.path().join("out"));
+    let s = &p.session;
+    let page = |name: &str| {
+        s.pages
+            .iter()
+            .find(|pg| s.sources[pg.source].name == name)
+            .unwrap_or_else(|| panic!("no page from {name}"))
+    };
+    // Below 100 dpi the page is not graded: Review holds it and says how to scan it again.
+    assert_eq!(page("sheet-75dpi.png").status, PageStatus::Refused);
+    let held: Vec<_> = p
+        .queue(None)
+        .into_iter()
+        .filter(|i| i.code == "CAP-002")
+        .collect();
+    assert_eq!(held.len(), 1);
+    let shown = &held[0].detail;
+    assert!(shown.starts_with("sheet-75dpi.png page 1: "), "{shown}");
+    assert!(
+        shown.ends_with(&format!("; rescan it at {SETTINGS}")),
+        "{shown}"
+    );
+    assert!(!shown.contains("200–300"), "{shown}");
+    // Up to 150 dpi the page is read, with a warning that gives the same settings.
+    let warned = page("sheet-125dpi.png")
+        .read
+        .as_ref()
+        .and_then(|r| r.exceptions.iter().find(|e| e.code == "CAP-002"))
+        .expect("a CAP-002 warning");
+    assert_eq!(warned.severity, omr_model::Severity::Warn);
+    assert!(
+        warned.detail.ends_with(&format!("; scan at {SETTINGS}")),
+        "{}",
+        warned.detail
+    );
+    assert!(!warned.detail.contains("200–300"), "{}", warned.detail);
 }
 
 #[test]

@@ -63,11 +63,13 @@ fn survey_exits_2_while_a_question_is_open_and_0_once_answered() {
         "{out}"
     );
     assert!(out.contains("--answer provisional-key"), "{out}");
+    // what to do before grading, in words: no refused exam definition
+    let e = stderr(&o);
     assert!(
-        stderr(&o).contains("1 question(s) to answer"),
-        "{}",
-        stderr(&o)
+        e.contains("omr: 1 question to answer before grading (see above)"),
+        "{e}"
     );
+    assert!(!e.contains("exam definition"), "{e}");
     // The same as JSON: the survey's counts and the proposal's question with its answers.
     let o = omr(&["survey", s, "--workspace", ws, "--quiet", "--json"]);
     assert_eq!(o.status.code(), Some(2));
@@ -177,4 +179,23 @@ fn survey_exits_2_while_a_question_is_open_and_0_once_answered() {
     let o = omr(&["survey", s, "--answer", "hold", "--quiet"]);
     assert_eq!(o.status.code(), Some(2));
     assert!(stderr(&o).contains("--answer hold"), "{}", stderr(&o));
+}
+
+/// Without `--quiet` the survey says how far it is through the pages, and nothing of the steps
+/// that save a graded exam: it writes nothing.
+#[test]
+fn survey_says_how_far_it_is_through_the_pages_and_nothing_of_saving() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = stack(dir.path());
+    let o = omr(&[
+        "survey",
+        scans.to_str().unwrap(),
+        "--workspace",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}{}", stdout(&o), stderr(&o));
+    let e = stderr(&o);
+    assert!(e.contains("surveying 6 page(s) on "), "{e}");
+    assert!(e.lines().any(|l| l == "  6/6 pages (100 %)"), "{e}");
+    assert!(!e.contains("saving"), "{e}");
 }

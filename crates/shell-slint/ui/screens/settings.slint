@@ -4,13 +4,14 @@
 
 import {
     Theme, Tone, Card, TopBar, StatusBar, StatusPill, Tag, Keycap, GirihDivider, SecondaryButton,
-    GhostButton,
+    GhostButton, IconButton, FloatingSurface,
 } from "../theme.slint";
-import { App, Shortcuts, ExamsVM } from "../state.slint";
+import { App, Shortcuts } from "../state.slint";
 import {
     ThemeToggle, Centered, StatusText, Switch, Segment, SegmentGroup, SectionLabel, KVLine, MessageText,
-    TextField,
+    TextField, Icons, ScrollFade,
 } from "../widgets.slint";
+import { AboutSlint, ScrollView } from "std-widgets.slint";
 
 component KeyLine inherits HorizontalLayout {
     in property <string> keys;
@@ -18,9 +19,9 @@ component KeyLine inherits HorizontalLayout {
     in property <string> note;
     in property <bool> narrow;
     spacing: Theme.space-md;
-    height: 26px;
+    height: 25px;
     Text {
-        width: root.narrow ? 236px : 300px;
+        width: root.narrow ? 200px : 294px;
         text: root.action;
         font-size: Theme.text-sm;
         color: Theme.ink;
@@ -28,11 +29,19 @@ component KeyLine inherits HorizontalLayout {
         overflow: elide;
     }
     HorizontalLayout {
-        width: root.narrow ? 140px : 170px;
+        width: 176px;
         alignment: start;
         Centered {
-            Keycap {
-                text: root.keys;
+            // a keycap is hidden from assistive technology (on a control, the control says the
+            // key): here, where no control does, the line says it where it is drawn
+            Rectangle {
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.keys;
+                width: cap.width;
+                height: cap.height;
+                cap := Keycap {
+                    text: root.keys;
+                }
             }
         }
     }
@@ -47,10 +56,124 @@ component KeyLine inherits HorizontalLayout {
     }
 }
 
+// About Mizan (Settings' top bar): the version, the toolkit's badge, the typeface's licence and
+// the folder of Mizan's own data. It floats over the cards and opens with the keyboard on its
+// close button; Escape closes it from anywhere inside it.
+component AboutCard inherits FloatingSurface {
+    callback closed();
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: "About Mizan";
+    init => {
+        close.focus();
+    }
+    // the file manager's button (made with App.can-reveal) has the keyboard (reset when made)
+    property <bool> reveal-focused;
+    // An overlay: a press on its background must not reach the screen underneath. A click on it
+    // gives the card the keyboard back (for Escape) unless its file manager's button has it.
+    TouchArea {
+        clicked => {
+            if (!root.reveal-focused) {
+                close.focus();
+            }
+        }
+        scroll-event(event) => {
+            return accept;
+        }
+    }
+    FocusScope {
+        // the buttons inside keep the keyboard when the card's background is clicked
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.closed();
+                return accept;
+            }
+            return reject;
+        }
+        VerticalLayout {
+            padding: Theme.space-lg;
+            spacing: Theme.space-md;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                Text {
+                    text: "About Mizan";
+                    font-size: Theme.text-lg;
+                    font-weight: Theme.weight-semibold;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+                close := IconButton {
+                    icon: Icons.close;
+                    label: "Close About Mizan (Esc)";
+                    clicked => {
+                        root.closed();
+                    }
+                }
+            }
+            KVLine {
+                label: "Version";
+                value: App.build;
+                mono: true;
+            }
+            // the toolkit's own badge, which its licence asks for here; a click on it opens the
+            // toolkit's web site
+            AboutSlint {
+                // it asks for all the height there is; the card gives it what it needs
+                preferred-height: self.min-height;
+            }
+            Text {
+                text: "Typeface: IBM Plex, under the SIL Open Font License.";
+                font-size: Theme.text-xs;
+                color: Theme.ink-2;
+                wrap: word-wrap;
+            }
+            KVLine {
+                label: "Mizan's own data";
+                value: App.data-folder;
+                path: true;
+            }
+            // the folder in the file manager (the desktop app only); the button's name says whose
+            // folder it shows, apart from the exams folder's button
+            if App.can-reveal: HorizontalLayout {
+                alignment: end;
+                GhostButton {
+                    init => {
+                        root.reveal-focused = false;
+                    }
+                    changed has-focus => {
+                        root.reveal-focused = self.has-focus;
+                    }
+                    text: App.reveal-label;
+                    accessible-label: App.reveal-label + " (Mizan's own data)";
+                    clicked => {
+                        App.reveal("data");
+                    }
+                }
+            }
+            Text {
+                text: "Holds your settings and this computer's signing key.";
+                font-size: Theme.text-xs;
+                color: Theme.ink-2;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
 export component SettingsScreen inherits VerticalLayout {
     in property <length> win-w: 1440px;
     in property <length> win-h: 900px;
     property <bool> narrow: root.win-w < 1400px;
+    // About Mizan… shows its card; however the card closes, the keyboard goes back to the button
+    property <bool> about-open;
+    changed about-open => {
+        if (!self.about-open) {
+            about-button.focus();
+        }
+    }
     TopBar {
         Text {
             text: "Settings";
@@ -59,11 +182,48 @@ export component SettingsScreen inherits VerticalLayout {
             color: Theme.ink;
             vertical-alignment: center;
         }
-        Centered {
-            ThemeToggle { }
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            Centered {
+                about-button := GhostButton {
+                    text: "About Mizan…";
+                    clicked => {
+                        root.about-open = !root.about-open;
+                    }
+                }
+            }
+            Centered {
+                ThemeToggle { }
+            }
         }
     }
-    HorizontalLayout {
+    // the cards, and the About Mizan card floating over them: the clip keeps its shadow off the
+    // top bar and the status bar
+    Rectangle {
+        vertical-stretch: 1;
+        clip: true;
+        // The cards fill the room the window leaves them. Where it leaves less than the least
+        // they need (the smallest window with a run's notice), they take that least and scroll,
+        // so the status bar stays in the window and nothing closes up over a text.
+        body := ScrollView {
+            width: 100%;
+            height: 100%;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, cards.min-height);
+            // The cards may have scrolled a control away: as the keyboard reaches it, the
+            // control's own reveal brings it into view at once (stopping the toolkit's glide
+            // there), and this moves the cards the least that shows it with its focus ring and
+            // clear of the fade, no farther than their end.
+            function show(top: length, height: length) {
+                let above = top - Theme.focus-width - Theme.focus-offset - self.absolute-position.y;
+                let below = top + height + Theme.space-lg - self.absolute-position.y - self.visible-height;
+                if (above < 0) {
+                    self.content-y = min(0px, self.content-y - above);
+                } else if (below > 0) {
+                    self.content-y = max(min(0px, self.visible-height - self.content-height), self.content-y - below);
+                }
+            }
+    cards := HorizontalLayout {
         vertical-stretch: 1;
         padding: Theme.space-xl;
         spacing: Theme.space-lg;
@@ -93,6 +253,12 @@ export component SettingsScreen inherits VerticalLayout {
                             clicked => {
                                 App.set-dark(false);
                             }
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    self.ensure-visible(ScrollBehavior.instant);
+                                    body.show(self.absolute-position.y, self.height);
+                                }
+                            }
                         }
                         Segment {
                             text: "Dark";
@@ -101,15 +267,27 @@ export component SettingsScreen inherits VerticalLayout {
                             clicked => {
                                 App.set-dark(true);
                             }
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    self.ensure-visible(ScrollBehavior.instant);
+                                    body.show(self.absolute-position.y, self.height);
+                                }
+                            }
                         }
                     }
                 }
                 Switch {
                     label: "Reduce motion";
-                    description: "Every transition runs in 0 ms; also follows the OS preference";
+                    description: "Mizan's buttons, switches, bars and cards change at once";
                     checked: Theme.reduce-motion;
                     toggled(v) => {
                         App.set-reduce-motion(v);
+                    }
+                    changed has-focus => {
+                        if (self.has-focus) {
+                            self.ensure-visible(ScrollBehavior.instant);
+                            body.show(self.absolute-position.y, self.height);
+                        }
                     }
                 }
             }
@@ -130,6 +308,12 @@ export component SettingsScreen inherits VerticalLayout {
                             accepted(v) => {
                                 App.set-operator(v);
                             }
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    self.ensure-visible(ScrollBehavior.instant);
+                                    body.show(self.absolute-position.y, self.height);
+                                }
+                            }
                         }
                         Centered {
                             SecondaryButton {
@@ -137,6 +321,12 @@ export component SettingsScreen inherits VerticalLayout {
                                 accessible-label: "Save your name";
                                 clicked => {
                                     App.set-operator(App.operator-name);
+                                }
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                        body.show(self.absolute-position.y, self.height);
+                                    }
                                 }
                             }
                         }
@@ -156,6 +346,12 @@ export component SettingsScreen inherits VerticalLayout {
                     toggled(v) => {
                         App.set-single-key(v);
                     }
+                    changed has-focus => {
+                        if (self.has-focus) {
+                            self.ensure-visible(ScrollBehavior.instant);
+                            body.show(self.absolute-position.y, self.height);
+                        }
+                    }
                 }
                 Switch {
                     label: "Show blank-bubble overlays";
@@ -164,6 +360,12 @@ export component SettingsScreen inherits VerticalLayout {
                     toggled(v) => {
                         App.set-show-all-default(v);
                     }
+                    changed has-focus => {
+                        if (self.has-focus) {
+                            self.ensure-visible(ScrollBehavior.instant);
+                            body.show(self.absolute-position.y, self.height);
+                        }
+                    }
                 }
 
             }
@@ -171,14 +373,14 @@ export component SettingsScreen inherits VerticalLayout {
                 title: "About";
                 vertical-stretch: 1;
                 KVLine {
-                    label: "Engine";
-                    value: App.engine;
+                    label: "Version";
+                    value: App.build;
                     mono: true;
                 }
                 KVLine {
                     label: "Exams folder";
-                    value: App.workspace;
-                    wrap-value: true;
+                    value: App.workspace-path != "" ? App.workspace-path : App.workspace;
+                    path: true;
                 }
                 // another folder, or this one in the file manager (the desktop app only)
                 if App.has-workspace && (App.can-browse || App.can-reveal): HorizontalLayout {
@@ -190,6 +392,12 @@ export component SettingsScreen inherits VerticalLayout {
                         clicked => {
                             App.open-workspace();
                         }
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                self.ensure-visible(ScrollBehavior.instant);
+                                body.show(self.absolute-position.y, self.height);
+                            }
+                        }
                     }
                     if App.can-reveal: GhostButton {
                         text: App.reveal-label;
@@ -197,15 +405,21 @@ export component SettingsScreen inherits VerticalLayout {
                         clicked => {
                             App.reveal("workspace");
                         }
+                        changed has-focus => {
+                            if (self.has-focus) {
+                                self.ensure-visible(ScrollBehavior.instant);
+                                body.show(self.absolute-position.y, self.height);
+                            }
+                        }
                     }
                 }
+                // takes the height left over: a filler of its own would add a gap, and at
+                // 1280x800 a scroll bar
                 Text {
                     text: App.data-note;
                     font-size: Theme.text-xs;
                     color: Theme.ink-2;
                     wrap: word-wrap;
-                }
-                Rectangle {
                     vertical-stretch: 1;
                 }
             }
@@ -223,39 +437,59 @@ export component SettingsScreen inherits VerticalLayout {
                     toggled(v) => {
                         App.set-auto-export(v);
                     }
+                    changed has-focus => {
+                        if (self.has-focus) {
+                            self.ensure-visible(ScrollBehavior.instant);
+                            body.show(self.absolute-position.y, self.height);
+                        }
+                    }
                 }
             }
             Card {
                 vertical-stretch: 1;
                 title: "Review keymap";
                 subtitle: "Bound to physical key positions: under the Arabic (101) layout the A key still selects A; typed Arabic answer letters in abjad order and Arabic-Indic digits work too";
-                // the map's own rhythm: tighter below 880 px so all rows fit an 800 px window
-                // beside the Grading card. The card's whole content counts toward its height
-                // (the title block included), so there is no filler after the rows: the card
-                // keeps the slack below them itself, and the filler's spacing would cost the
-                // 800 px window 12 px.
+                // the map's own rhythm: the rows stand 10 px apart where the window has room and
+                // close up as far as it needs, to 1 px apart, so they fit beside the Grading card
+                // and the status bar stays in the window. The card's whole content counts toward
+                // its height (the title block included), so there is no filler after the rows:
+                // the card keeps the slack below them itself, and the filler's spacing would cost
+                // the 800 px window 12 px.
                 VerticalLayout {
-                    spacing: root.win-h < 880px ? 1px : 10px;
-                    KeyLine { narrow: root.narrow; action: "Set answer"; keys: "A–E · 1–5"; note: "A=أ or ش · B=ب or لا · C=ج or ؤ · D=د or ي · E=هـ or ث"; }
-                    KeyLine { narrow: root.narrow; action: "Accept suggestion / commit"; keys: "Enter"; note: "Commits the chosen value when one is chosen"; }
-                    KeyLine { narrow: root.narrow; action: "Apply to group"; keys: Shortcuts.shift-enter; note: "Only when the group may be confirmed at once"; }
-                    KeyLine { narrow: root.narrow; action: "Next / previous"; keys: "↓ ↑ · J K"; note: "J and K only when no option uses them"; }
-                    KeyLine { narrow: root.narrow; action: "Blank"; keys: "Backspace"; note: ""; }
-                    KeyLine { narrow: root.narrow; action: "Multiple marks"; keys: Shortcuts.ctrl-m; note: "Invalid response"; }
-                    KeyLine { narrow: root.narrow; action: "Unreadable"; keys: Shortcuts.ctrl-u; note: "Rescan needed; never Blank"; }
-                    KeyLine { narrow: root.narrow; action: "Defer · Escalate · Rescan list"; keys: Shortcuts.ctrl-d + " · E · R"; note: ""; }
-                    KeyLine { narrow: root.narrow; action: "Undo"; keys: Shortcuts.ctrl-z; note: "Compensating event; the log is never rewritten"; }
-                    KeyLine { narrow: root.narrow; action: "Overlay · Original"; keys: "Space · F2"; note: ""; }
-                    KeyLine { narrow: root.narrow; action: "Roster search · Code help"; keys: "/ · F1"; note: ""; }
-                    KeyLine { narrow: root.narrow; action: "Identity: candidate · N · D"; keys: "1–3 · N · D"; note: "Not on roster · duplicate"; }
-                    KeyLine { narrow: root.narrow; action: "Screens"; keys: Shortcuts.ctrl-1 + " … " + Shortcuts.ctrl-6; note: "Exams … Outcomes; " + Shortcuts.ctrl-comma + " opens Settings"; }
-                    KeyLine { narrow: root.narrow; action: "Exams: search · new exam"; keys: Shortcuts.ctrl-k + " · N"; note: "↑ ↓ move table rows, Enter opens the drawer"; }
-                    // another exams folder and this one read again: not the demo's
-                    if ExamsVM.can-open-workspace: KeyLine { narrow: root.narrow; action: "Exams: open folder · refresh"; keys: Shortcuts.ctrl-o + " · F5"; note: "Another exams folder · exams graded meanwhile"; }
-                    // the demo's capture agent and previews only: a real session has neither
-                    if App.demo: KeyLine { narrow: root.narrow; action: "Scan: pause · rescan list"; keys: Shortcuts.ctrl-space + " · R"; note: ""; }
-                    if App.demo: KeyLine { narrow: root.narrow; action: "Results: what-if preview"; keys: Shortcuts.ctrl-p; note: ""; }
+                    // one KeyLine (25 px) per line of the keymap Rust gives (src/keymap.rs), so
+                    // the rows never stand more than 10 px apart
+                    property <int> rows: Shortcuts.keymap.length;
+                    alignment: space-between;
+                    spacing: 1px;
+                    vertical-stretch: 1;
+                    max-height: self.rows * 25px + (self.rows - 1) * 10px;
+                    for line in Shortcuts.keymap: KeyLine {
+                        narrow: root.narrow;
+                        action: line.action;
+                        keys: line.keys;
+                        note: line.note;
+                    }
                 }
+            }
+        }
+    }
+        }
+        // while the cards scroll, their last 16 px fade into the window behind them, so they never
+        // end in half a line; the body's bottom padding lets the lowest card scroll clear of the fade
+        ScrollFade {
+            visible: body.content-height > body.visible-height;
+            x: 0;
+            y: parent.height - self.height;
+            width: body.visible-width - Theme.scroll-lane;
+            surface: Theme.canvas;
+        }
+        if root.about-open: AboutCard {
+            x: (parent.width - self.width) / 2;
+            y: Theme.space-sm;
+            width: 440px;
+            height: self.preferred-height;
+            closed => {
+                root.about-open = false;
             }
         }
     }

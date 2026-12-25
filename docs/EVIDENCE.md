@@ -407,11 +407,11 @@ profile: the row is not timed):
   instructor's key sheets previewed, then confirmed: since the third round they join the exam
   as stored, audited key sheets, §3.1.2); flag stability in Results' item analysis; and a
   project whose snapshot was edited outside the app refused with SYS-011 and the remedy.
-- The 32 unit tests of the shell (key map, bindings, view-model formatting, flag stability)
+- The unit tests of the shell (key map, bindings, view-model formatting, flag stability)
   run in `scripts/check.sh`.
 - Since that run, the desktop workflow without the command line (G-3) is driven as a user
   drives it, with real pointer clicks and typed keys, by
-  `crates/shell-slint/tests/req_gui_workflow.rs` (47 tests, in `scripts/check.sh`, not in the
+  `crates/shell-slint/tests/req_gui_workflow.rs` (in `scripts/check.sh`, not in the
   acceptance run): file dialogs on every path field, another exams folder opened and read again,
   folders shown in the file manager, Settings kept between starts, the New-exam card (the scans
   checked, every value with its source, a question that blocks Grade exam until answered, the
@@ -423,22 +423,25 @@ profile: the row is not timed):
 
 **Screenshots** (synthetic data only, rendered headless by `omr-desktop --screenshot`):
 [`design/screens/`](design/screens/) (the demo data, marked DEMO DATA: exams, exams-new (an
-invented card), setup, scan, review, review-identity, review-blind, results, outcomes,
-settings; light, dark and 1280 × 800) and [`design/screens/real/`](design/screens/real/)
-(synthetic IAU exams graded through `omr-app`: the same screens plus review-scoring,
-review-override, results-export, scan-add, the New-exam card as it opens (exams-new), made from
-an exam's scans with the answer key asked (exams-new-ask) and from its scans, key, roster and
-CLO files with nothing asked (exams-new-ready), the completion notice of a grading run
-(scan-notice), an empty exams folder (exams-empty), the key-sheet screens setup-keysheet (the
-key summary to confirm, each row with its printed question number) and scan-keysheet, and the
-Remark screens), for example [the review screen](design/screens/real/review-light.png),
+invented card), setup, scan, review, review-identity, review-blind, results, outcomes, settings,
+the grades as a table (results-table), and Results and Outcomes with nothing to show yet
+(results-empty, outcomes-empty); light, dark and 1280 × 800) and
+[`design/screens/real/`](design/screens/real/) (synthetic IAU exams graded through `omr-app`:
+the same screens plus review-scoring, review-override, results-export, results-compare-bar,
+scan-add, the New-exam card as it opens (exams-new), made from an exam's scans with the answer
+key asked (exams-new-ask) and from its scans, key, roster and CLO files with nothing asked
+(exams-new-ready), the completion notice of a grading run (scan-notice), an empty exams folder
+(exams-empty), the key-sheet screens setup-keysheet (the key summary to confirm, each row with
+its printed question number) and scan-keysheet, and the Remark screens), for example
+[the review screen](design/screens/real/review-light.png),
 [results](design/screens/real/results-light.png),
 [New exam](design/screens/real/exams-new-ready-light.png) and
 [the completion notice](design/screens/real/scan-notice-light.png).
 
-**Result: pass.** **Caveats:** the app has never run in a real window; on Windows it has run only headless, in CI (§7): the
-tests use Slint's testing backend and the screenshots its software renderer, and the native
-file dialogs, the file manager and the startup message box have never been shown. GUI gap: no
+**Result: pass.** **Caveats:** the tests use Slint's testing backend and the screenshots its
+software renderer. In a real window the app has run only in automated walks (§7): nobody has
+worked in it by hand, and the native file dialogs, the file manager and the startup message box
+have never been shown. GUI gap: no
 keymap editor. (A roster can be given to a graded exam from Setup's step 4 Roster since G-3,
 §3.1.7; the CLO file can be replaced in Setup since §5.2.)
 
@@ -455,7 +458,7 @@ acceptance run.
 | C3 Mixed scans in one exam | A 600-dpi bitonal PDF, 300-dpi JPEGs and 200-dpi PNGs each get their own baseline and read as when graded alone | `c3_bitonal_pdf_gray_jpeg_and_png_in_one_exam_each_get_their_baseline` |
 | C4 A later batch (another section or day) | `omr add` regrades everything together; results byte-identical to grading all at once; earlier decisions carry over | `omr-app/tests/append_batch.rs`: `c4_appending_a_batch_equals_grading_everything_at_once`, `c4_review_decisions_taken_before_the_append_carry_over`; `omr-cli/tests/real_world.rs::omr_cli_real_world_cases` |
 | C5 Answer keys | The real key replaces an inferred one; a mis-key is corrected with an audited new key version; eight key-file layouts and encodings read the same; a malformed file names its line and the fix | `omr-app/tests/instructor_files.rs`: `c5_key_files_in_every_common_layout_read_the_same_key`, `c5_malformed_key_files_fail_with_the_line_and_what_to_change`; `omr-app/tests/project_actions.rs`: `c5_the_real_key_replaces_an_inferred_key_and_the_blocker_clears`, `c5_a_mis_keyed_answer_is_corrected_with_an_audited_regrade`; CLI test |
-| C6 Rosters | BOM, Arabic headers and names, title rows, Excel-damaged IDs repaired only when nothing was lost; duplicates refused naming the rows | `c6_roster_csv_with_bom_arabic_names_and_excel_damage`, `c6_duplicate_and_damaged_roster_ids_are_refused_with_the_fix`, `c6_lost_leading_zeros_restored_only_when_the_scheme_makes_it_unambiguous`, `c6_roster_xlsx_with_numeric_id_cells_and_arabic_names`; CLI test |
+| C6 Rosters | BOM, Arabic headers and names, title rows, Excel-damaged IDs repaired only when nothing was lost; duplicates refused naming the file's lines (a workbook's rows) | `c6_roster_csv_with_bom_arabic_names_and_excel_damage`, `c6_duplicate_and_damaged_roster_ids_are_refused_with_the_fix`, `c6_lost_leading_zeros_restored_only_when_the_scheme_makes_it_unambiguous`, `c6_roster_xlsx_with_numeric_id_cells_and_arabic_names`; CLI test |
 | C7 Overriding the software | A decision against the engine's proposal needs a reason code (and a note for OTHER); the reason is in the audit trail | `c7_overriding_the_engine_needs_a_canonical_reason`; CLI test |
 | C8 Blackboard upload | Grade-center CSV with username and score only, for final results only; never for an inferred key or a rosterless exam | `c8_blackboard_grade_center_upload_holds_only_what_it_needs`; CLI test |
 | C9 Absent, partial and odd sheets | An absent sheet is held (MRK-015), never scored 0; unanswered questions score as blank; stray marks outside the exam's rows are ignored; a row with every bubble filled is a multiple mark, never credited | `omr-app/tests/iau_sheets.rs::c9_absent_partial_stray_and_full_row_sheets` |
@@ -525,7 +528,7 @@ every gated real-data test was rerun in release on the fixed code (aggregates on
 | C4 | A student who bubbled the marker number and answered exactly like the key was taken as a second key sheet: nothing disagreed, so the student was silently not graded | Whenever a version is given by more than one key sheet and one was found in the stack, every one is named (file and page) in the hold, the key summary and its HTML, with the way to get a student graded (`--key-sheet FILE --key-sheet-marker none`) | `omr-app/tests/key_sheets.rs::a_marker_student_who_agrees_with_the_key_is_named_never_dropped_silently` |
 | C5 | The key summary's row crops showed the bubbles only, so a sheet read one row off looked right under its question | Each crop starts 2.3 pitches left of option A and shows the question number printed beside the row; the summary tells the instructor to check it against the Q column | `key_sheets.rs::a_key_summary_row_crop_shows_its_own_printed_question_number` |
 | C6 | The remedies of REG-003 and REG-004 lived in the desktop shell only; the CLI and review queue gave none | Every blocking registration code has its remedy in the core review queue: REG-003 rescan flat (a photo: the whole sheet, from straight above, evenly lit), REG-004 check the form is printed at 100 % and rescan, a row-check refusal rescan unfolded or decide from the paper sheet; never key answers from the refused page | `omr-app` `review::tests::every_blocking_registration_code_has_a_remedy` |
-| C7 | A key sheet read from the desktop or by `omr key read` and then used lost its provenance (the key version named no sheet); own-form key sheets were untested | `ExamProject::add_key_sheets` stores the original, holds the run and publishes a key version whose source is the key sheet with its SHA-384, from Setup's *Read key from answer sheet…*, the New exam form's *Key sheets* field and `omr key replace --from-key-sheets`; own forms read key sheets under the 9-digit scheme | `omr-app/tests/key_sheets_ownform.rs` (2 tests); `omr-cli/tests/key_sheets.rs::key_sheets_added_to_a_graded_exam_are_stored_held_and_confirmed`; `shell-slint/tests/req_a11_real.rs::req_a11_real_backend_new_exam_reads_the_named_key_sheets`, `…::req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup` |
+| C7 | A key sheet read from the desktop or by `omr key read` and then used lost its provenance (the key version named no sheet); own-form key sheets were untested | `ExamProject::add_key_sheets` stores the original, holds the run and publishes a key version whose source is the key sheet with its SHA-384, from Setup's *Read key from answer sheet…*, the New exam form's *Key sheets* field and `omr key replace --from-key-sheets`; own forms read key sheets under the 9-digit scheme | `omr-app/tests/key_sheets_ownform.rs`; `omr-cli/tests/key_sheets.rs::key_sheets_added_to_a_graded_exam_are_stored_held_and_confirmed`; `shell-slint/tests/req_a11_real.rs::req_a11_real_backend_new_exam_reads_the_named_key_sheets`, `…::req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup` |
 | C8 | Flag stability used Fisher-z CIs below N = 1,000 where §12.3 asks for the bootstrap; it was seeded from the run ID, so the same answers through two key histories gave different labels; a share of 51–52 % at 1,000 resamples was "confident" | Below N = 1,000 every item gets a percentile CI of r_ir from the same 1,000 resamples (`item_analysis.csv`: *r_ir bootstrap CI*); the seed is the SHA-384 of the scored content; a flag is confident only when its share's Monte Carlo 95 % interval lies above 50 % and the rule holds at both CI ends. The one confident CS 522 flag (51–52 %) is now low confidence | `omr-analytics/tests/stability.rs::stability_is_seeded_from_the_content_and_deterministic`, `…::the_bootstrap_gives_every_item_a_percentile_ci_of_r_ir`; `stability::tests::a_share_near_half_is_low_confidence_until_monte_carlo_noise_is_excluded`; `flag_stability.rs::the_same_content_through_two_key_histories_gives_identical_flags` |
 | C9 | Throughput had not been re-measured after the second round | Re-measured on the real PDFs against the acceptance-run binary, alternating on the same machine (§2.2, §2.3): pages per second within the machine's noise; a 30-sheet run 0.1–0.3 s slower than the acceptance-run code, well inside A3's 3 s | `omr bench` |
 | C10 (low) | SCO-027 printed the key's letter counts, exam-confidential, in warnings that reach the CLI and logs | The warning says what pattern was found (a run, a skewed distribution) and its p-value, never the counts; the counts appear only in the key summary for the instructor | `omr-scoring/tests/a8_oracles.rs` |
@@ -636,7 +639,7 @@ multi-page TIFF fix of §3.1 had already landed).
 
 | Finding | What was wrong | What happens now | Tests |
 |---|---|---|---|
-| SEC-01, CR-01 (critical) | Grades were rebuilt from `cache/session.json`, which nothing protected: editing it changed released grades and the Blackboard upload with exit 0 and no audit trace | Every save of the snapshot is bound to the audit chain (`SnapshotSaved`: SHA-384 of every part); on open it must match, and the decisions in it must equal the store's decision log, else the project is refused with SYS-011 and what to do. Eight tampering cases (edits, truncation, re-hashed rewrites, edited state tables) are all detected | `omr-app/tests/audit_integrity.rs` (8 tests); `omr-store/tests/decisions.rs::decision_tables_edited_behind_the_chain_are_refused_on_open` |
+| SEC-01, CR-01 (critical) | Grades were rebuilt from `cache/session.json`, which nothing protected: editing it changed released grades and the Blackboard upload with exit 0 and no audit trace | Every save of the snapshot is bound to the audit chain (`SnapshotSaved`: SHA-384 of every part); on open it must match, and the decisions in it must equal the store's decision log, else the project is refused with SYS-011 and what to do. Eight tampering cases (edits, truncation, re-hashed rewrites, edited state tables) are all detected | `omr-app/tests/audit_integrity.rs`; `omr-store/tests/decisions.rs::decision_tables_edited_behind_the_chain_are_refused_on_open` |
 | SEC-02 | No signed checkpoint: truncating or re-chaining the log went unnoticed; the export manifest was unsigned | Every change ends with a checkpoint signed by a per-device ECDSA P-384 key and kept outside the project; an older copy of the project is refused; `manifest.json` carries the signature | `an_older_copy_of_the_project_is_refused_against_the_device_checkpoint`, `the_export_manifest_is_signed_with_the_device_key` |
 | SEC-03 | A multi-page TIFF graded as its first page | **Not reproduced**: already fixed (§3.1); a 3-page LZW TIFF gives 3 booklets | `every_page_of_a_multi_page_tiff_is_graded_and_a_damaged_rest_is_cap001` |
 | SEC-04, SEC-06, CR-12 | Every `--example-spec` had the same exam ID, so another exam's sheets verified; the page-code key was written world-readable beside the print PDF and overwritten silently; a 9-digit ID grid was read under the 10-digit IAU scheme | A fresh exam ID per spec; the key goes owner-only to the private key folder, never overwritten without `--new-key`; a second project of the same exam is refused; the ID scheme follows the printed grid | `omr-cli/tests/cli.rs::own_form_first_use_with_default_flags` |
@@ -644,17 +647,17 @@ multi-page TIFF fix of §3.1 had already landed).
 | SEC-07 | Every file world-readable | Project folders 0700, files and exports 0600 | `the_package_and_every_export_are_private_to_the_user` |
 | SEC-08 | Reviewer notes kept in plain text in the snapshot, with an unsalted hash in the log | Notes are stored by salted reference in an erasable table; the log keeps only the reference | `reviewer_notes_are_salted_references_and_can_be_erased` |
 | SEC-09 | `review list --crops` wrote identity crops anywhere, unaudited; student numbers printed in full | Crops are an audited, owner-only export with a signed manifest; student numbers are masked to their last 3 digits unless `--reveal`, which is logged | `review_crops_are_an_audited_restricted_export`, `student_numbers_are_masked_outside_the_exports` |
-| SEC-10 | The snapshot was written without fsync; a damaged one panicked or gave no remedy | Staged, synced and renamed after its event; an interrupted save is completed on the next open; a damaged one is SYS-010 with what to do | `an_interrupted_save_is_completed_on_the_next_open`, `a_damaged_or_missing_snapshot_is_sys010_with_remediation_never_a_panic` |
+| SEC-10 | The snapshot was written without fsync; a damaged one panicked or gave no remedy | Staged, synced and renamed after its event; an interrupted save is completed by the next one or on the next open; a change that is not saved leaves the exam as it was (of a run, the store keeps only the intake of its scans); answers, students and review decisions an older build recorded and did not save are taken back on open, and the log says that the program did it, while anything else it recorded (a key version, a release or its end) stays in the log and is not in force; a damaged one is SYS-010 with what to do | `an_interrupted_save_is_completed_on_the_next_open`, `a_kept_save_is_put_in_place_before_the_next_one_writes`, `an_action_that_is_not_saved_leaves_the_exam_as_it_was`, `a_run_that_is_not_saved_leaves_the_exam_as_it_was`, `what_an_older_build_did_not_save_is_taken_back`, `scans_an_older_build_half_added_are_added_again`, `a_damaged_or_missing_snapshot_is_sys010_with_remediation_never_a_panic` |
 | SEC-11 | Files were read whole before any size check; a small file could decode to a huge image | Files over 2 GB are refused unread; an image above 100 megapixels is refused from its header, before decoding. Streaming and a per-run budget remain deferred (§7) | `omr-imaging` `rejects_garbage_and_limits` |
 | CR-02 | A 4-option exam on the 5-option IAU sheet aborted the whole run when a student filled E | The mark is queued as MRK-017 `option_not_offered` and that question stays pending | `omr-app/tests/common_cases.rs::c11_four_option_exam_on_five_option_sheet` |
 | CR-03 | Roster students with no sheet appeared nowhere | Listed as absent in the results and the summary | `c12_absent_roster_students_are_listed_absent` |
-| CR-04 | The desktop app opened invented demo data and could not create an exam, load a key or release | Opens your exams folder; demo data only with `--demo`, marked on every screen; New exam, Replace key and Release results work from the app | `shell-slint/tests/req_a11_real.rs` (`…creates_an_exam_from_the_new_exam_form`, `…replaces_the_key_from_setup_and_names_a_tampered_project`, the review flow), `req_a11.rs::req_a11_demo_data_is_marked_on_every_screen` |
+| CR-04 | The desktop app opened invented demo data and could not create an exam, load a key or release | Opens your exams folder; demo data only with `--demo`, or in a second window from *See a demo* in an empty exams folder, marked on every screen; New exam, Replace key and Release results work from the app | `shell-slint/tests/req_a11_real.rs` (`…creates_an_exam_from_the_new_exam_form`, `…replaces_the_key_from_setup_and_names_a_tampered_project`, the review flow), `req_a11.rs::req_a11_demo_data_is_marked_on_every_screen` |
 | CR-05 | The README said "design phase" and explained nothing | A user guide: build, grade with or without a key, review, release, the desktop app | `README.md` |
 | CR-06, CR-08, CR-14, CR-15 | Evidence gaps: open privacy controls not disclosed, A11 not run, A4 measured without the save, real-data scoring shown beside "Pass" rows | This document: §2.4, §2.11, §7, and the real-data row of §1 | — |
 | CR-07 | No release step; the Blackboard upload was written for unreleased results | `omr release` and *Release results…*: refused while anything blocks release; the upload exists only for released results and is removed when a later change supersedes the release | `project_actions.rs::c8_blackboard_grade_center_upload_holds_only_what_it_needs`; `omr-cli/tests/real_world.rs` |
-| CR-09 | Launching the app without a display printed a raw error | The error says what to do (desktop session, `--screenshot`, or the CLI); the Windows release build, which has no console, shows it in a window of its own, or in the system's message box when no window of the app can open. Since the acceptance run, a macOS release build does the same when its error output is not a terminal (started from Finder, the Dock or Launchpad), and only prints it when that output is a terminal; this has not been run on a Mac. A real window, this launch error on Windows and the native file dialogs remain untested (§7) | The Mac rule, added after the acceptance run: `omr-desktop` unit test `a_mac_release_build_says_why_it_cannot_start_in_a_window` |
+| CR-09 | Launching the app without a display printed a raw error | The error says what to do (desktop session, `--screenshot`, or the CLI); the Windows release build, which has no console, shows it in a window of its own, or in the system's message box when no window of the app can open. Since the acceptance run, a macOS release build, or a Linux one with a display, does the same when its error output is not a terminal (started from Finder, the Dock, Launchpad or the applications menu), and only prints it when that output is a terminal; this has not been run on a Mac. This launch error on Windows and the native file dialogs remain untested (§7) | The Mac and Linux rules, added after the acceptance run: `omr-desktop` unit tests `a_mac_release_build_says_why_it_cannot_start_in_a_window`, `a_linux_release_build_started_from_the_menu_says_why_in_a_window` |
 | CR-10 | The section and exam type read from the IAU sheet were discarded | Carried into the exports; a sheet whose section disagrees with the roster is IDN-004 `cross_section` (INFO) | `c13_sheet_section_is_carried_and_checked_against_the_roster` |
-| CR-11 | No teacher-filled key sheet | Built after the acceptance run: key sheets named (`--key-sheet`, `omr key read`) or found in the stack (student number all 0 or all 9; on a two-version exam a key sheet must also show its version, else it is refused with what to do), never graded as students, the run held (SCO-003 BLOCKER) until the instructor confirms the rendered key summary; rows that are not one confident mark block the confirmation, and erased-and-changed rows and rows a key file contradicts are highlighted; a key sheet showing no marker is refused, never read; a correction after confirmation survives a later rescan of the key sheet (§3.1.1, §4.1) | `omr-app/tests/key_sheets.rs` (8 tests), `omr-cli/tests/key_sheets.rs`; real: `real_iau_scored.rs`, `omr-cli/tests/real_key_read.rs`, `omr-recog/tests/real_key_sheets.rs` |
+| CR-11 | No teacher-filled key sheet | Built after the acceptance run: key sheets named (`--key-sheet`, `omr key read`) or found in the stack (student number all 0 or all 9; on a two-version exam a key sheet must also show its version, else it is refused with what to do), never graded as students, the run held (SCO-003 BLOCKER) until the instructor confirms the rendered key summary; rows that are not one confident mark block the confirmation, and erased-and-changed rows and rows a key file contradicts are highlighted; a key sheet showing no marker is refused, never read; a correction after confirmation survives a later rescan of the key sheet (§3.1.1, §4.1) | `omr-app/tests/key_sheets.rs`, `omr-cli/tests/key_sheets.rs`; real: `real_iau_scored.rs`, `omr-cli/tests/real_key_read.rs`, `omr-recog/tests/real_key_sheets.rs` |
 | CR-13 | A failed grade left a half-made project that every command then refused differently | The folder is removed when grading fails; an unfinished one is named with what to do | `c14_an_unfinished_grading_run_is_named_with_its_remedy` |
 | SEC-12, CR-20 (low) | A chain failure printed no code or remedy; the app's read-only fallback blamed "another program"; some input errors had no remedy | SYS-011 with the remedy everywhere; read-only only when another process holds the store; input errors say what to do; next commands quote paths with spaces; `acceptance.json` records the digest of the code it measured (§6) | `req_a11_real_backend_replaces_the_key_from_setup_and_names_a_tampered_project`, `ingest::tests::input_refusals_say_what_to_do`, `omr` `next_commands_quote_paths_the_shell_would_split` |
 | SEC-16 (low) | Roster warnings printed full student numbers | Masked to the last 3 digits, as in `review list` | `student_numbers_are_masked_outside_the_exports` (the masking they share) |
@@ -892,8 +895,9 @@ These limits apply to the MVP as measured here.
   - **Tested on:** Linux (every row of this document), and Windows Server 2025 in CI (GitHub's
     `windows-2025` image, `x86_64-pc-windows-msvc`, the C runtime linked statically). On Windows
     this covers the `scripts/check.sh` gate only: not the acceptance run, the long `#[ignore]`d
-    rows or the real-data rows, and not yet a Windows 10 or 11 PC. Identical decisions across
-    operating systems are not proven yet (§9.4, `docs/IMPLEMENTATION.md`).
+    rows or the real-data rows. The same gate passed on one Windows 11 PC on 2026-12-25.
+    Identical decisions across operating systems are tested on nine synthetic sheets only (§9.4,
+    `docs/IMPLEMENTATION.md`).
   - **Not measured yet:** macOS. CI is set up to build and test it (the `scripts/check.sh`
     gate, on macOS 15 on Apple silicon and on Intel), and the release workflow to package a
     universal test build (signed ad hoc, not notarized), but no Mac result is recorded yet, and
@@ -903,12 +907,15 @@ These limits apply to the MVP as measured here.
     (spec §24).
   - **Not implemented on Windows yet** (`docs/IMPLEMENTATION.md`): the Windows signals of §14.2
     (mapped network drives, the file-system type, OneDrive and other Cloud Files sync roots; UNC
-    paths and sync-client marker files are refused on every OS), owner-only ACLs, DPAPI key
-    protection and the audit principal from `USERNAME`.
-  - **Desktop app:** has run headless only (the testing backend and software-rendered
-    screenshots), never in a real window. Its native file dialogs (the Windows dialog, the XDG
-    desktop portal, zenity), the file manager it opens and the startup message box have never
-    been shown on a real display: the tests drive a fake host.
+    paths and sync-client marker files are refused on every OS), owner-only ACLs and DPAPI key
+    protection.
+  - **Desktop app:** its tests and screenshots are headless (the testing backend and the software
+    renderer). On 2026-12-25 automated walks over made-up exams ran it in a real window on one
+    Windows 11 PC, at 150 % scaling: Windows' accessibility interface pressed the tabs, all seven
+    screens opened and drew as the screenshots show them, but for the figure in one ring (fixed
+    since), and the window closed cleanly. Nobody has worked in it by hand yet. Its native file
+    dialogs (the Windows dialog, the XDG desktop portal, zenity), the file manager it opens and
+    the startup message box have never been shown on a real display: the tests drive a fake host.
 
 **Recognition and review**
 - Classical rules only; the learned mark classifier (spec §8.7) is deferred. A light second
@@ -980,8 +987,8 @@ These limits apply to the MVP as measured here.
   (`docs/IMPLEMENTATION.md`).
 - No hot-folder watching and no SVG/PNG sheet output (CR-19). Key sheets (CR-11, §4.1) are
   confirmed with `omr key confirm` or in the desktop app's Setup screen (read, rendered summary,
-  confirmation; covered by `shell-slint/tests/req_a11_real.rs` on synthetic key sheets); the
-  desktop app has never run in a real window (above).
+  confirmation; covered by `shell-slint/tests/req_a11_real.rs` on synthetic key sheets); nobody
+  has worked in the desktop app by hand yet (above).
 - **Flag stability** (§12.2) is computed for the exports, before release and on request
   (`ExamProject::flag_stability`, `judge_flags`); it is never on the ≤ 50 ms regrade path, so
   release says "computing…" until it has judged the current run. A key that nobody chose
@@ -1030,10 +1037,10 @@ These limits apply to the MVP as measured here.
 - **Resource limits:** each input file is read whole (files over 2 GB refused unread, images
   over 100 megapixels refused from their header); streaming ingest, a per-run decode budget and
   a per-page watchdog (§7.4, §22.3–§22.4) are deferred.
-- **Housekeeping:** orphaned spool files are not swept on open, and `omr bench` spools its
-  copies under the system temp folder by default (`--scratch` sets it).
-- **Supply chain:** licences are checked by a census only; `cargo-deny`, the notices file and
-  Slint's AboutSlint widget (§5.4) are not in place.
+- **Housekeeping:** orphaned spool files are not swept on open, and an `omr bench` run that is
+  cut short leaves its copies of the scans in the `--scratch` folder it was given.
+- **Supply chain:** licences are checked by a census only; `cargo-deny` and the notices file
+  (§5.4) are not in place.
 - **Derived data:** the committed blank IAU form image is the per-pixel median of the 143 real
   scans (no legible handwriting remains: 125 non-white pixels outside the printed form); its
   classification by the university's data office is pending (SEC-13).
@@ -1046,5 +1053,5 @@ These limits apply to the MVP as measured here.
 - Exports: XLSX and HTML cite the audit-chain head, so only the CSV and JSON decision files are
   byte-identical across runs (§2.5).
 - GUI: no keymap editor, no drag-and-drop of files onto the window, no menu of recent exams
-  folders; an added batch or a roster run is cancelled only by closing the window
+  folders; an added batch, or key sheets added from Setup, is cancelled only by closing the window
   (`docs/IMPLEMENTATION.md`).

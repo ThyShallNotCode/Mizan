@@ -21,8 +21,11 @@ decision in a signed, hash-chained audit log in the exam's folder.
 
 ## Where it stands
 
-Mizan is an MVP (October 2026). Grading, review, release and exports work from the `omr` command
-line and from the desktop app `omr-desktop`, on Linux.
+Mizan is an MVP (December 2026), published as test builds, not production releases. Grading,
+review, release and exports work from the `omr` command line and from the desktop app
+`omr-desktop`. The figures below were measured on Linux; CI runs the tests on Linux and on
+Windows, and is set up to run them on macOS. The desktop app opens and draws its screens in a real
+window on Windows 11, but nobody has worked in it by hand yet.
 
 - On 143 real IAU sheets the software made no silent error in 4,089 answers it accepted, and sent
   7 to review. What was measured, and how: [`docs/EVIDENCE.md`](docs/EVIDENCE.md).
@@ -44,8 +47,9 @@ line and from the desktop app `omr-desktop`, on Linux.
   - DPAPI-protected keys;
   - an installer.
 
-  The desktop app has not yet run in a real window, nor shown its file dialogs on a real display
-  (see [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md)).
+  In a real window the desktop app has run only in automated walks over made-up exams, on one
+  Windows 11 PC. Nobody has worked in it by hand yet, and its file dialogs have not been shown on a
+  real display (see [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md)).
 - On macOS, CI is set up to run the same gate on macOS 15, on Apple silicon and on Intel, and the
   release workflow to make a universal test build. No one has used it on a real Mac yet. Still to
   build for macOS: refusal of network volumes, and of Desktop and Documents kept in iCloud (see
@@ -121,13 +125,35 @@ Every decision is recorded in the exam's audit log.
 > refused yet. Keep exam folders on the Mac's own disk, outside Desktop and Documents, where the
 > default `~/OMR Exams` already is.
 
-- The exam folder (`--out`, or a folder below your exams folder) holds the exports and
-  `project.omrproj`, the audited store of every page, decision and key version. Back up the whole
-  folder.
-- Your private key folder is `~/.local/share/omr` on Linux, `~/Library/Application Support/omr`
-  on macOS and `%APPDATA%\omr` on Windows (or `OMR_KEY_DIR`). It holds this computer's signing
-  key, the checkpoints that detect an older copy of a project put back in place, and the secret
-  keys of the university's own sheets. Back it up separately and keep it private.
+- Your exams folder is where the desktop app keeps its exams, each in a folder of its own. It is
+  `OMR Exams` in your home folder (`~/OMR Exams`; on Windows `%USERPROFILE%\OMR Exams`) until you
+  open another one, and Settings shows the one in use.
+- The exam folder (`--out`, or a folder below your exams folder) holds `project.omrproj`, the
+  audited store, and the exports. The store keeps a copy of every scan file, not encrypted, with
+  every decision and every key version. The exports include `key.csv`, the answer key the exam
+  was graded with. So the folder is about as large as its scans, and as sensitive. Your file
+  manager shows its size (Properties on Windows, Get Info on a Mac); Mizan does not. Back up the
+  whole folder.
+- Your private key folder is `~/.local/share/omr` on Linux (`$XDG_DATA_HOME/omr` when that is
+  set), `~/Library/Application Support/omr` on macOS and `%APPDATA%\omr` on Windows (or
+  `OMR_KEY_DIR`). It holds this computer's signing key, the checkpoints that detect an older copy
+  of a project put back in place, and the secret keys of the university's own sheets. It also
+  holds the desktop app's settings: the exams folders opened last, and your name as you typed it
+  in Settings. No scan and no student record is kept there, so it stays small. On Windows it is
+  in the roaming part of your profile, which a roaming profile copies to a server. Back it up
+  separately and keep it private.
+- Apart from these folders and the files you ask for (the sheets you render, review crops, a
+  `--out` folder), Mizan keeps nothing: no log file, and nothing in the registry or the system's
+  temporary folder. `omr bench` saves its test exam, with copies of the scans, in the folder you
+  give it with `--scratch`, and removes it when the run ends. Windows itself remembers the
+  folders its file dialogs showed last.
+- To remove everything at the end of a trial: close Mizan; delete your exams folder (`OMR Exams`
+  in your home folder), any other exams folder you opened, every `--out` or `--scratch` folder and
+  the files you asked for; delete your private key folder, unless own sheets you printed still have
+  to be graded; delete the unpacked download; then empty the Recycle Bin (the Trash on a Mac or on
+  Linux), which still holds what you deleted, the scans included. Deleting only the program
+  leaves both folders in place. This is for a trial: for a real exam, the university's rule on
+  keeping records decides what may be deleted, and when.
 
 ## Quick start
 
@@ -154,8 +180,8 @@ You need:
   Read [Known limits](#known-limits) before grading real exams on a Mac.
 
 ```sh
-git clone <this repository> omr-correction
-cd omr-correction
+git clone https://github.com/ThyShallNotCode/Mizan.git mizan
+cd mizan
 cargo build --release -p omr-cli -p shell-slint
 ```
 
@@ -193,19 +219,62 @@ Apple silicon or Intel, a disk image (`.dmg`) with `Mizan.app` and a `.tar.gz` w
 the Mac build failed (the release notes then say so). They are test builds: the Windows and Linux
 programs are unsigned, and the Mac ones carry only an ad-hoc signature (it names no developer) and
 are not notarized. Production releases will be built and signed in the university's release
-enclave (spec §24.2). Windows SmartScreen warns about unsigned programs; read
-[Known limits](#known-limits) before grading real exams on Windows.
+enclave (spec §24.2). Read [Known limits](#known-limits) before grading real exams on Windows or
+on a Mac.
 
-On a Mac, drag `Mizan.app` from the disk image into Applications. macOS blocks the first launch
-of an app Apple has not notarized: open it once, then go to System Settings › Privacy & Security
-and click Open Anyway (on macOS 11 and 12: System Preferences › Security & Privacy › General).
-If macOS blocks `omr` the first time it runs, allow it in the same place. macOS also asks the
-first time Mizan reads files in Desktop, Documents or Downloads, on a USB stick or an external
-disk, or on a network volume, even when you picked the exam in a dialog, because Mizan looks for
-sync clients in every folder that holds an exam: allow it. With Don't Allow, Mizan cannot look
-for sync clients in those folders, and does not say so. A test build is signed ad hoc, so macOS
-takes each update for a new app and asks again. Read [Known limits](#known-limits) before grading
-real exams on a Mac.
+No download has an installer: the programs run from where you put them, and your exams and
+settings are kept elsewhere (see [Where exams are kept](#where-exams-are-kept)). Every download
+carries a note, `BUILD.txt`, with the steps below for its own system. `omr --version`,
+`omr-desktop --version` and *About* in Settings say which build you have, and a test build's window
+carries the mark TEST BUILD.
+
+To start it:
+
+- **Windows:** unpack the zip (right-click it and choose Extract All) and open `omr-desktop.exe`,
+  the desktop app. No publisher has signed it, so Windows may stop it the first time with
+  "Windows protected your PC": choose More info, then Run anyway. If Windows offers no Run anyway,
+  or says that the program was blocked, the build cannot run on that PC. `omr.exe` is the command
+  line, with no window of its own: run it in a terminal.
+- **Linux:** install what the desktop app needs, fontconfig and libxkbcommon-x11 (on Debian or
+  Ubuntu: `sudo apt install libfontconfig1 libxkbcommon-x11-0`), unpack the archive and run
+  `./omr-desktop` in a desktop session (X11 or Wayland). `./install-desktop-entry.sh` adds Mizan,
+  with its icon, to your applications menu. `./omr` is the command line.
+- **macOS:** drag `Mizan.app` from the disk image into Applications and open it there. macOS
+  blocks the first launch of an app Apple has not notarized: open it once, then go to System
+  Settings › Privacy & Security and click Open Anyway (on macOS 11 and 12: System Preferences ›
+  Security & Privacy › General). If macOS blocks `omr` the first time it runs, allow it in the
+  same place. macOS also asks the first time Mizan reads files in Desktop, Documents or
+  Downloads, on a USB stick or an external disk, or on a network volume, even when you picked the
+  exam in a dialog, because Mizan looks for sync clients in every folder that holds an exam:
+  allow it. With Don't Allow, Mizan cannot look for sync clients in those folders, and does not
+  say so.
+
+To update it, back up your exams folder first: a newer build may change how an exam is stored, and
+an older build may then refuse to open it. Then:
+
+- **Windows:** unpack the newer zip into a folder of its own, open its `omr-desktop.exe`, and
+  delete the older folder. Windows may stop the newer program the first time too.
+- **Linux:** unpack the newer archive into a folder of its own, run its `./omr-desktop`, and
+  delete the older folder. If you added Mizan to your applications menu, run
+  `./install-desktop-entry.sh` again in the newer folder: the menu entry still points at the
+  older one.
+- **macOS:** drag the newer `Mizan.app` into Applications and let it replace the older one. A
+  test build is signed ad hoc, so macOS takes each update for a new app: it blocks the first
+  launch again and asks about your folders again.
+
+To remove it:
+
+- **Windows:** delete the unpacked folder. Nothing was installed, so there is nothing to
+  uninstall.
+- **Linux:** if you added Mizan to your applications menu, first run
+  `./install-desktop-entry.sh --remove` in the unpacked folder. Then delete the folder.
+- **macOS:** move `Mizan.app` from Applications to the Trash, and delete `omr` if you unpacked
+  it.
+
+Your exams folder and your private key folder stay until you delete them yourself. Keep the
+private key folder for as long as you keep exams graded on that computer: it holds the checkpoints
+that detect an older copy of an exam put back in place. To remove everything at the end of a
+trial, follow the last item of [Where exams are kept](#where-exams-are-kept).
 
 ### Open the desktop app
 
@@ -215,6 +284,9 @@ omr-desktop --workspace "$HOME/OMR Exams"     # every exam below a folder
 omr-desktop --project "$HOME/OMR Exams/cs211-midterm-1"
 omr-desktop --demo                            # invented demo data, marked DEMO on every screen
 ```
+
+**See a demo**, on the Exams screen while the exams folder is empty, opens the demo in a second
+window.
 
 On Linux the app needs a desktop session (X11 or Wayland). On a Mac, open `Mizan.app` from
 Applications; its program, `Mizan.app/Contents/MacOS/Mizan`, takes the same options from a
@@ -226,12 +298,14 @@ to PNG files with `omr-desktop --screenshot DIR`. The full guide below walks thr
 ### Grade a folder from the command line
 
 Scan each exam into one folder: PDF or TIFF straight from the scanner (600 dpi black and white, or
-200 to 300 dpi gray), or JPEG/PNG files. Blank backs from duplex scanning are dropped, turned pages
-are read upright, and a file added twice is ignored. Subfolders are read too, except hidden ones
-(a name that starts with a dot, such as a Mac's `.Trashes`) and Windows' `$RECYCLE.BIN`,
+200 to 300 dpi greyscale), or JPEG/PNG files. Blank backs from duplex scanning are dropped, turned
+pages are read upright, and a file added twice is ignored. Subfolders are read too, except hidden
+ones (a name that starts with a dot, such as a Mac's `.Trashes`) and Windows' `$RECYCLE.BIN`,
 `RECYCLER` and `System Volume Information`. The `._` files a Mac writes beside the files it copies
 to a USB stick or a network share are left out as well. So the root of a stick can be given, and
-scans deleted from it are not graded. A folder you name is read even when it is hidden.
+scans deleted from it are not graded. A folder you name is read even when it is hidden. Before
+grading, Mizan names any subfolder it could not read and counts the files of other types it leaves
+out.
 
 ```sh
 omr grade scans/cs211-midterm/ --template iau-ccsit-v1 --questions 30 \
@@ -264,10 +338,13 @@ key sheets or from Remark, see [More ways to grade](#check-the-scans-first).
   to D key), are refused unless those columns are empty.
 - `--roster` (CSV or Excel `.xlsx`, [`example`](docs/examples/roster.csv)) and `--clo`
   ([`example`](docs/examples/clo.csv)) are optional. Without a roster, sheets are identified by
-  the student number bubbled on them; without a CLO file there are no outcome tables.
-- `--out` is a new folder for this exam. It is created readable by you only and holds the exports
-  and the exam's audited project (`project.omrproj`). Do not edit or move files inside it: an
-  edited project is refused with SYS-011.
+  the student number bubbled on them; without a CLO file there are no outcome tables. A roster
+  is read as what the file holds, whatever its name, as the desktop app reads it; one it cannot
+  use is refused before grading, naming the lines of the file (a workbook's rows) to correct.
+- `--out` is a new folder for this exam. It is created readable by you only (on Linux and macOS;
+  on Windows the folder has the access of the folder it is made in) and holds the exports and the
+  exam's audited project (`project.omrproj`). Do not edit or move files inside it: an edited
+  project is refused with SYS-011.
 
 </details>
 
@@ -315,6 +392,10 @@ INFERRED and is not releasable while the key is inferred. When the real key arri
 ```sh
 omr key replace --project "$HOME/OMR Exams/cs211-midterm-1" --key key.csv
 ```
+
+`omr key replace` writes the exports again without INFERRED and removes the INFERRED files from
+the exam folder (in the desktop app, the next Write all exports in Results does). A file you
+changed since stays.
 
 ### With a key sheet
 
@@ -378,6 +459,9 @@ The import shows a summary first, then writes:
 - a version map;
 - a signed `manifest.json`.
 
+Importing into the same folder again replaces these files (a corrected one too), and an import
+without learning objectives removes the earlier `clo.csv` unless you changed it.
+
 When the totals cannot tell some points apart, it stops, names them and suggests values. That
 happens with two questions every student answered right, say, or with a learning objective whose
 questions the same students got right, where an equal split would be a guess. Give the points with
@@ -436,8 +520,8 @@ again with every scan, keeping your review decisions.
 For the university's own sheets, run `omr templates --example-spec > spec.json`, edit it, then run
 `omr sheet render --spec spec.json --out sheets.pdf --copies 120`. The exam's secret key file is
 written to your private key folder (see [Where exams are kept](#where-exams-are-kept)), not beside
-the PDF. Grade with `--spec <that key file>` instead of `--template`, and with `--cancel-mode` set
-to the marking convention the spec prints (the desktop's New exam takes it from the spec).
+the PDF. Grade with `--spec <that key file>` instead of `--template`, and leave `--cancel-mode`
+out: the marking convention comes from the spec.
 
 </details>
 
@@ -489,13 +573,15 @@ Release is your deliberate act. It is refused while anything blocks it (open rev
 probable mis-key not yet decided, an inferred or incomplete key), and the refusal names each reason
 and the next command. Once nothing blocks it, release writes the exports again, now with
 `blackboard_grade_center.csv` (username and score only) for Blackboard's Grade Center upload. A
-later change (a review decision, a key change, an added batch) supersedes the release: the upload
-file is removed at the next export, until you release again.
+later change (a review decision, a key change, an added batch, a new roster) supersedes the
+release: the upload file is removed at the next export, until you release again.
 
-The exam folder holds `results.xlsx` and `results.csv` (scores, percentages and Saudi letter
-grades), `item_analysis.xlsx`, `tp154.xlsx` (NCAAA course-report tables), `report.html`, and
+The exam folder holds `results.xlsx` and `results.csv` (each student's names, score, percentage
+and Saudi letter grade, and the number read on the sheet of a student the roster does not name),
+`item_analysis.xlsx`, `tp154.xlsx` (NCAAA course-report tables), `report.html`, and
 `manifest.json`, which lists every file's SHA-384 and is signed with this computer's key.
-`omr export --project …` writes them again.
+`omr export --project …` writes them again. An export removes the files the earlier export wrote
+there and this one does not write again, unless you changed them since, and names them.
 
 </details>
 
@@ -530,8 +616,12 @@ grades), `item_analysis.xlsx`, `tp154.xlsx` (NCAAA course-report tables), `repor
 7. The exports (`results.xlsx`, `results.csv`, `item_analysis.xlsx`, `tp154.xlsx`,
    `report.html`) were written into the exam's folder when grading ended (Settings ›
    **Write exports after grading**, on by default). Results › **Export…** writes them again after
-   your review decisions, or writes only the Blackboard upload. **Release results…** releases the
-   results once nothing blocks them and writes the Blackboard upload.
+   your review decisions, or writes only the Blackboard upload. To read or print the results,
+   open `results.xlsx` and `report.html`: the `.csv` files are for Blackboard and other programs
+   (Excel drops the leading zeros of student numbers from a CSV). **Release results…** releases
+   the results once nothing blocks them and writes the Blackboard upload; the readiness card then
+   reads **Released** until a later change (a review decision, a key change, added scans or a
+   new roster) calls for releasing again.
 
 ### What each screen does
 
@@ -554,6 +644,7 @@ grades), `item_analysis.xlsx`, `tp154.xlsx` (NCAAA course-report tables), `repor
   and Results › **Export…** say the exports in the folder are older than the exam, until
   **Write all exports** writes them again. **Cancel grading…** on the Scan screen stops a new
   exam's grading: nothing is saved, and **Edit and grade again** brings the card back as it was.
+  **Stop matching…** stops a roster being matched the same way: the exam keeps the roster it had.
   Once the pages are read the exam is being saved, and a cancel is too late (the window says so).
   Closing the window while something is being graded asks first, and waits for a cancelled run to
   stop.
@@ -563,7 +654,9 @@ grades), `item_analysis.xlsx`, `tp154.xlsx` (NCAAA course-report tables), `repor
 - **Open folder…** (Ctrl+O) opens another exams folder, or the folder of one exam (selected among
   the exams beside it); the app opens it again next time. **Refresh** (F5) lists exams graded
   meanwhile, for example with `omr grade`. **Open exam folder** (in an exam's details) and
-  **Open exports folder** (Results › Export…) show the exam's folder in your file manager.
+  **Open exports folder** (Results › Export…) show the exam's folder in your file manager. An exam
+  folder that cannot be read (damaged, or saved by a newer version of Mizan) is not listed: it is
+  named under the list, with why and what to do.
 - Setup shows the key, versions and CLO mapping. **Replace key…** loads the real key from a file
   and rescores. **Read key from answer sheet…** reads the instructor's key sheets, shows the key
   summary and, once you confirm, adds them to the exam (stored and audited like key sheets graded
@@ -572,7 +665,7 @@ grades), `item_analysis.xlsx`, `tp154.xlsx` (NCAAA course-report tables), `repor
   the background and your review decisions carry over.
 - Scan follows grading live; **Add scans…** adds a later batch.
 - Review is keyboard-first: the number or letter keys choose an answer, Enter accepts the
-  proposal, Ctrl+Z undoes, and F1 lists every key.
+  proposal, Ctrl+Z undoes, and F1 explains the item. Settings (Ctrl+comma) lists every key.
 - Results shows scores and grades; **Release results…** releases them and writes the Blackboard
   upload. Outcomes shows CLO attainment and the TP-154 tables.
 - Settings records your name in the audit trail (on every decision from then on, once you press
@@ -595,7 +688,7 @@ grades), `item_analysis.xlsx`, `tp154.xlsx` (NCAAA course-report tables), `repor
 | File | Layout |
 |---|---|
 | Answer key | CSV `question,A,B` (one column per version, optional `points` column, or `points_A`, `points_B` when the versions carry different points), or `form,Q1,Q2,…`, or one column of answers (an empty line between answers is a question without one). Entries: `B`, `A\|C` (either accepted; also `A or C`, `AC`), `*` (void), empty (missing); an AND key (`A+C`, `A&C`, `A and C`: all answers required, Remark's partial credit) is refused, not scored yet. UTF-8, UTF-16 or Windows-1256; commas, semicolons or tabs, as Excel saves it. Or a key sheet: an answer sheet filled by the instructor, student number all 0 or all 9 and the version bubbled (see [With a key sheet](#with-a-key-sheet), under *More ways to grade*) |
-| Roster | CSV or `.xlsx` with a header row: `student_id` (or `ID`, `الرقم الجامعي`), `name`, `name_ar`, `section`. Student numbers that Excel damaged (`2250000001.0`, lost leading zeros) are repaired when nothing was lost; duplicates are refused naming the rows |
+| Roster | CSV or `.xlsx` with a header row: `student_id` (or `ID`, `الرقم الجامعي`), `name`, `name_ar` (or `الاسم العربي`), `section`. Student numbers that Excel damaged (`2250000001.0`, lost leading zeros) are repaired when nothing was lost; duplicates are refused naming the file's lines (a workbook's rows) |
 | CLO mapping | CSV `clo,domain,title,plo,questions,weight,note`, with question lists such as `1-8,12`; optional `form` (the row maps one version's questions) and `status`/`source` (`imported, needs review`, `Remark import`) |
 | Remark export | Remark Office OMR's graded workbook (`.xlsx`): Student Response Report with the answer key, Student Statistics Report (learning objectives), Test Statistics Report; `omr import remark`, `omr compare remark` |
 

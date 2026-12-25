@@ -13,13 +13,16 @@
 //! later batch to an open exam runs [`run_append`] on a thread the binary's [`Spawn`] starts:
 //! the project is saved and closed on the UI thread, regraded with the new scans on the worker
 //! and reopened when the worker reports. A roster given to a graded exam runs
-//! [`run_set_roster`] the same way. Each worker writes the exports when its run ends, as
+//! [`run_set_roster`] the same way, and so does the key read from key sheets in Setup once it is
+//! confirmed ([`run_key_sheets`]). Each worker writes the exports when its run ends, as
 //! `omr grade` and `omr add` do, and a run can be cancelled through its [`Cancel`] token.
 
 use crate::backend::{self as b, Backend, BackendError, ExamId, ItemId};
-use crate::words::window_words;
+use crate::bidi::{isolate, path_text};
+use crate::bind::thousands;
+use crate::words::{plural, singular, window_words};
 use omr_app::define::Sheet;
-use omr_app::exam::{DomainLetter, ExamDefinition, RosterStudent};
+use omr_app::exam::{DomainLetter, ExamDefinition, RosterFile};
 use omr_app::model::{PageStatus, ResponseStatus};
 use omr_app::propose::{Answer, ChoiceAction, Context, FieldId, Given, Proposal, RecentExam};
 use omr_app::review::{
@@ -78,6 +81,9 @@ pub struct Exported {
     pub files: usize,
     /// The Blackboard upload is among them.
     pub blackboard: bool,
+    /// Files of the exam's earlier export there that this one took away, as it does not write
+    /// them again (those of a key since replaced, for one).
+    pub removed: Vec<String>,
 }
 
 /// Why the exports of a run whose key waits for the key-sheet confirmation are not written.
@@ -102,15 +108,21 @@ fn export_after(p: &mut ExamProject, dir: Option<&Path>, tx: &Sender<JobEvent>) 
                     .files
                     .iter()
                     .any(|f| f == omr_app::export::BLACKBOARD_FILE),
+                removed: s.removed,
             }),
-            Err(e) => Err(format!(
-                "The exports were not written: {}. Write them again with Write all exports in \
-                 Results",
-                app_message(&e)
-            )),
+            Err(e) => Err(exports_not_written(&e)),
         }
     };
     let _ = tx.send(JobEvent::Exports(r));
+}
+
+/// Why the exports a run writes when it ends were not written, as its notice and its log say
+/// it: why the export stopped ([`export_stopped`]), then where to write them again.
+fn exports_not_written(e: &AppError) -> String {
+    format!(
+        "The exports were not written: {}. Write them again with Write all exports in Results",
+        export_stopped(e)
+    )
 }
 
 /// Starts `work` on a thread the binary owns (rule R4: the library creates none); an error says
@@ -141,13 +153,6 @@ pub fn run_grading(req: GradeRequest, tx: Sender<JobEvent>) {
         // the window may be gone; the run still finishes and saves
         let _ = progress_tx.send(JobEvent::Progress(p.clone()));
     };
-    let fail = |e: AppError| {
-        format!(
-            "{}. Nothing was saved; your scan files are unchanged. Fix what this names, then \
-             Edit and grade again",
-            app_message(&e)
-        )
-    };
     let outcome = match &req.options.project_dir {
         None => Err("internal: a desktop grading run needs a project folder".to_string()),
         Some(dir) => match ExamProject::grade_with_key_sheets(
@@ -161,7 +166,7 @@ pub fn run_grading(req: GradeRequest, tx: Sender<JobEvent>) {
                 let _ = tx.send(JobEvent::Cancelled);
                 return;
             }
-            Err(e) => Err(fail(e)),
+            Err(e) => Err(not_graded(&e)),
             Ok(mut p) => {
                 let _ = tx.send(JobEvent::Saved);
                 export_after(&mut p, req.export_to.as_deref(), &tx);
@@ -178,6 +183,16 @@ pub fn run_grading(req: GradeRequest, tx: Sender<JobEvent>) {
     let _ = tx.send(JobEvent::Finished(outcome));
 }
 
+/// Why grading a new exam failed, as its notice and its log say it: what went wrong
+/// ([`exam_message`]), then that nothing was saved and what to do.
+fn not_graded(e: &AppError) -> String {
+    format!(
+        "{}. Nothing was saved; your scan files are unchanged. Fix what this names, then Edit \
+         and grade again",
+        exam_message(e, true)
+    )
+}
+
 /// A later batch to add to a graded exam: its project package, the new scan files or folders
 /// and the pipeline options (`threads`, `operator`; the exam's snapshot time is kept).
 #[derive(Debug, Clone)]
@@ -191,112 +206,458 @@ pub struct AppendRequest {
 
 /// The body of an append worker thread: opens the project, grades it again with the new scans
 /// ([`ExamProject::add_scans`]), writes the exports (`export_to`), saves and closes it, and
-/// reports progress, a summary line and the outcome on `tx`. The project stays usable when the
-/// batch is refused: the shell reopens it either way.
+/// reports progress, a summary line and the outcome on `tx` ([`rerun_ended`]). The project stays
+/// usable when the batch is refused, and a batch saved before something else failed stands: the
+/// shell reopens it either way.
 pub fn run_append(req: AppendRequest, tx: Sender<JobEvent>) {
     let progress_tx = tx.clone();
     let progress = move |p: &Progress| {
         let _ = progress_tx.send(JobEvent::Progress(p.clone()));
     };
-    let fail = |e: AppError| {
-        format!(
-            "{}. Nothing was added; the exam is as it was. Check the scans, then choose them \
-             again with Add scans…",
-            app_message(&e)
-        )
-    };
-    let outcome = match ExamProject::open(&req.project, &req.options.operator) {
-        Err(e) => Err(fail(e)),
+    let end = match ExamProject::open(&req.project, &req.options.operator) {
+        Err(e) => JobEvent::Finished(Err(scans_not_added(&e))),
         Ok(mut p) => {
+            let before = saved_at(&p);
             let added = p.add_scans(&req.inputs, &req.options, &progress);
-            if let Ok(r) = &added {
-                let _ = tx.send(JobEvent::Saved);
-                let _ = tx.send(JobEvent::Summary(append_summary(r)));
-                export_after(&mut p, req.export_to.as_deref(), &tx);
-            }
-            let closed = p.close();
-            match (added, closed) {
-                (Err(AppError::Cancelled), _) => {
-                    let _ = tx.send(JobEvent::Cancelled);
-                    return;
-                }
-                (Ok(_), Ok(())) => Ok(req.project.clone()),
-                (Err(e), _) => Err(fail(e)),
-                // added and saved: only closing the exam after it failed
-                (Ok(_), Err(e)) => Err(unclosed("The scans were added and saved", REOPEN, &e)),
-            }
+            rerun_ended(
+                stood(added, saved_anyway(before, saved_at(&p))),
+                &tx,
+                |r| {
+                    let _ = tx.send(JobEvent::Summary(append_summary(r)));
+                },
+                |stands| {
+                    if stands {
+                        export_after(&mut p, req.export_to.as_deref(), &tx);
+                    }
+                    p.close()
+                },
+                &SCANS,
+                &req.project,
+            )
         }
     };
-    let _ = tx.send(JobEvent::Finished(outcome));
+    let _ = tx.send(end);
 }
 
-/// A roster to give to a graded exam: its project package, the roster's rows (read and checked
-/// on the UI thread first) and the pipeline options (`threads`, `operator`, `cancel`).
+/// Why adding scans failed, as its notice and its log say it: what went wrong
+/// ([`exam_message`]), then that nothing was added and what to do.
+fn scans_not_added(e: &AppError) -> String {
+    format!(
+        "{}. Nothing was added; the exam is as it was. Check the scans, then choose them again \
+         with Add scans…",
+        exam_message(e, true)
+    )
+}
+
+/// A roster to give to a graded exam: its project package, the roster as its file holds it
+/// (read and checked on the UI thread first) and the pipeline options (`threads`, `operator`,
+/// `cancel`).
 #[derive(Debug, Clone)]
 pub struct RosterRequest {
     pub project: PathBuf,
-    pub rows: Vec<RosterStudent>,
+    pub file: RosterFile,
     pub options: GradeOptions,
     /// Where the exports are written when the run ends (`None`: not written).
     pub export_to: Option<PathBuf>,
 }
 
 /// The body of a roster worker thread: opens the project, identifies every booklet again
-/// against the roster ([`ExamProject::set_roster`]), writes the exports (`export_to`), saves and
-/// closes it, and reports progress, a summary line and the outcome on `tx`. A refused roster
-/// leaves the exam as it was: the shell reopens it either way.
+/// against the roster ([`ExamProject::set_roster_file`]: what the roster is warned for names
+/// the student's line in the file), writes the exports (`export_to`), saves and closes it, and
+/// reports progress, a summary line and the outcome on `tx` ([`rerun_ended`]). A refused roster
+/// leaves the exam as it was, and a roster saved before something else failed stands: the shell
+/// reopens it either way.
 pub fn run_set_roster(req: RosterRequest, tx: Sender<JobEvent>) {
     let progress_tx = tx.clone();
     let progress = move |p: &Progress| {
         let _ = progress_tx.send(JobEvent::Progress(p.clone()));
     };
-    let fail = |e: AppError| {
-        format!(
-            "{}. The exam is as it was: no roster was added",
-            app_message(&e)
-        )
-    };
-    let outcome = match ExamProject::open(&req.project, &req.options.operator) {
-        Err(e) => Err(fail(e)),
+    let end = match ExamProject::open(&req.project, &req.options.operator) {
+        Err(e) => JobEvent::Finished(Err(roster_not_added(&e))),
         Ok(mut p) => {
-            let set = p.set_roster(req.rows, &req.options, &progress);
-            if let Ok(r) = &set {
-                let _ = tx.send(JobEvent::Saved);
-                let _ = tx.send(JobEvent::Summary(roster_summary(r)));
-                for w in &r.warnings {
-                    let _ = tx.send(JobEvent::Note(format!("roster: {w}")));
-                }
-                export_after(&mut p, req.export_to.as_deref(), &tx);
-            }
-            let closed = p.close();
-            match (set, closed) {
-                (Err(AppError::Cancelled), _) => {
-                    let _ = tx.send(JobEvent::Cancelled);
-                    return;
-                }
-                (Ok(_), Ok(())) => Ok(req.project.clone()),
-                (Err(e), _) => Err(fail(e)),
-                // given and saved: only closing the exam after it failed
-                (Ok(_), Err(e)) => Err(unclosed("The roster was added and saved", REOPEN, &e)),
-            }
+            let before = saved_at(&p);
+            let set = p.set_roster_file(req.file, &req.options, &progress);
+            rerun_ended(
+                stood(set, saved_anyway(before, saved_at(&p))),
+                &tx,
+                |r| {
+                    let _ = tx.send(JobEvent::Summary(roster_summary(r)));
+                    for w in &r.warnings {
+                        let _ = tx.send(JobEvent::Note(roster_note(w)));
+                    }
+                },
+                |stands| {
+                    if stands {
+                        export_after(&mut p, req.export_to.as_deref(), &tx);
+                    }
+                    p.close()
+                },
+                &ROSTER,
+                &req.project,
+            )
         }
     };
-    let _ = tx.send(JobEvent::Finished(outcome));
+    let _ = tx.send(end);
 }
 
-/// Why closing an exam failed after the run saved what it did (`done`: "The scans were added
-/// and saved"), say when the disk filled up as the exports were written: the change stands,
-/// and is said to, with what to do (`then`).
-fn unclosed(done: &str, then: &str, e: &AppError) -> String {
+/// Why giving a roster failed, as its notice and its log say it: what went wrong
+/// ([`exam_message`]), then that the exam has no new roster.
+fn roster_not_added(e: &AppError) -> String {
     format!(
-        "{}. {done}, but the exam could not be closed cleanly: free disk space if the disk is \
-         full, then {then}",
-        app_message(e)
+        "{}. The exam is as it was: no roster was added",
+        exam_message(e, true)
     )
+}
+
+/// A roster's warning as the Scan log says it: one that names the student's line in the file
+/// (`roster line 3: no name`) as it is, any other after "roster: ".
+fn roster_note(warning: &str) -> String {
+    if warning.starts_with("roster ") {
+        warning.to_string()
+    } else {
+        format!("roster: {warning}")
+    }
+}
+
+/// A warning of a new exam's definition (the key file's, then the roster's) as the Scan log
+/// says it: the key file's (`key file: question 31 has an answer …`) as it is, a roster's as
+/// [`roster_note`] says it. `omr-desktop --grade` prints them so, after its name.
+pub fn definition_note(warning: &str) -> String {
+    if warning.starts_with("key file: ") {
+        warning.to_string()
+    } else {
+        roster_note(warning)
+    }
+}
+
+/// Key sheets read in Setup and confirmed there, to apply to a graded exam: its project
+/// package, the key-sheet files, the decisions taken on their rows and the pipeline options
+/// (`threads`, `operator`, `cancel`).
+#[derive(Debug, Clone)]
+pub struct KeySheetsRequest {
+    pub project: PathBuf,
+    pub files: Vec<PathBuf>,
+    /// The files as the window names them ("key-sheet-A.jpg, key-sheet-B.jpg").
+    pub names: String,
+    pub decisions: Vec<omr_app::model::KeyRowDecision>,
+    pub options: GradeOptions,
+    /// Where the exports are written when the run ends (`None`: not written).
+    pub export_to: Option<PathBuf>,
+}
+
+/// The body of a key-sheet worker thread: opens the project, adds the key sheets and reads
+/// every page again with them ([`ExamProject::add_key_sheets`]), confirms their key with the
+/// decisions taken in Setup, writes the exports (`export_to`), saves and closes it, and reports
+/// progress, what became of the key and the outcome on `tx` ([`rerun_ended`]). Key sheets that
+/// cannot be added leave the exam's key as it was, and key sheets saved before something else
+/// failed stand: their key is confirmed as when nothing failed, and the shell reopens the exam
+/// either way.
+pub fn run_key_sheets(req: KeySheetsRequest, tx: Sender<JobEvent>) {
+    let progress_tx = tx.clone();
+    let progress = move |p: &Progress| {
+        let _ = progress_tx.send(JobEvent::Progress(p.clone()));
+    };
+    let end = match ExamProject::open(&req.project, &req.options.operator) {
+        Err(e) => JobEvent::Finished(Err(key_not_applied(&e))),
+        Ok(mut p) => {
+            let before = saved_at(&p);
+            let added = p.add_key_sheets(&req.files, &req.options, &progress);
+            rerun_ended(
+                stood(added, saved_anyway(before, saved_at(&p))),
+                &tx,
+                |_| {},
+                |stands| {
+                    if stands {
+                        let said = key_sheets_added(&mut p, req.decisions, &req.names);
+                        let _ = tx.send(JobEvent::Summary(said));
+                        export_after(&mut p, req.export_to.as_deref(), &tx);
+                    }
+                    p.close()
+                },
+                &KEY_SHEETS,
+                &req.project,
+            )
+        }
+    };
+    let _ = tx.send(end);
+}
+
+/// Why applying key sheets failed, as its notice and its log say it: what went wrong
+/// ([`exam_message`]), then that the exam keeps its key and what to do.
+fn key_not_applied(e: &AppError) -> String {
+    format!(
+        "{}. The exam keeps the key it had. Check the key sheets, then read them again with Read \
+         key from answer sheet…",
+        exam_message(e, true)
+    )
+}
+
+/// What a run that grades a graded exam again (added scans, a roster, key sheets) says of itself
+/// as it ends ([`rerun_ended`]).
+struct Rerun {
+    /// What the run did once its change stands: "The scans were added and saved".
+    done: &'static str,
+    /// Why a run whose change does not stand failed, with what to do.
+    failed: fn(&AppError) -> String,
+}
+
+/// Scans added to a graded exam ([`run_append`]).
+const SCANS: Rerun = Rerun {
+    done: "The scans were added and saved",
+    failed: scans_not_added,
+};
+
+/// A roster given to a graded exam ([`run_set_roster`]).
+const ROSTER: Rerun = Rerun {
+    done: "The roster was added and saved",
+    failed: roster_not_added,
+};
+
+/// Key sheets confirmed in Setup, applied to a graded exam ([`run_key_sheets`]).
+const KEY_SHEETS: Rerun = Rerun {
+    done: "The key sheets were added and saved",
+    failed: key_not_applied,
+};
+
+/// Where the exam's latest saved snapshot stands in its audit log (`None`: none is recorded, or
+/// the exam is not open for writing): a run that saved the exam moved it on.
+fn saved_at(p: &ExamProject) -> Option<i64> {
+    p.store()?.snapshot_binding().ok().flatten().map(|b| b.seq)
+}
+
+/// Whether a run saved the exam, from where its saved snapshot stood before the run and stands
+/// after it ([`saved_at`]): it moved on, as the command line tells it. One that cannot be read
+/// after the run is not said saved.
+fn saved_anyway(before: Option<i64>, after: Option<i64>) -> bool {
+    after.is_some_and(|s| before != Some(s))
+}
+
+/// What a run's call gave (`ran`), as the run ends it ([`rerun_ended`]): a call that failed after
+/// the exam was saved with it (`saved`, [`saved_anyway`]: this computer's copy of the exam's
+/// checkpoint not kept, for one) stands as a call that did not fail, with no report of its own;
+/// one that saved nothing failed.
+fn stood<T>(ran: Result<T, AppError>, saved: bool) -> Result<Option<T>, AppError> {
+    match ran {
+        Ok(r) => Ok(Some(r)),
+        Err(_) if saved => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The event that ends a run that grades a graded exam again (`run`), from what its call gave
+/// (`ran`, [`stood`]: a call that failed after the exam was saved with it stands, with no report)
+/// and what `close` gave. A run whose change stands is said saved ([`JobEvent::Saved`]), then
+/// what its report says (`told`); `close` writes the exports of a run that stands (`true`), then
+/// closes the exam. A run that stands and was closed cleanly is done; one not closed cleanly says
+/// what it did and why the exam could not be closed ([`unclosed`]): the change stands. A run that
+/// does not stand says why it failed; a cancelled run, that it was.
+fn rerun_ended<T>(
+    ran: Result<Option<T>, AppError>,
+    tx: &Sender<JobEvent>,
+    told: impl FnOnce(&T),
+    close: impl FnOnce(bool) -> Result<(), AppError>,
+    run: &Rerun,
+    project: &Path,
+) -> JobEvent {
+    if let Ok(report) = &ran {
+        let _ = tx.send(JobEvent::Saved);
+        if let Some(r) = report {
+            told(r);
+        }
+    }
+    let closed = close(ran.is_ok());
+    match (ran, closed) {
+        (Err(AppError::Cancelled), _) => JobEvent::Cancelled,
+        (Ok(_), Ok(())) => JobEvent::Finished(Ok(project.to_path_buf())),
+        (Err(e), _) => JobEvent::Finished(Err((run.failed)(&e))),
+        // done and saved: only closing the exam after it failed
+        (Ok(_), Err(e)) => JobEvent::Finished(Err(unclosed(run.done, REOPEN, &e))),
+    }
+}
+
+/// Confirms the key of the key sheets just added to `p` (their originals stored with its scans,
+/// every page read again with them) with the decisions the instructor took on their rows in
+/// Setup, and says what became of it: the key version in force, or what still waits for the
+/// confirmation in Key from answer sheets. `files` names the key-sheet files.
+fn key_sheets_added(
+    p: &mut ExamProject,
+    decided: Vec<omr_app::model::KeyRowDecision>,
+    files: &str,
+) -> String {
+    // read again with the exam's own baselines: a row that now needs a decision is decided in
+    // Setup's Key from answer sheets (the exam stays held until then)
+    let r = match p.confirm_key_sheets(None, decided, None) {
+        Ok(r) => r,
+        // rows that now wait for a decision are decided there (the core names the command
+        // line's way)
+        Err(AppError::Review(_)) => {
+            return format!(
+                "The key sheets from {files} were added to the exam and wait for your \
+                 confirmation in Key from answer sheets: decide the highlighted rows there, then \
+                 confirm the key"
+            );
+        }
+        Err(e) => return key_sheets_waiting(files, &e),
+    };
+    if r.held {
+        return format!(
+            "The key sheets from {files} were added to the exam; {} still {} for your \
+             confirmation in Key from answer sheets",
+            r.waiting.join(" and "),
+            if r.waiting.len() == 1 {
+                "waits"
+            } else {
+                "wait"
+            }
+        );
+    }
+    let v = p.session.key.as_ref().map_or(0, |k| k.version);
+    let mut m = format!(
+        "Key version {v} in force: read from {files} (stored with the exam's scans), confirmed \
+         by you; the exam was graded again with them"
+    );
+    if !r.warnings.is_empty() {
+        m.push_str(&format!(
+            ". Check: {}",
+            crate::words::key_check_words(&r.warnings)
+        ));
+    }
+    if let Some(why) = p.session.release_blocked() {
+        m.push_str(&format!(
+            ". Release is still blocked: {}",
+            window_words(&why)
+        ));
+    }
+    m
+}
+
+/// Key sheets from `files` added to the exam whose key could not be confirmed with the decisions
+/// taken in Setup (`e` says why, [`exam_message`]): they wait for the confirmation in Key from
+/// answer sheets.
+fn key_sheets_waiting(files: &str, e: &AppError) -> String {
+    format!(
+        "The key sheets from {files} were added to the exam and wait for your confirmation in \
+         Key from answer sheets: {}",
+        exam_message(e, false)
+    )
+}
+
+/// Key sheets confirmed in Setup whose run could not start, `e` saying why (the exam could not
+/// be closed for the run, or the run itself could not start), in the same tone: the key sheets
+/// read went with the exam closed for the run and the exam keeps the key it had, so they are
+/// read again, as `then` says ([`READ_KEY_SHEETS_AGAIN`], [`CLOSE_OTHERS_THEN_READ_AGAIN`]).
+fn key_sheets_unstarted(e: BackendError, then: &str) -> BackendError {
+    let said = |why: String| {
+        format!(
+            "{}; the exam keeps the key it had. {then}",
+            why.trim_end_matches('.')
+        )
+    };
+    match e {
+        BackendError::NotFound(m) => BackendError::NotFound(said(m)),
+        BackendError::Invalid(m) => BackendError::Invalid(said(m)),
+        BackendError::Denied(m) => BackendError::Denied(said(m)),
+        BackendError::Failed(m) => BackendError::Failed(said(m)),
+    }
+}
+
+/// What to do when the exam could not be closed for the run that applies its key sheets: why
+/// says what stood in the way (a full disk, a folder Mizan may not write to).
+const READ_KEY_SHEETS_AGAIN: &str = "Read the key sheets again";
+
+/// What to do when the run that applies the key sheets could not start: other programs closed
+/// free what it needs.
+const CLOSE_OTHERS_THEN_READ_AGAIN: &str = "Close other programs, then read the key sheets again";
+
+/// Why closing an exam failed after the run saved what it did (`done`: "The scans were added
+/// and saved"), say when the disk filled up as the exports were written ([`exam_message`]): the
+/// change stands, and is said to, with what to do (`then`). The folder of Mizan's own data
+/// failing as the exam was closed is said as that folder's ([`data_folder_failure`]), whose
+/// remedy comes first: the disk is not what failed.
+fn unclosed(done: &str, then: &str, e: &AppError) -> String {
+    match data_folder_failure(e) {
+        Some(data) => format!(
+            "{data}. {done}, but the exam could not be closed cleanly: once that is done, {then}"
+        ),
+        None => format!(
+            "{}. {done}, but the exam could not be closed cleanly: free disk space if the disk \
+             is full, then {then}",
+            exam_message(e, true)
+        ),
+    }
+}
+
+/// The refusal to `what` ("add the scans") while the key read from the exam's key sheets waits
+/// for its confirmation, as the core refuses it, with this window's way to confirm it.
+fn key_waits(p: &ExamProject, what: &str) -> Result<(), BackendError> {
+    if p.session.key_unconfirmed() {
+        return Err(BackendError::Invalid(format!(
+            "The key read from the key sheets waits for your confirmation: confirm it in Setup \
+             (Key from answer sheets), or replace the whole key with Replace key…, then {what}"
+        )));
+    }
+    Ok(())
+}
+
+/// Why an exam could not be closed for the run that grades it again (added scans, a roster, key
+/// sheets), `e` saying why. The folder of Mizan's own data failing as it was closed
+/// ([`data_folder_failure`]) changed nothing, and the exam is open again as it was: that is said
+/// first, then why and what to do, never to open the exam again. Anything else as [`app_err`]
+/// says it.
+fn unclosed_for_run(e: AppError) -> BackendError {
+    match data_folder_failure(&e) {
+        Some(data) => BackendError::Failed(format!(
+            "Nothing was changed, and the exam is still open: {data}, then try again"
+        )),
+        None => app_err(e),
+    }
+}
+
+/// What a release that `e` stopped says. A release recorded before the folder of Mizan's own data
+/// could not keep the exam's checkpoint ([`data_folder_failure`]) stands: `released` says it
+/// ("Results released (key version 2, score run 0190a1b2c3d4…)"), then why that folder failed,
+/// and that the exports, written after the checkpoint, were not written, with the button that
+/// writes them. Anything else, or a release not recorded (`released` is `None`), as [`app_err`]
+/// says it.
+fn release_stopped(released: Option<&str>, e: AppError) -> Result<b::Released, BackendError> {
+    match (released, data_folder_failure(&e)) {
+        (Some(released), Some(data)) => Ok(b::Released {
+            text: format!(
+                "{released}. The exports were not written: {data}, then press Write all exports"
+            ),
+            exported: false,
+        }),
+        _ => Err(app_err(e)),
+    }
 }
 
 /// What to do once an exam that was not closed cleanly can be opened again.
 const REOPEN: &str = "open the exam again";
+
+/// An exam (`id`) that could not be saved and closed as the exams open were closed, with why
+/// ([`exam_message`]: the system's words, without the core's kinds of error).
+fn unclosed_line(id: &ExamId, e: &AppError) -> String {
+    format!("{id}: {}", exam_message(e, false))
+}
+
+/// An exam (`id`) that could not be saved and closed, `e` saying why: its line
+/// ([`unclosed_line`]), and whether the exam itself was saved, only this computer's copy of its
+/// checkpoint not kept ([`CHECKPOINT`]), which the core keeps once the exam is saved.
+pub fn unclosed_exam(id: &ExamId, e: &AppError) -> b::Unclosed {
+    let saved =
+        matches!(e, AppError::Store(m) if CHECKPOINT.iter().any(|(lead, _)| m.starts_with(lead)));
+    b::Unclosed {
+        line: unclosed_line(id, e),
+        saved,
+    }
+}
+
+/// How the window tries again to open an exam that could not be opened.
+const REFRESH: &str = "press Refresh (F5) on the Exams screen";
+
+/// Why an exam a newer version of Mizan saved does not open, wherever the window says it.
+const NEWER: &str = "This exam was saved by a newer version of Mizan, so this version cannot \
+                     open it. Update Mizan on this computer; nothing in the exam was changed";
 
 /// What a survey worker reports, tagged with the survey's generation ([`run_survey`]): counts
 /// only (no page's provisional result crosses).
@@ -371,6 +732,12 @@ struct NewCard {
 /// Why a survey stopped by the instructor has no result.
 const STOPPED: &str = "You stopped checking the scans: nothing is graded until they are checked";
 
+/// Why a survey of the card's scans ended without a result (`e`, [`exam_message`]), as the card
+/// says it.
+fn scans_unchecked(e: &AppError) -> String {
+    format!("The scans could not be checked: {}", exam_message(e, false))
+}
+
 impl NewCard {
     /// The survey of `inputs`, when it ended well.
     fn survey_of(&self, inputs: &SurveyInputs) -> Option<&Survey> {
@@ -436,7 +803,9 @@ fn card_issue(i: &omr_app::propose::Issue) -> b::CardIssue {
     }
 }
 
-/// "batch-2 · 4 files · 4 new pages · 60 → 64 booklets · 3 decisions kept · 0 conflicts".
+/// "batch-2 · 4 files · 4 new pages · 60 → 64 booklets · 3 decisions kept". A decision the run
+/// disagrees with (an answer or a student decided by hand that the new run reads otherwise) is
+/// kept and listed for review, and said so.
 fn append_summary(r: &omr_app::append::AppendReport) -> String {
     let mut parts = vec![
         r.batch.clone(),
@@ -447,17 +816,28 @@ fn append_summary(r: &omr_app::append::AppendReport) -> String {
             if r.new_pages == 1 { "" } else { "s" }
         ),
         format!("{} → {} booklets", r.booklets_before, r.booklets_after),
-        format!(
+    ];
+    // "0 decisions kept" beside a decision kept for review would contradict it
+    if r.carried_over > 0 || r.conflicts == 0 {
+        parts.push(format!(
             "{} decision{} kept",
             r.carried_over,
             if r.carried_over == 1 { "" } else { "s" }
-        ),
-    ];
+        ));
+    }
     if r.duplicates > 0 {
-        parts.push(format!("{} already imported (CAP-011)", r.duplicates));
+        parts.push(format!("{} already imported", r.duplicates));
     }
     if r.conflicts > 0 {
-        parts.push(format!("{} reread differently (SYS-032)", r.conflicts));
+        parts.push(format!(
+            "{} of yours {} with this run: kept, and listed for review",
+            plural(r.conflicts, "decision"),
+            if r.conflicts == 1 {
+                "disagrees"
+            } else {
+                "disagree"
+            }
+        ));
     }
     parts.join(" · ")
 }
@@ -482,7 +862,7 @@ fn roster_summary(r: &omr_app::append::RosterReport) -> String {
     }
     if r.conflicts > 0 {
         parts.push(format!(
-            "{} of yours {} with this run: kept, and listed for review (SYS-032)",
+            "{} of yours {} with this run: kept, and listed for review",
             plural(r.conflicts, "decision"),
             if r.conflicts == 1 {
                 "disagrees"
@@ -494,8 +874,15 @@ fn roster_summary(r: &omr_app::append::RosterReport) -> String {
     parts.join(" · ")
 }
 
-fn plural(n: usize, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+/// `names` as a list that stays short: the first three, then how many more ("a, b, c and 13
+/// more").
+fn named(names: &[&str]) -> String {
+    const SHOWN: usize = 3;
+    let shown = names[..names.len().min(SHOWN)].join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
 }
 
 /// What a background run is doing.
@@ -507,6 +894,9 @@ enum JobKind {
     /// A roster given to an existing project (every booklet identified again, as a new batch
     /// of the same scans), reopened from `project` when done.
     Roster { project: PathBuf, batch: u32 },
+    /// The key read from key sheets in Setup, applied to an existing project (the key sheets
+    /// added as a new batch, every page read again), reopened from `project` when done.
+    KeySheets { project: PathBuf, batch: u32 },
 }
 
 struct Job {
@@ -514,8 +904,14 @@ struct Job {
     kind: JobKind,
     rx: Receiver<JobEvent>,
     tracker: ProgressTracker,
+    /// Lines the log keeps on top, in order: the definition's warnings, then the Remark
+    /// import's, then what the scans given leave out ([`scans_left_out`]). The run's own lines
+    /// come below them and never push them out.
+    pinned: Vec<String>,
     /// Newest first.
     activity: Vec<String>,
+    /// Pages read turned upright so far (REG-002), counted in one line of `activity`.
+    turned: usize,
     outcome: Option<Result<PathBuf, String>>,
     /// Live sheet states by page ID, classified as the tracker does (auto, review, rejected).
     sheets: BTreeMap<String, u8>,
@@ -538,7 +934,9 @@ impl Job {
             kind,
             rx,
             tracker: ProgressTracker::default(),
+            pinned: Vec::new(),
             activity: Vec::new(),
+            turned: 0,
             outcome: None,
             sheets: BTreeMap::new(),
             cancel,
@@ -553,10 +951,29 @@ impl Job {
         self.outcome.is_none()
     }
 
-    /// The run holds an existing project (closed here until it reports): an added batch or a
-    /// roster.
+    /// The run's log as the Scan screen shows it: the pinned lines, then the run's own, newest
+    /// first.
+    fn log(&self) -> Vec<String> {
+        self.pinned.iter().chain(&self.activity).cloned().collect()
+    }
+
+    /// Where the run stands, as the Scan screen says it.
+    fn state(&self) -> b::BatchState {
+        match &self.outcome {
+            None => b::BatchState::Running,
+            Some(Ok(_)) => b::BatchState::Complete,
+            Some(Err(_)) if self.cancelled => b::BatchState::Cancelled,
+            Some(Err(_)) => b::BatchState::Failed,
+        }
+    }
+
+    /// The run holds an existing project (closed here until it reports): an added batch, a
+    /// roster or the key read from key sheets.
     fn is_append(&self) -> bool {
-        matches!(self.kind, JobKind::Append { .. } | JobKind::Roster { .. })
+        matches!(
+            self.kind,
+            JobKind::Append { .. } | JobKind::Roster { .. } | JobKind::KeySheets { .. }
+        )
     }
 
     fn sheet_counts(&self) -> b::SheetCounts {
@@ -582,6 +999,18 @@ struct Entry {
     snapshot_utc: String,
     pages: usize,
     page_stage_ms: f64,
+}
+
+/// An exam folder the workspace scan could not read, or a folder it could not enter: never a
+/// row, so it never opens.
+struct Unreadable {
+    /// The exam's `project.omrproj`, or the folder the scan could not enter (the exams folder
+    /// itself too): [`is_package`] tells them apart.
+    package: PathBuf,
+    /// The folder as the Exams screen names it ([`folder_name`]).
+    name: String,
+    /// Why, with what to do ([`unreadable_why`], [`folder_why`]).
+    why: String,
 }
 
 /// A page thumbnail's key: its project folder and page ID (a stored page never changes).
@@ -693,6 +1122,20 @@ struct Preview {
     paths: Vec<PathBuf>,
 }
 
+/// Where a confirmation of key sheets leaves them ([`Backend::confirm_key_sheets`]).
+enum Confirmed {
+    /// Done, in these words.
+    Said(String),
+    /// Every version of the key sheets read in Setup is confirmed: they are added to the exam
+    /// in the background ([`run_key_sheets`]), their files as named, with the decisions taken
+    /// on their rows.
+    Apply {
+        paths: Vec<PathBuf>,
+        names: String,
+        decided: Vec<omr_app::model::KeyRowDecision>,
+    },
+}
+
 impl Opened {
     fn new(
         p: ExamProject,
@@ -730,7 +1173,7 @@ impl Opened {
             Some(why) => Err(BackendError::Denied(format!(
                 "This exam is open read-only ({why}). Close the other program that has {} open \
                  (another window, or a command run on it), then reopen the exam",
-                self.dir.display()
+                whole_path(&self.dir)
             ))),
         }
     }
@@ -741,6 +1184,8 @@ pub struct AppBackend {
     operator: String,
     workspace: Option<PathBuf>,
     entries: Vec<Entry>,
+    /// The exam folders of the workspace that could not be read, in folder order.
+    unreadable: Vec<Unreadable>,
     opened: RefCell<BTreeMap<ExamId, Opened>>,
     /// Projects that failed to open, with the reason (shown instead of their screens).
     failed: RefCell<BTreeMap<ExamId, String>>,
@@ -774,8 +1219,17 @@ struct StabilityJob {
 }
 
 /// An omr-app error in this window's words ([`window_words`]: the core's commands and flags
-/// said as this window's controls).
+/// said as this window's controls; a system's error in its own words, [`system_words`]). The
+/// exam's folder, the folder of Mizan's own data ([`data_folder_failure`]; an account with none,
+/// [`no_data_folder`], which no retry helps), the disk or Mizan itself failing is a failure; the
+/// rest is a refusal.
 fn app_err(e: AppError) -> BackendError {
+    if let Some(none) = no_data_folder(&e, UNFINISHED) {
+        return BackendError::Failed(none);
+    }
+    if let Some(data) = data_folder_failure(&e) {
+        return BackendError::Failed(format!("{data}, then try again"));
+    }
     match e {
         AppError::NotFound(m) => BackendError::NotFound(format!(
             "{}. The item may have been resolved elsewhere: reopen the exam",
@@ -785,16 +1239,19 @@ fn app_err(e: AppError) -> BackendError {
             BackendError::Invalid(window_words(&m))
         }
         AppError::Input(m) => BackendError::Invalid(window_words(&m)),
-        AppError::Store(m) => BackendError::Denied(format!(
-            "The project store refused the change: {}. Check that the folder is writable and \
-             not open elsewhere, then reopen the exam",
-            window_words(&m)
+        AppError::Store(m) => BackendError::Failed(format!(
+            "The exam's folder refused the change: {}. Check that the folder is writable and \
+             not open in another program, then open the exam again",
+            system_words(&window_words(&m))
         )),
-        AppError::Io(e) => BackendError::Denied(format!(
-            "File error: {e}. Check that the project folder is writable and the disk is not full"
+        AppError::Io(e) => BackendError::Failed(format!(
+            "File error: {}. Check that the exam's folder is writable and the disk is not full",
+            system_words(&e.to_string())
         )),
-        AppError::Internal(m) => BackendError::Denied(format!(
-            "Internal error: {}. Nothing was changed; please report it with the project folder",
+        // the exam's folder holds the students' scans, names and numbers: never asked for
+        AppError::Internal(m) => BackendError::Failed(format!(
+            "Something went wrong inside Mizan: {}. Nothing was changed. Report this message and \
+             the version shown in Settings. Do not send the exam's folder: it holds student data",
             window_words(&m)
         )),
         AppError::Cancelled => BackendError::Denied(
@@ -803,12 +1260,134 @@ fn app_err(e: AppError) -> BackendError {
     }
 }
 
+/// Files of an export that could not be written, as a failure: `lead` ("The exports were not
+/// written") with why ([`export_stopped`]), then the button that writes them again.
+fn unwritten(e: AppError, lead: &str, button: &str) -> BackendError {
+    if matches!(e, AppError::Io(_)) || data_folder_failure(&e).is_some() {
+        return BackendError::Failed(format!(
+            "{lead}: {}, then press {button} again",
+            export_stopped(&e)
+        ));
+    }
+    app_err(e)
+}
+
+/// Why the parallel-run report was not written into `dir`, the folder typed for it, as Save
+/// report says it: the file of the report the system would not write (or the folder itself),
+/// with what to do about it, a copy of its new contents in the way to be taken away; a sync or
+/// network folder refused with the core's reason and what to do; the folder of Mizan's own data
+/// as [`data_folder_failure`] says it. Never the advice about the exam's folder, where the report
+/// is not written; the exam refusing to record it is said as any change of the exam is
+/// ([`app_err`]).
+fn report_not_written(e: AppError, dir: &Path) -> BackendError {
+    const LEAD: &str = "The report was not written";
+    const AGAIN: &str = "then press Save report again";
+    if let Some(data) = data_folder_failure(&e) {
+        return BackendError::Failed(format!("{LEAD}: {data}, {AGAIN}"));
+    }
+    match e {
+        AppError::Store(m) if m.starts_with("SYS-015") => {
+            BackendError::Invalid(format!("{LEAD}: {}, {AGAIN}", window_words(&m)))
+        }
+        AppError::Io(io) => {
+            let text = io.to_string();
+            let folder = dir.display().to_string();
+            // the file below `dir` the error names ("" for `dir` itself), and what went wrong
+            let (name, words) = text
+                .strip_prefix(folder.as_str())
+                .and_then(|rest| rest.split_once(": "))
+                .unwrap_or(("", text.as_str()));
+            let name = name.trim_start_matches(std::path::is_separator);
+            let at = if name.is_empty() {
+                dir.to_path_buf()
+            } else {
+                dir.join(name)
+            };
+            let todo = if name.ends_with(".tmp") {
+                "Remove what stands there, or choose another folder"
+            } else {
+                "Check that the folder is writable and the disk is not full, close any program \
+                 that has a file of the report open, or choose another folder"
+            };
+            BackendError::Failed(format!(
+                "{LEAD}: {}: {}. {todo}, {AGAIN}",
+                short_path(&at),
+                system_words(words)
+            ))
+        }
+        e => app_err(e),
+    }
+}
+
+/// Why an export stopped, in the core's words (a file it names comes with what to do about the
+/// usual cause: a full disk, on Windows a file open in Excel; the folder of Mizan's own data as
+/// [`data_folder_failure`] says it); or, when the exam's own folder refused its files (they are
+/// saved before the exports are written, and read where the save needs them), one of the exam's
+/// files that could not be read or saved ([`exam_file`]), with what to check once: the folder
+/// writable, no other program holding its files, the disk not full.
+fn export_stopped(e: &AppError) -> String {
+    const CHECK: &str = "Check that the exam's folder is writable and the disk is not full";
+    const HELD: &str = "Check that the exam's folder is writable, that no other program (a \
+                        backup or sync program, for example) has its files open, and that the \
+                        disk is not full";
+    match e {
+        AppError::Io(io) if io.raw_os_error().is_some() => {
+            format!("{}. {CHECK}", system_words(&io.to_string()))
+        }
+        e => match exam_file(e, false) {
+            Some(file) => format!("{file}. {HELD}"),
+            None => app_message(e),
+        },
+    }
+}
+
+/// The files of the exam's earlier export that an export took away, as a list that stays short
+/// ([`named`]); `None` when it took none away.
+fn removed_list(removed: &[String]) -> Option<String> {
+    let names: Vec<&str> = removed.iter().map(String::as_str).collect();
+    (!names.is_empty()).then(|| named(&names))
+}
+
+/// What an export wrote, for the status line and the Exports bar: how many files where, the
+/// two to open to read or print (Excel opens a CSV without the leading zeros of student numbers,
+/// and on some systems garbles its Arabic), what the CSVs are for, then the Blackboard upload
+/// and the NCAAA course report tables when they were written, and last the files of the exam's
+/// earlier export it took away (`removed`: those of a key since replaced, for one). An exam not
+/// scored yet has no results to read.
+fn exported(files: &[String], removed: &[String], folder: &str) -> String {
+    let named = |start: &str, end: &str| {
+        files
+            .iter()
+            .find(|f| f.starts_with(start) && f.ends_with(end))
+    };
+    let blackboard = files.iter().any(|f| f == omr_app::export::BLACKBOARD_FILE);
+    let mut text = format!("Wrote {} files to {folder}.", files.len());
+    if let (Some(book), Some(report)) = (named("results", ".xlsx"), named("report", ".html")) {
+        text += &format!(
+            " To read or print, open {book} and {report}; the .csv files are for {}other \
+             programs.",
+            if blackboard { "Blackboard and " } else { "" }
+        );
+    }
+    if blackboard {
+        text += &format!(" Blackboard upload: {}.", omr_app::export::BLACKBOARD_FILE);
+    }
+    if let Some(tables) = named("tp154", ".xlsx") {
+        text += &format!(" NCAAA course report tables: {tables}.");
+    }
+    if let Some(gone) = removed_list(removed) {
+        text += &format!(" Removed from the earlier export: {gone}.");
+    }
+    text
+}
+
 impl AppBackend {
     fn empty(operator: &str, workspace: Option<PathBuf>) -> Self {
         Self {
             operator: operator.to_string(),
             workspace,
             entries: Vec::new(),
+            unreadable: Vec::new(),
             opened: RefCell::new(BTreeMap::new()),
             failed: RefCell::new(BTreeMap::new()),
             job: None,
@@ -832,22 +1411,30 @@ impl AppBackend {
         self.thumbs.borrow_mut().background = true;
     }
 
-    /// True while `exam`'s project is closed for an added batch.
     /// Why `exam` has no project open, once [`AppBackend::with`] found none: it is being
-    /// graded, its grading failed or its folder could not be opened, or it is not graded.
+    /// graded, its folder could not be opened, its grading did not finish, or it is not graded.
     fn closed_reason(&self, exam: &ExamId) -> String {
-        if self
-            .job
-            .as_ref()
-            .is_some_and(|j| &j.exam == exam && j.running())
-        {
+        let job = self.job.as_ref().filter(|j| &j.exam == exam);
+        let grading = job.filter(|j| matches!(j.kind, JobKind::Grade { .. }));
+        if job.is_some_and(Job::running) {
             "The exam is being graded: it opens here when the Scan screen says the batch is \
              complete"
                 .to_string()
         } else if let Some(why) = self.failed.borrow().get(exam) {
             why.clone()
+        } else if let Some(j) = grading
+            && let Some(Err(why)) = &j.outcome
+        {
+            // saved, but not closed cleanly: the run's own words
+            if j.saved {
+                why.clone()
+            } else {
+                "Grading did not finish: the activity log on the Scan screen says why. Correct \
+                 it and grade the exam again with New exam"
+                    .to_string()
+            }
         } else {
-            "No graded project is open for this exam".to_string()
+            "Nothing of this exam is graded yet".to_string()
         }
     }
 
@@ -855,8 +1442,9 @@ impl AppBackend {
         self.busy_text(exam).is_some()
     }
 
-    /// What holds `exam` while a run grades it again (scans added, a roster matched), named
-    /// as the rest of the window names it; `None` when nothing does.
+    /// What holds `exam` while a run grades it again (scans added, a roster matched, the key
+    /// from key sheets applied), named as the rest of the window names it; `None` when nothing
+    /// does.
     fn busy_text(&self, exam: &ExamId) -> Option<String> {
         let j = self
             .job
@@ -865,19 +1453,78 @@ impl AppBackend {
         let name = self.job_name(j);
         Some(match j.kind {
             JobKind::Roster { .. } => format!("The roster of {name} is being matched"),
+            JobKind::KeySheets { .. } => format!("The key of {name} is being applied"),
             _ => format!("Scans are being added to {name}"),
         })
     }
 
     /// Every graded exam below `workspace` (folders holding `project.omrproj`, via
-    /// `omr_app::vm::list_exams`), newest first. Projects open read-write when first shown.
+    /// `omr_app::vm::exams_folder`), newest first; the exam folders that could not be read are
+    /// named instead ([`Backend::unreadable_exams`]). Projects open read-write when first shown.
     pub fn workspace(workspace: &Path, operator: &str) -> Self {
         let mut me = Self::empty(operator, Some(workspace.to_path_buf()));
-        for (dir, summary) in vm::list_exams(workspace) {
+        for (dir, summary) in me.read_folder(workspace) {
             me.add_entry(dir, summary, None);
         }
         me.default = me.entries.first().map(|e| e.id.clone());
         me
+    }
+
+    /// The exams below `ws` that could be read, newest first; the exam folders that could not
+    /// be read, and the folders the listing could not enter, are kept, with why, to be named in
+    /// their place.
+    fn read_folder(&mut self, ws: &Path) -> Vec<(PathBuf, vm::ExamSummary)> {
+        let folder = vm::exams_folder(ws);
+        self.unreadable = folder
+            .unreadable
+            .into_iter()
+            .map(|(package, e)| Unreadable {
+                name: folder_name(ws, &package),
+                why: if is_package(&package) {
+                    unreadable_why(&e)
+                } else {
+                    folder_why(&package, &e)
+                },
+                package,
+            })
+            .collect();
+        folder.listed
+    }
+
+    /// The exam folders that could not be read, for a status message ("1 exam folder could not
+    /// be read: cs299-quiz-9"; three named, and how many more; "folder" when one is a folder the
+    /// listing could not enter), but those of `said` (named when the folder was read before)
+    /// that still could not be read for the same reason; `None` when none is left. The exams
+    /// folder `ws` itself, which the message names first, is said without its name: "it could
+    /// not be read", or "it and 1 folder could not be read: sec2".
+    fn unreadable_said(&self, ws: &Path, said: &[Unreadable]) -> Option<String> {
+        let (itself, new): (Vec<&Unreadable>, Vec<&Unreadable>) = self
+            .unreadable
+            .iter()
+            .filter(|u| {
+                !said
+                    .iter()
+                    .any(|s| s.package == u.package && s.why == u.why)
+            })
+            .partition(|u| u.package == ws);
+        let names: Vec<&str> = new.iter().map(|u| u.name.as_str()).collect();
+        let what = if new.iter().all(|u| is_package(&u.package)) {
+            "exam folder"
+        } else {
+            "folder"
+        };
+        let others = (!names.is_empty()).then(|| {
+            format!(
+                "{} could not be read: {}",
+                plural(names.len(), what),
+                named(&names)
+            )
+        });
+        match (itself.is_empty(), others) {
+            (true, others) => others,
+            (false, None) => Some("it could not be read".to_string()),
+            (false, Some(others)) => Some(format!("it and {others}")),
+        }
     }
 
     /// One graded project: `dir` is the exam folder or its `project.omrproj`. Its exams folder
@@ -888,7 +1535,7 @@ impl AppBackend {
         let dir = std::path::absolute(&dir).unwrap_or(dir);
         let workspace = dir.parent().and_then(Path::parent).map(Path::to_path_buf);
         let mut me = Self::empty(operator, workspace);
-        let (p, read_only) = open_project(&dir, operator)?;
+        let (p, read_only) = open_project(&dir, operator, "start Mizan")?;
         let summary = p.summary_vm();
         let id = me.add_entry(dir.clone(), summary, Some(&p));
         me.opened.borrow_mut().insert(
@@ -913,18 +1560,21 @@ impl AppBackend {
             Some(w) => Self::workspace(w, operator),
             None => Self::empty(operator, None),
         };
-        let exam = me.start_grade_job(definition, rx, cancel);
+        let exam = me.start_grade_job(definition, rx, cancel, Vec::new());
         me.default = Some(exam);
         me
     }
 
     /// Shows a grading run of `definition` whose worker reports on `rx` (and stops on
-    /// `cancel`); returns its exam ID.
+    /// `cancel`); returns its exam ID. `first` are the lines its log shows first: the
+    /// definition's warnings, then the Remark import's, then what the scans and the key sheets
+    /// leave out.
     fn start_grade_job(
         &mut self,
         definition: &ExamDefinition,
         rx: Receiver<JobEvent>,
         cancel: Cancel,
+        first: Vec<String>,
     ) -> ExamId {
         // the same definition graded again into another folder is another exam on the dashboard
         let mut exam = ExamId(definition.exam_id.to_string());
@@ -941,10 +1591,9 @@ impl AppBackend {
             rx,
             cancel,
         );
-        job.activity.push(format!(
-            "{} · queued for grading",
-            snapshot_label(&omr_app::pipeline::now_utc())
-        ));
+        let now = snapshot_label(&omr_app::pipeline::now_utc());
+        job.activity.push(format!("{now} · queued for grading"));
+        job.pinned = first.iter().map(|l| format!("{now} · {l}")).collect();
         self.job = Some(job);
         exam
     }
@@ -1126,10 +1775,7 @@ impl AppBackend {
                     s.outcome = Some(match r {
                         Ok(survey) => Ok((survey, took)),
                         Err(AppError::Cancelled) => Err(STOPPED.into()),
-                        Err(e) => Err(format!(
-                            "The scans could not be checked: {}",
-                            app_message(&e)
-                        )),
+                        Err(e) => Err(scans_unchecked(&e)),
                     });
                     changed = true;
                 }
@@ -1218,7 +1864,8 @@ impl AppBackend {
                     .as_ref()
                     .map(|a| format!("{}: {}", a.label, a.text))
             })
-            .or_else(|| p.blocker())
+            // the question it repeats is shown in these words too (`card_issue`)
+            .or_else(|| p.blocker().map(|b| window_words(&b)))
             .or_else(|| {
                 p.inputs.is_none().then(|| {
                     "The card is not complete: give the scans and answer its questions".into()
@@ -1286,14 +1933,17 @@ impl AppBackend {
         })
     }
 
-    /// What the running job grades: the course and title of a new exam, else its exam.
+    /// What the running job grades: the course and title of a new exam, else its exam; a run of
+    /// its own in the sentence that names it ([`isolate`]).
     fn job_name(&self, j: &Job) -> String {
         let named = |course: &str, title: &str| {
-            Some(format!("{course} {title}").trim().to_string()).filter(|s| !s.is_empty())
+            Some(format!("{course} {title}").trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| isolate(&s))
         };
         match &j.kind {
             JobKind::Grade { definition } => named(&definition.course_code, &definition.title),
-            JobKind::Append { .. } | JobKind::Roster { .. } => self
+            JobKind::Append { .. } | JobKind::Roster { .. } | JobKind::KeySheets { .. } => self
                 .entries
                 .iter()
                 .find(|e| e.id == j.exam)
@@ -1334,7 +1984,7 @@ impl AppBackend {
             return Err(BackendError::Invalid(format!(
                 "{} holds an exam already: the card now proposes another folder; check it, then \
                  grade the exam",
-                p.folder.display()
+                whole_path(&p.folder)
             )));
         }
         let Some(spawn) = self.spawn.as_ref() else {
@@ -1344,7 +1994,14 @@ impl AppBackend {
         };
         // the proposal's inputs, checked by the same rules once more: the definition graded
         let (definition, warnings) = omr_app::define::define(&inputs).map_err(app_err)?;
-        let files = omr_app::ingest::collect_paths(&given.scans).map_err(app_err)?;
+        let found = omr_app::ingest::collect_inputs(&given.scans).map_err(app_err)?;
+        let files = match found.files.len() {
+            // no scan file in them: refused in the core's words, which say what to check
+            0 => omr_app::ingest::collect_paths(&given.scans)
+                .map_err(app_err)?
+                .len(),
+            n => n,
+        };
         let cancel = Cancel::default();
         let req = GradeRequest {
             definition: definition.clone(),
@@ -1367,18 +2024,13 @@ impl AppBackend {
                 "Cannot start the grading worker ({e}); close other programs and try again"
             ))
         })?;
-        let exam = self.start_grade_job(&definition, rx, cancel);
-        if let Some(job) = self.job.as_mut() {
-            let now = snapshot_label(&omr_app::pipeline::now_utc());
-            for w in warnings {
-                job.activity.insert(0, format!("{now} · {w}"));
-            }
-            if let Some(imp) = &given.remark {
-                for line in remark_activity(imp) {
-                    job.activity.insert(0, format!("{now} · {line}"));
-                }
-            }
+        let mut first: Vec<String> = warnings.iter().map(|w| definition_note(w)).collect();
+        if let Some(imp) = &given.remark {
+            first.extend(remark_activity(imp));
         }
+        first.extend(scans_left_out(&given.scans, &found));
+        first.extend(key_sheets_left_out(&p.key_sheets));
+        let exam = self.start_grade_job(&definition, rx, cancel, first);
         // the import and the card are used up: the next exam starts afresh (its answers kept
         // for Edit and grade again)
         self.remark_new = None;
@@ -1402,8 +2054,8 @@ impl AppBackend {
             exam,
             format!(
                 "Grading {} into {}{key}",
-                plural(files.len(), "scan file"),
-                p.folder.display()
+                plural(files, "scan file"),
+                whole_path(&p.folder)
             ),
         ))
     }
@@ -1472,15 +2124,20 @@ impl AppBackend {
         id
     }
 
-    /// Opens `exam` on first use; `None` when it is unknown, failed to open or is closed for an
-    /// added batch (it reopens when the batch is done).
+    /// Opens `exam` on first use, and again, as it was last saved, once its store has refused a
+    /// change (it refuses every later one); `None` when it is unknown, failed to open or is closed
+    /// for an added batch (it reopens when the batch is done).
     fn with<R>(&self, exam: &ExamId, f: impl FnOnce(&Opened) -> R) -> Option<R> {
         if self.busy(exam) {
             return None;
         }
+        let lost = self.opened.borrow().get(exam).is_some_and(|o| o.p.lost());
+        if lost {
+            self.opened.borrow_mut().remove(exam);
+        }
         if !self.opened.borrow().contains_key(exam) && !self.failed.borrow().contains_key(exam) {
             let dir = self.entries.iter().find(|e| &e.id == exam)?.dir.clone();
-            match open_project(&dir, &self.operator) {
+            match open_project(&dir, &self.operator, REFRESH) {
                 Ok((p, ro)) => {
                     self.opened
                         .borrow_mut()
@@ -1526,7 +2183,8 @@ impl AppBackend {
 
     /// Makes sure the flag stability of `exam`'s current score run is known or being computed
     /// (§12.2, §12.3): a background job on the binary's threads, never on the synchronous
-    /// regrade path; without a spawner (headless tests) it runs here, once per score run.
+    /// regrade path, whatever the flags (its resamples give every item's confidence interval
+    /// too); without a spawner (headless tests) it runs here, once per score run.
     fn ensure_stability(&self, exam: &ExamId) {
         let Some((run_id, known)) = self.with(exam, Opened::stability_state).flatten() else {
             return;
@@ -1543,9 +2201,7 @@ impl AppBackend {
         let Some((run_id, data, flags)) = self.with(exam, Opened::stability_input).flatten() else {
             return;
         };
-        if let Some(spawn) = &self.spawn
-            && flags.iter().any(|f| f.rank() <= 4)
-        {
+        if let Some(spawn) = &self.spawn {
             let (tx, rx) = std::sync::mpsc::channel();
             let work: Box<dyn FnOnce() + Send> = Box::new(move || {
                 let report = omr_analytics::stability_job(
@@ -1564,7 +2220,7 @@ impl AppBackend {
                 return;
             }
         }
-        // no thread to run it on (or nothing to assess): here, once per score run
+        // no thread to run it on: here, once per score run
         let Some((run_id, data, flags)) = self.with(exam, Opened::stability_input).flatten() else {
             return;
         };
@@ -1629,12 +2285,13 @@ impl AppBackend {
             return Some(match (opened.get(exam), &j.outcome) {
                 // finished and open: the whole batch from the session (codes, reconciliation,
                 // timings), after the run's own activity lines (a refused added batch leaves
-                // the exam as it was, with the reason on top)
+                // the exam as it was, with the reason on top), and how the run ended
                 (Some(o), Some(_)) => {
                     let mut b = o.batch(exam);
-                    let mut activity = j.activity.clone();
+                    let mut activity = j.log();
                     activity.append(&mut b.activity);
                     b.activity = activity;
+                    b.state = j.state();
                     b
                 }
                 (o, _) => job_batch(j, o),
@@ -1760,7 +2417,7 @@ impl AppBackend {
                         Progress::Stage(s) => job.activity.insert(0, format!("{now} · {s}")),
                         Progress::Finished { total_ms } => job
                             .activity
-                            .insert(0, format!("{now} · recognised in {total_ms:.0} ms")),
+                            .insert(0, format!("{now} · {}", graded_in(*total_ms))),
                         Progress::Page { page, .. } => {
                             // the tracker's classification, kept for every page (the tracker
                             // keeps only the latest thumbnails)
@@ -1775,15 +2432,18 @@ impl AppBackend {
                                 _ => 0,
                             };
                             job.sheets.insert(page.page_id.clone(), state);
-                            // page notices that never reach the queue (§8.3 orientation)
+                            // page notices that never reach the queue (§8.3 orientation), counted
+                            // in one line that moves up as it grows
                             if let Some((code, AppSeverity::Info)) = &page.worst_code
                                 && code == "REG-002"
                             {
+                                job.turned += 1;
+                                job.activity.retain(|l| !l.contains(" · REG-002 · "));
                                 job.activity.insert(
                                     0,
                                     format!(
-                                        "{now} · page {} · REG-002 read turned upright",
-                                        short_page(&page.page_id)
+                                        "{now} · REG-002 · {} read turned upright",
+                                        plural(job.turned, "page")
                                     ),
                                 );
                             }
@@ -1808,9 +2468,12 @@ impl AppBackend {
                     let now = snapshot_label(&omr_app::pipeline::now_utc());
                     let line = match &r {
                         Ok(e) => format!(
-                            "wrote {} to {}",
+                            "wrote {} to {}{}",
                             plural(e.files, "export file"),
-                            short_path(&e.dir)
+                            short_path(&e.dir),
+                            removed_list(&e.removed)
+                                .map(|gone| format!("; removed from the earlier export: {gone}"))
+                                .unwrap_or_default()
                         ),
                         Err(why) => why.clone(),
                     };
@@ -1832,7 +2495,10 @@ impl AppBackend {
                             "cancelled: the exam's results are as they were; nothing was added"
                         }
                         JobKind::Roster { .. } => {
-                            "cancelled: the exam is as it was; no roster was added"
+                            "cancelled: no roster was added; the exam keeps the roster it had"
+                        }
+                        JobKind::KeySheets { .. } => {
+                            "cancelled: no key sheet was added; the exam keeps the key it had"
                         }
                     }
                     .to_string()));
@@ -1866,17 +2532,21 @@ impl AppBackend {
         }
         job.outcome = Some(r.clone());
         job.cancelled = cancelled;
-        // a new project opens on success; an added batch or a roster reopens its project
-        // either way (a refused or cancelled run leaves the exam as it was)
+        // a new project opens on success; an added batch, a roster or key sheets reopen their
+        // project either way (a refused or cancelled run leaves the exam as it was, a saved one
+        // reopens with what it saved)
         let dir = match (&job.kind, r) {
-            (JobKind::Append { project, .. } | JobKind::Roster { project, .. }, _) => {
-                Some(project.clone())
-            }
+            (
+                JobKind::Append { project, .. }
+                | JobKind::Roster { project, .. }
+                | JobKind::KeySheets { project, .. },
+                _,
+            ) => Some(project.clone()),
             (JobKind::Grade { .. }, Ok(dir)) => Some(dir),
             (JobKind::Grade { .. }, Err(_)) => None,
         };
         if let Some(dir) = dir {
-            match open_project(&dir, &self.operator) {
+            match open_project(&dir, &self.operator, REFRESH) {
                 Ok((p, ro)) => {
                     let summary = p.summary_vm();
                     // the job's exam ID stays, so the open screens stay on it
@@ -1954,7 +2624,12 @@ impl AppBackend {
                 ),
                 JobKind::Roster { .. } => (
                     format!("The roster of {name} was not added"),
-                    "Cancelled: the exam is as it was.".to_string(),
+                    "Cancelled: the exam keeps the roster it had.".to_string(),
+                    vec![S::ScanLog],
+                ),
+                JobKind::KeySheets { .. } => (
+                    format!("The key of {name} was not applied"),
+                    "Cancelled: the exam keeps the key it had.".to_string(),
                     vec![S::ScanLog],
                 ),
             };
@@ -1979,9 +2654,13 @@ impl AppBackend {
                 (JobKind::Roster { .. }, true) => {
                     format!("Roster added to {name}, but the exam was not closed cleanly")
                 }
+                (JobKind::KeySheets { .. }, true) => {
+                    format!("Key sheets added to {name}, but the exam was not closed cleanly")
+                }
                 (JobKind::Grade { .. }, false) => format!("Grading {name} failed"),
                 (JobKind::Append { .. }, false) => format!("Adding scans to {name} failed"),
                 (JobKind::Roster { .. }, false) => format!("The roster of {name} was not added"),
+                (JobKind::KeySheets { .. }, false) => format!("The key of {name} was not applied"),
             };
             let steps = if new_exam && !j.saved {
                 vec![S::GradeAgain, S::ScanLog]
@@ -2000,7 +2679,8 @@ impl AppBackend {
             (
                 s.booklets.len(),
                 s.key_unconfirmed(),
-                s.definition.key_inferred(),
+                // the key in force: one confirmed from key sheets replaces an inferred one
+                s.key.as_ref().is_some_and(|k| k.inferred),
             )
         });
         let Some((booklets, held, inferred)) = opened else {
@@ -2033,22 +2713,33 @@ impl AppBackend {
             None => None,
         };
         let mut parts = Vec::new();
+        let key_sheets = matches!(j.kind, JobKind::KeySheets { .. });
         let (outcome, title) = match j.kind {
             JobKind::Grade { .. } if held => (b::JobOutcome::Graded, format!("{name} is read")),
             JobKind::Grade { .. } => (b::JobOutcome::Graded, format!("{name} is graded")),
             JobKind::Append { .. } => (b::JobOutcome::Added, format!("Scans added to {name}")),
             JobKind::Roster { .. } => (b::JobOutcome::Roster, format!("Roster added to {name}")),
+            JobKind::KeySheets { .. } if held => (
+                b::JobOutcome::KeyApplied,
+                format!("Key sheets added to {name}"),
+            ),
+            JobKind::KeySheets { .. } => {
+                (b::JobOutcome::KeyApplied, format!("Key applied to {name}"))
+            }
         };
         match &j.summary {
             Some(line) => parts.push(line.clone()),
             None => parts.push(plural(booklets, "booklet")),
         }
         if held {
-            parts.push(
-                "the key from the key sheets waits for your confirmation in Setup: nothing is \
-                 scored until then"
-                    .into(),
-            );
+            // key sheets applied say themselves what still waits for the confirmation
+            if !(key_sheets && j.summary.is_some()) {
+                parts.push(
+                    "the key from the key sheets waits for your confirmation in Setup: nothing \
+                     is scored until then"
+                        .into(),
+                );
+            }
         } else {
             parts.push(review);
         }
@@ -2107,17 +2798,13 @@ impl AppBackend {
         }
         // the core refuses a batch while the key read from key sheets waits: said here first,
         // with this window's way to confirm it, before the exam is closed for the worker
-        let (project, batch, threads) = self.close_for_worker(exam, |p| {
-            if p.session.key_unconfirmed() {
-                return Err(BackendError::Invalid(
-                    "The key read from the key sheets waits for your confirmation: confirm it in \
-                     Setup (Key from answer sheets), or replace the whole key with Replace key…, \
-                     then add the scans"
-                        .into(),
-                ));
-            }
-            Ok(())
-        })?;
+        let (project, batch, threads) =
+            self.close_for_worker(exam, |p| key_waits(p, "add the scans"))?;
+        // what the scans given leave out heads the run's log; a path the run cannot take at all
+        // (not there, a folder that cannot be read) it refuses itself, in its own words
+        let left_out = omr_app::ingest::collect_inputs(inputs)
+            .map(|found| scans_left_out(inputs, &found))
+            .unwrap_or_default();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Cancel::default();
         let req = AppendRequest {
@@ -2158,6 +2845,7 @@ impl AppBackend {
             "{now} · batch-{batch} · adding {}; every page is graded again",
             names.join(", ")
         ));
+        job.pinned = left_out.iter().map(|l| format!("{now} · {l}")).collect();
         self.job = Some(job);
         Ok(format!(
             "Adding scans as batch {batch}: the exam is graded again with them in the background; \
@@ -2190,7 +2878,7 @@ impl AppBackend {
         if let Err(e) = o.p.close() {
             // nothing was handed over: reopen it as it was
             self.with(exam, |_| ());
-            return Err(app_err(e));
+            return Err(unclosed_for_run(e));
         }
         Ok((project, batch, threads))
     }
@@ -2208,27 +2896,21 @@ impl AppBackend {
                 "This window cannot start background work".into(),
             ));
         }
-        // read and checked here first, as the run imports it: a refused roster changes nothing
-        let rows = omr_app::define::read_roster_path(path).map_err(app_err)?;
+        // read and checked here first, as the run imports it: a refused roster changes nothing,
+        // and says which lines of the file to correct
+        let roster = omr_app::define::read_roster_file(path).map_err(app_err)?;
         let (project, batch, threads) = self.close_for_worker(exam, |p| {
-            if p.session.key_unconfirmed() {
-                return Err(BackendError::Invalid(
-                    "The key read from the key sheets waits for your confirmation: confirm it in \
-                     Setup (Key from answer sheets), or replace the whole key with Replace key…, \
-                     then add the roster"
-                        .into(),
-                ));
-            }
+            key_waits(p, "add the roster")?;
             let mut def = p.session.definition.clone();
-            def.import_roster(rows.clone()).map_err(app_err)?;
+            def.import_roster_file(roster.clone()).map_err(app_err)?;
             Ok(())
         })?;
-        let students = rows.len();
+        let students = roster.students.len();
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = Cancel::default();
         let req = RosterRequest {
             project: project.clone(),
-            rows,
+            file: roster,
             options: GradeOptions {
                 threads,
                 project_dir: None,
@@ -2267,6 +2949,71 @@ impl AppBackend {
         ))
     }
 
+    /// Starts applying the key sheets read in Setup to `exam` once every version is confirmed
+    /// there (see [`Backend::confirm_key_sheets`]): `paths` are added to the exam as its key
+    /// sheets and every page is read again with them in the background, then their key is
+    /// confirmed with the decisions `decided` on their rows. `names` names the files.
+    fn start_key_sheets(
+        &mut self,
+        exam: &ExamId,
+        paths: Vec<PathBuf>,
+        names: String,
+        decided: Vec<omr_app::model::KeyRowDecision>,
+    ) -> Result<String, BackendError> {
+        if self.spawn.is_none() {
+            return Err(BackendError::Denied(
+                "This window cannot start background work".into(),
+            ));
+        }
+        // an exam that cannot be closed for the run is reopened as it was saved, without the key
+        // sheets read
+        let (project, batch, threads) = self
+            .close_for_worker(exam, |_| Ok(()))
+            .map_err(|e| key_sheets_unstarted(e, READ_KEY_SHEETS_AGAIN))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Cancel::default();
+        let activity =
+            format!("batch-{batch} · applying the key from {names}; every page is read again");
+        let req = KeySheetsRequest {
+            project: project.clone(),
+            files: paths,
+            names,
+            decisions: decided,
+            options: GradeOptions {
+                threads,
+                project_dir: None,
+                snapshot_utc: None,
+                operator: self.operator.clone(),
+                max_pages: None,
+                cancel: cancel.clone(),
+            },
+            export_to: self
+                .auto_export
+                .then(|| project.parent().map(Path::to_path_buf))
+                .flatten(),
+        };
+        let started = (self.spawn.as_ref().expect("checked above"))(Box::new(move || {
+            run_key_sheets(req, tx)
+        }));
+        if let Err(e) = started {
+            self.with(exam, |_| ());
+            return Err(key_sheets_unstarted(
+                BackendError::Denied(format!("Cannot start the grading worker ({e})")),
+                CLOSE_OTHERS_THEN_READ_AGAIN,
+            ));
+        }
+        let now = snapshot_label(&omr_app::pipeline::now_utc());
+        let mut job = Job::new(
+            exam.clone(),
+            JobKind::KeySheets { project, batch },
+            rx,
+            cancel,
+        );
+        job.activity.push(format!("{now} · {activity}"));
+        self.job = Some(job);
+        Ok("Applying the key: every page is read again. The Scan screen follows it.".into())
+    }
+
     /// Lists the exams below `dir` in place of the folder open (see
     /// [`Backend::open_workspace`]); the exams open are saved and closed first.
     fn open_folder(&mut self, dir: &Path) -> Result<String, BackendError> {
@@ -2279,11 +3026,10 @@ impl AppBackend {
         if !dir.is_dir() {
             return Err(BackendError::Invalid(format!(
                 "{}: no such folder; choose the folder that holds your exam folders",
-                dir.display()
+                whole_path(dir)
             )));
         }
-        let dir = std::path::absolute(dir)
-            .map_err(|e| BackendError::Invalid(format!("{}: {e}", dir.display())))?;
+        let dir = std::path::absolute(dir).map_err(|e| path_refused(dir, &e))?;
         let unclosed = self.close_all();
         // nothing of the last folder stays: its exams, a finished run's view, a held import
         self.entries.clear();
@@ -2293,24 +3039,32 @@ impl AppBackend {
         self.reset_new_exam();
         self.reloaded.clear();
         self.stability_jobs.borrow_mut().clear();
-        for (d, summary) in vm::list_exams(&dir) {
+        for (d, summary) in self.read_folder(&dir) {
             self.add_entry(d, summary, None);
         }
         self.default = self.entries.first().map(|e| e.id.clone());
-        let what = match self.entries.len() {
-            0 => format!(
+        let what = match (self.entries.len(), self.unreadable_said(&dir, &[])) {
+            (0, None) => format!(
                 "Opened {}: no exams in it yet; grade one with New exam",
                 short_path(&dir)
             ),
-            n => format!("Opened {}: {}", short_path(&dir), plural(n, "exam")),
+            (n, None) => format!("Opened {}: {}", short_path(&dir), plural(n, "exam")),
+            // exam folders that could not be read: the folder is not said to have none
+            (0, Some(unread)) => format!("Opened {}: {unread}", short_path(&dir)),
+            (n, Some(unread)) => format!(
+                "Opened {}: {}; {unread}",
+                short_path(&dir),
+                plural(n, "exam")
+            ),
         };
         self.workspace = Some(dir);
         Ok(if unclosed.is_empty() {
             what
         } else {
+            let lines: Vec<&str> = unclosed.iter().map(|u| u.line.as_str()).collect();
             format!(
                 "{what}. Not saved and closed properly: {}",
-                unclosed.join("; ")
+                lines.join("; ")
             )
         })
     }
@@ -2322,26 +3076,44 @@ impl AppBackend {
                 "No exams folder is open: open one with Open folder…".into(),
             ));
         };
-        let listed = vm::list_exams(&ws);
+        // the exam folders named when the folder was read last: the Exams screen still names
+        // them, so the message names one again only when it now could not be read for another
+        // reason
+        let said = std::mem::take(&mut self.unreadable);
+        let listed = self.read_folder(&ws);
         let open: BTreeSet<ExamId> = self.opened.borrow().keys().cloned().collect();
         let running = self
             .job
             .as_ref()
             .filter(|j| j.running())
             .map(|j| j.exam.clone());
-        // an exam open here (or being graded) stays even when its folder is not listed
+        // an exam open here (or being graded) stays even when its folder is not listed; one that
+        // could not be opened is tried again below, and one that can no longer be read, or lies
+        // below a folder the listing can no longer enter, is named, not said to be gone
         let mut gone = 0;
+        let mut retry = Vec::new();
         for e in std::mem::take(&mut self.entries) {
+            let failed = self.failed.borrow_mut().remove(&e.id).is_some();
             let stays = listed.iter().any(|(d, _)| *d == e.dir)
                 || open.contains(&e.id)
                 || running.as_ref() == Some(&e.id);
             if stays {
+                if failed {
+                    retry.push(e.id.clone());
+                }
                 self.entries.push(e);
-            } else {
-                self.failed.borrow_mut().remove(&e.id);
+            } else if !self
+                .unreadable
+                .iter()
+                .any(|u| e.dir.starts_with(&u.package))
+            {
                 gone += 1;
             }
         }
+        // an exam still open here is not named: it is listed, as it was read when it opened; a
+        // folder the listing could not enter still is, for the other exams in it
+        self.unreadable
+            .retain(|u| !self.entries.iter().any(|e| e.dir == u.package));
         let mut added = 0;
         for (dir, summary) in listed {
             match self.entries.iter_mut().find(|e| e.dir == dir) {
@@ -2365,12 +3137,39 @@ impl AppBackend {
         if !self.default.as_ref().is_some_and(known) {
             self.default = self.entries.first().map(|e| e.id.clone());
         }
+        // opened now, so the message can say which open (by course code and assessment, as an
+        // exam opened with Open folder… is named); one that still cannot be opened keeps saying
+        // why on its screens
+        let opens: Vec<String> = retry
+            .iter()
+            .filter(|id| self.with(id, |_| ()).is_some())
+            .filter_map(|id| self.entries.iter().find(|e| &e.id == id))
+            .map(|e| {
+                let name = format!("{} {}", e.summary.course_code, e.summary.assessment);
+                match name.trim() {
+                    "" => folder_name(&ws, &e.dir),
+                    name => isolate(name),
+                }
+            })
+            .collect();
         let mut changes = Vec::new();
         if added > 0 {
             changes.push(format!("{added} new"));
         }
         if gone > 0 {
             changes.push(format!("{gone} no longer in the folder"));
+        }
+        if !opens.is_empty() {
+            let names: Vec<&str> = opens.iter().map(String::as_str).collect();
+            changes.push(format!(
+                "{} {} now",
+                named(&names),
+                if names.len() == 1 { "opens" } else { "open" }
+            ));
+        }
+        // last, as its names end it
+        if let Some(unread) = self.unreadable_said(&ws, &said) {
+            changes.push(unread);
         }
         if changes.is_empty() {
             changes.push("nothing changed".to_string());
@@ -2394,10 +3193,15 @@ pub fn project_dir(dir: &Path) -> PathBuf {
 }
 
 /// Opens read-write, else, when another program holds the writer, read-only with the reason;
-/// errors carry remediation text. A project that fails its checks (SYS-010, SYS-011 audit
-/// chain or snapshot, SYS-015 location) is not opened at all: its error says what happened and
-/// what to do, never "close the other program".
-fn open_project(dir: &Path, operator: &str) -> Result<(ExamProject, Option<String>), String> {
+/// errors carry remediation text, `again` how to try again from where they are said (see
+/// [`open_failure`]). A project that fails its checks (SYS-010, SYS-011 audit chain or
+/// snapshot, SYS-015 location) is not opened at all: its error says what happened and what to
+/// do, never "close the other program".
+fn open_project(
+    dir: &Path,
+    operator: &str,
+    again: &str,
+) -> Result<(ExamProject, Option<String>), String> {
     match ExamProject::open(dir, operator) {
         Ok(p) => Ok((p, None)),
         Err(e @ AppError::NotFound(_)) => Err(format!(
@@ -2410,11 +3214,240 @@ fn open_project(dir: &Path, operator: &str) -> Result<(ExamProject, Option<Strin
                     p,
                     Some("another program has it open for writing".to_string()),
                 )),
-                Err(e2) => Err(format!("{} cannot be opened: {e2}", dir.display())),
+                Err(e2) => Err(read_failure(dir, &e2, again)),
             }
         }
-        Err(e) => Err(format!("{} cannot be opened: {e}", dir.display())),
+        Err(e) => Err(open_failure(dir, &e, again)),
     }
+}
+
+/// Why the exam whose `project.omrproj` is `package` could not be opened, in words, with what
+/// to do: `again` is how to try again from where it is said ("press Refresh (F5) on the Exams
+/// screen", "start Mizan"). Never the store's own words, the system's error number or the path of
+/// a file the exam keeps in its folder; a check the exam failed keeps the core's reason and
+/// remedy, and the folder of Mizan's own data failing is said as that folder's
+/// ([`data_folder_failure`]), which no backup of the exam's folder helps. An account with no such
+/// folder is told that no exam can be opened, and what to do ([`no_data_folder`]).
+fn open_failure(package: &Path, e: &AppError, again: &str) -> String {
+    if let Some(none) = no_data_folder(e, NO_EXAM) {
+        return none;
+    }
+    let folder = short_path(package.parent().unwrap_or(package));
+    if let Some(data) = data_folder_failure(e) {
+        return format!("{folder} could not be opened: {data}, then {again}");
+    }
+    let reason = app_message(e);
+    if reason.starts_with("SYS-016") {
+        return NEWER.to_string();
+    }
+    match io_kind(e) {
+        Some(std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
+            format!(
+                "Mizan may not write to {folder}. Copy the exam's folder to a folder of your \
+                 own, or ask for write access, then {again}"
+            )
+        }
+        Some(std::io::ErrorKind::StorageFull) => format!(
+            "The disk is full, so the exam could not be opened. Free some space, then {again}"
+        ),
+        _ if reason.starts_with("SYS-") => format!("{folder} could not be opened: {reason}"),
+        _ => {
+            let mut to = again.chars();
+            let again: String = to
+                .next()
+                .map(|c| c.to_uppercase().chain(to).collect())
+                .unwrap_or_default();
+            format!(
+                "{folder} could not be opened: {}. {again} to try again; if it still cannot be \
+                 opened, restore the exam's folder from your backup",
+                system_words(&reason)
+            )
+        }
+    }
+}
+
+/// As [`open_failure`], for an exam opened only to be read: the system refusing Mizan its files
+/// says that Mizan may not read them (SQLite refusing a write is still said as a write).
+fn read_failure(package: &Path, e: &AppError, again: &str) -> String {
+    if system_error(e) && io_kind(e) == Some(std::io::ErrorKind::PermissionDenied) {
+        let folder = short_path(package.parent().unwrap_or(package));
+        return format!(
+            "Mizan may not read {folder}. Ask for access to the exam's folder, then {again}"
+        );
+    }
+    open_failure(package, e, again)
+}
+
+/// Why the exam whose `project.omrproj` is `package`, opened only to be read (Open folder… on
+/// the exam's own folder), could not be read, in the words of [`read_failure`]: a file the
+/// system would not give, whether the core or the store met it ([`system_error`]), is a failure,
+/// said at once as the exam's folder or the disk failing is ([`app_err`]); an exam a newer
+/// version saved, or a damaged one, is refused.
+fn exam_not_read(package: &Path, e: AppError) -> BackendError {
+    let why = read_failure(package, &e, "choose it with Open folder…");
+    if system_error(&e) {
+        BackendError::Failed(why)
+    } else {
+        BackendError::Invalid(why)
+    }
+}
+
+/// Whether `p` is an exam's package (`project.omrproj`, the one name the exams list takes for
+/// it, [`vm::exams_folder`]), not a folder that holds exams: another folder whose name ends the
+/// same way (an old copy) is a folder.
+fn is_package(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| n == "project.omrproj")
+}
+
+/// The folder of `package` as the Exams screen names it: from the exams folder `ws` down (by its
+/// path when it lies outside, or is the exams folder itself), shortened as the status bar
+/// shortens a path when long ([`short_path`]). An exam is named by the folder that holds its
+/// `project.omrproj`; a folder the listing could not enter, by itself.
+fn folder_name(ws: &Path, package: &Path) -> String {
+    let folder = if is_package(package) {
+        package.parent().unwrap_or(package)
+    } else {
+        package
+    };
+    match folder.strip_prefix(ws) {
+        Ok(name) if !name.as_os_str().is_empty() => short_path(name),
+        _ => short_path(folder),
+    }
+}
+
+/// Why the exams list could not enter `folder` (`e`, the listing's refusal, which names it
+/// first), in words, with what to do: the exams in it, if any, are not listed. A folder Mizan
+/// may not open says so; anything else gives the system's reason in brackets. Never the
+/// system's error number, and never an exam's folder.
+fn folder_why(folder: &Path, e: &AppError) -> String {
+    if io_kind(e) == Some(std::io::ErrorKind::PermissionDenied) {
+        return format!("Mizan may not open it. Ask for access to it, then {REFRESH}");
+    }
+    let reason = e.message();
+    let words = reason
+        .strip_prefix(&*folder.to_string_lossy())
+        .and_then(|r| r.strip_prefix(": "))
+        .unwrap_or(&reason);
+    format!(
+        "It could not be opened ({}): {REFRESH} to try again",
+        system_words(words)
+    )
+}
+
+/// Why an exam folder could not be read for the exams list (`e`, the refusal of its read-only
+/// open), in words, with what to do: an exam a newer version saved and a check the exam failed
+/// are said as when the exam is opened ([`open_failure`]); a folder Mizan may not read says so;
+/// the folder of Mizan's own data failing is said as that folder's ([`data_folder_failure`]),
+/// and keeps every exam from opening when it is this computer's signing key that it cannot give,
+/// or when this account has no such folder ([`no_data_folder`]), which says so; anything else
+/// gives the system's reason in brackets. Never the system's error number.
+fn unreadable_why(e: &AppError) -> String {
+    if let Some(none) = no_data_folder(e, NO_EXAM) {
+        return none;
+    }
+    if let Some(data) = data_folder_failure(e) {
+        return if device_key_failure(e) {
+            format!("No exam can be opened: {data}, then {REFRESH}")
+        } else {
+            format!("{data}, then {REFRESH}")
+        };
+    }
+    let reason = app_message(e);
+    if reason.starts_with("SYS-016") {
+        return NEWER.to_string();
+    }
+    if reason.starts_with("SYS-") {
+        return reason;
+    }
+    if io_kind(e) == Some(std::io::ErrorKind::PermissionDenied) {
+        return format!(
+            "Mizan may not read it. Ask for access to the exam's folder, then {REFRESH}"
+        );
+    }
+    format!(
+        "Its files could not be read ({}): {REFRESH} to try again, and if they still cannot be \
+         read, restore the exam's folder from your backup",
+        system_words(&reason)
+    )
+}
+
+/// What the core says of a folder that stands where a file goes, on every system
+/// ([`omr_app::export::read_words`]).
+const NOT_A_FILE: &str = "a folder, not a file";
+
+/// The kind of system error behind `e`, where the store names one: its file error with the
+/// system's number ("i/o: … (os error 5)"), or SQLite's words for a full disk and for a
+/// database it may not write. None for a folder where a file goes ([`NOT_A_FILE`]): Windows
+/// refuses it as it refuses a file Mizan may not use, so its kind would choose the remedy for an
+/// access refused, while its words say what it is.
+fn io_kind(e: &AppError) -> Option<std::io::ErrorKind> {
+    let m = match e {
+        AppError::Io(io) if io.to_string().ends_with(NOT_A_FILE) => return None,
+        AppError::Io(io) => return Some(io.kind()),
+        AppError::Store(m) => m,
+        _ => return None,
+    };
+    if m.starts_with("sqlite: ") {
+        if m.contains("database or disk is full") {
+            return Some(std::io::ErrorKind::StorageFull);
+        }
+        if m.contains("attempt to write a readonly database") {
+            return Some(std::io::ErrorKind::PermissionDenied);
+        }
+    }
+    let (_, code) = m
+        .strip_prefix("i/o: ")?
+        .strip_suffix(')')?
+        .rsplit_once("(os error ")?;
+    Some(std::io::Error::from_raw_os_error(code.parse().ok()?).kind())
+}
+
+/// A system's error in its own words: without the store's kind ("i/o: ", "sqlite: "), the path of
+/// a file the exam keeps in its folder ([`package_words`]) and the system's number ("(os error
+/// 2)"), wherever it stands.
+pub fn system_words(reason: &str) -> String {
+    let reason = without_kind(reason);
+    let reason = package_words(reason).unwrap_or(reason);
+    crate::words::without_error_numbers(reason)
+        .trim_end_matches('.')
+        .to_string()
+}
+
+/// What follows the path `reason` starts with when that path lies inside an exam's package
+/// (`…/project.omrproj/cache/session.json: `, as the core names a file the exam keeps in its
+/// folder); `None` when it starts with no such path. Whoever reads the window knows the exam's
+/// folder, never the files Mizan keeps in it.
+fn package_words(reason: &str) -> Option<&str> {
+    const PACKAGE: &str = ".omrproj";
+    reason.match_indices(PACKAGE).find_map(|(i, _)| {
+        let (path, after) = reason.split_at(i + PACKAGE.len());
+        // the text starts with the path: nothing before it ends a phrase (a drive's "C:\" does not)
+        let inside = !path.contains(": ")
+            && after.starts_with(|c: char| c == ':' || std::path::is_separator(c));
+        inside
+            .then(|| after.find(": ").map(|at| &after[at + 2..]))
+            .flatten()
+    })
+}
+
+/// `reason` without the store's kind of error ("i/o: ", "sqlite: ", "json: "), which names
+/// nothing whoever reads the window knows.
+fn without_kind(reason: &str) -> &str {
+    let mut t = reason;
+    for kind in ["i/o: ", "sqlite: ", "json: "] {
+        t = t.strip_prefix(kind).unwrap_or(t);
+    }
+    t
+}
+
+/// A folder given to open (`dir`) whose full path the system could not give, with why in the
+/// system's words: the folder is named once.
+fn path_refused(dir: &Path, e: &std::io::Error) -> BackendError {
+    BackendError::Invalid(format!(
+        "{}: {}",
+        whole_path(dir),
+        system_words(&e.to_string())
+    ))
 }
 
 // ------------------------------------------------------------------------------------ mapping
@@ -2510,12 +3543,39 @@ fn refusal_in(ex: &[omr_model::Exception]) -> Option<&omr_model::Exception> {
     })
 }
 
+/// How the pages were captured, as the Scan screen says it: a photo, a black-and-white scan
+/// (read as it is or reduced) or a greyscale one.
+fn scan_kind(camera: bool, bitonal: bool) -> &'static str {
+    if camera {
+        "photo"
+    } else if bitonal {
+        "black-and-white scan"
+    } else {
+        "greyscale scan"
+    }
+}
+
 /// The activity line of a page read on no verified alignment, with what to do (R10).
 fn alignment_notice(serial: &str) -> String {
     format!(
         "REG-003 {serial} · not read: alignment with the blank form not verified · {}",
         alignment_remedy()
     )
+}
+
+/// What the engine did with a page it read turned, from its REG-002 notice's detail, short
+/// enough for the activity column.
+fn turned_words(detail: &str) -> &'static str {
+    let d = detail.to_lowercase();
+    if d.contains("counter-clockwise") {
+        "portrait, read turned 90° counter-clockwise"
+    } else if d.contains("clockwise") {
+        "portrait, read turned 90° clockwise"
+    } else if d.contains("180") || d.contains("upside") {
+        "upside down, read turned 180°"
+    } else {
+        "read turned upright"
+    }
 }
 
 /// What a confirmation of the exam's own key sheets did, in the desktop's words.
@@ -2548,7 +3608,7 @@ fn confirmed_message(r: &omr_app::keysheet::KeyConfirmReport) -> String {
     if !r.warnings.is_empty() {
         m.push_str(&format!(
             ". Check: {}",
-            window_words(&r.warnings.join("; "))
+            crate::words::key_check_words(&r.warnings)
         ));
     }
     m
@@ -2631,6 +3691,42 @@ fn same_entry(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// One row of a version's key read from key sheets, as Setup shows it; `key_file` gives the
+/// exam's own key where it differs, for the row's 0-based question. Questions count from 1: a
+/// row numbered 0 is left out, with a line on the console.
+fn key_sheet_row(
+    r: &omr_app::keysheet::KeyRowView,
+    key_file: impl FnOnce(usize) -> Option<String>,
+) -> Option<b::KeySheetRow> {
+    let Some(q) = (r.question as usize).checked_sub(1) else {
+        eprintln!("omr-desktop: key sheets: a row numbered 0 is left out (questions count from 1)");
+        return None;
+    };
+    let marked: Vec<u8> = r
+        .crop
+        .as_ref()
+        .map(|c| {
+            c.bubbles
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| matches!(b.state, OverlayState::Filled | OverlayState::Ambiguous))
+                .map(|(i, _)| i as u8)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(b::KeySheetRow {
+        question: r.question,
+        read: r.read.clone(),
+        answer: r.answer.clone(),
+        status: key_row_status(r.status),
+        detail: crate::words::key_row_words(&r.detail),
+        key_file: key_file(q),
+        fills: r.fills.clone(),
+        marked,
+        crop: r.crop.as_ref().map(marked_crop),
+    })
+}
+
 /// A note of the key-sheet summary in this window's words: the core writes for the command
 /// line ("name key sheets with --key-sheet", "the DIGITS10 student-ID scheme").
 fn key_sheet_note(note: &str) -> String {
@@ -2646,14 +3742,57 @@ fn key_sheet_note(note: &str) -> String {
     window_words(&n)
 }
 
-/// The catalogue title of a code, in words a reviewer reads: the catalogue keeps a few
-/// identifiers (MRK-016 `calibration_fallback`) that the window says in words.
+/// The title of a code, in words a reviewer reads ([`crate::words::title`]).
 fn title_of(code: &str) -> String {
-    match code {
-        "MRK-016" => "Calibration fallback (small batch)".to_string(),
-        _ => omr_model::exceptions::lookup(code)
-            .map_or_else(String::new, |d| d.title.replace('`', "")),
+    crate::words::title(code)
+}
+
+/// A queue row's detail in words: its sub-reason, an identifier ("weak_mark"), as words; a row
+/// without one ends with its code's catalogue title (`catalogue`), said as [`title_of`] says it.
+/// A mark's row starts with its version, which the core calls its form ("Form B · weak_mark").
+fn row_detail(detail: &str, code: &str, catalogue: &str) -> String {
+    let detail = match detail.strip_prefix("Form ") {
+        Some(rest)
+            if rest
+                .split_once(" · ")
+                .is_some_and(|(v, _)| !v.contains(' ')) =>
+        {
+            format!("Version {rest}")
+        }
+        _ => detail.to_string(),
+    };
+    let named = match detail.strip_suffix(catalogue) {
+        Some(before) if !catalogue.is_empty() => format!("{before}{}", title_of(code)),
+        _ => detail.clone(),
+    };
+    named.replace('_', " ")
+}
+
+/// What the core found of an unresolved identity (`sub`, its sub-reason, and `detail`, its
+/// account: a best hypothesis, a gap in nats against G_∅, a margin against τ_m), as a sentence
+/// of words; a finding without a sentence of its own is said in the window's words, from its
+/// sub-reason when the core gave no detail.
+fn identity_words(sub: &str, detail: &str) -> String {
+    let said = match sub {
+        "not_on_roster" => "No student on the roster matches the number read",
+        "writer_error" => "The number read looks miswritten: a digit changed or two swapped",
+        "low_posterior" => "The best candidate matches the number read only weakly",
+        "low_margin" => "Two candidates match the number read almost equally",
+        "id_blank" => "The student number grid is blank or partly blank",
+        "id_ambiguous" => {
+            "Some columns of the student number grid hold two marks or cannot be read"
+        }
+        "channel_conflict" => "The bubbled and the written numbers disagree",
+        _ => "",
+    };
+    if !said.is_empty() {
+        return said.to_string();
     }
+    let words = window_words(if detail.is_empty() { sub } else { detail }).replace('_', " ");
+    let mut c = words.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// An exact rational of the outcome engine (`Ratio<i128>`) as `f64`, for display only.
@@ -2674,6 +3813,12 @@ fn snapshot_label(s: &str) -> String {
         (Some(d), Some(t)) => format!("{d} {t} UTC"),
         _ => s.to_string(),
     }
+}
+
+/// The whole run's time, as the Scan log names it both in the run's line and in the line the
+/// exam keeps.
+fn graded_in(total_ms: f64) -> String {
+    format!("graded in {total_ms:.0} ms (files read to results saved; exports left out)")
 }
 
 /// Days since 1970-01-01 of an RFC 3339 date (civil calendar, proleptic Gregorian).
@@ -2802,7 +3947,7 @@ fn domain(d: DomainLetter) -> b::NqfDomain {
     }
 }
 
-/// "Q3–5, Q12 · 4 items · Σw 3.5" for one CLO of the definition's mapping.
+/// "Q3–5, Q12 · 4 items · weight 3.5" for one CLO of the definition's mapping.
 fn mapping_note(def: &ExamDefinition, clo: &str) -> String {
     let Some(o) = &def.outcomes else {
         return String::new();
@@ -2836,12 +3981,21 @@ fn mapping_note(def: &ExamDefinition, clo: &str) -> String {
         .collect();
     let sum: f64 = qs.iter().map(|q| q.1).sum();
     format!(
-        "{} · {} item{} · Σw {}",
+        "{} · {} item{} · weight {}",
         text.join(", "),
         qs.len(),
         if qs.len() == 1 { "" } else { "s" },
         trim(sum)
     )
+}
+
+/// What an attainment verdict is taken on (§11.3), as Outcomes' policy line and footnote name
+/// it ("verdict on π, point basis").
+fn basis_words(b: omr_outcomes::policy::VerdictBasis) -> &'static str {
+    match b {
+        omr_outcomes::policy::VerdictBasis::Point => "point",
+        omr_outcomes::policy::VerdictBasis::CiLower => "lower CI bound",
+    }
 }
 
 /// The lowest percentage of a passing band of the scale in force.
@@ -2852,29 +4006,6 @@ fn pass_mark(grades: &[vm::GradeBand]) -> f64 {
         .map(|g| g.lo)
         .fold(f64::INFINITY, f64::min)
         .min(100.0)
-}
-
-/// "1 forms inferred" → "1 form inferred": the core's readiness counts read in the plural.
-fn singular(text: &str) -> String {
-    let Some(rest) = text.strip_prefix("1 ") else {
-        return text.to_string();
-    };
-    let mut words: Vec<&str> = rest.split(' ').collect();
-    for w in words.iter_mut().take(3) {
-        if let Some(one) = match *w {
-            "forms" => Some("form"),
-            "responses" => Some("response"),
-            "totals" => Some("total"),
-            "pages" => Some("page"),
-            "items" => Some("item"),
-            "booklets" => Some("booklet"),
-            _ => None,
-        } {
-            *w = one;
-            break;
-        }
-    }
-    format!("1 {}", words.join(" "))
 }
 
 /// "1", "0.5", "1/3" → f64 (mapping weights are exact strings in the definition).
@@ -3093,7 +4224,7 @@ impl Opened {
             },
             id_read: k.id_read.clone(),
             version: k.version_text.clone(),
-            registration: k.registration.clone(),
+            registration: k.lined_up.clone(),
             digest: format!(
                 "sha384 {}…{}",
                 k.sha384.get(..6).unwrap_or(""),
@@ -3115,44 +4246,15 @@ impl Opened {
                     rows: v
                         .rows
                         .iter()
-                        .map(|r| {
-                            let q = r.question as usize - 1;
-                            // the exam's own key when it differs: from the core for its key
-                            // sheets, from the exam's current key for files read in preview
-                            let key_file = match preview {
+                        .filter_map(|r| {
+                            key_sheet_row(r, |q| match preview {
+                                // the exam's own key when it differs: from the core for its key
+                                // sheets, from the exam's current key for files read in preview
                                 None => r.key_file.clone(),
                                 Some(_) => self
                                     .current_entry(form, q)
                                     .filter(|now| !same_entry(now, &r.answer)),
-                            };
-                            let marked: Vec<u8> = r
-                                .crop
-                                .as_ref()
-                                .map(|c| {
-                                    c.bubbles
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, b)| {
-                                            matches!(
-                                                b.state,
-                                                OverlayState::Filled | OverlayState::Ambiguous
-                                            )
-                                        })
-                                        .map(|(i, _)| i as u8)
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            b::KeySheetRow {
-                                question: r.question,
-                                read: r.read.clone(),
-                                answer: r.answer.clone(),
-                                status: key_row_status(r.status),
-                                detail: r.detail.clone(),
-                                key_file,
-                                fills: r.fills.clone(),
-                                marked,
-                                crop: r.crop.as_ref().map(marked_crop),
-                            }
+                            })
                         })
                         .collect(),
                     open: v.open as u32,
@@ -3493,34 +4595,43 @@ impl Opened {
                 b::Tone::Neutral
             }
         };
+        let found = s.pages.len() as u32;
+        let read = found - refused - duplicates - blank;
         let mut reconciliation = vec![
             b::ReconLine {
                 label: "Files imported".into(),
-                value: s.sources.len().to_string(),
+                value: thousands(s.sources.len() as u32),
                 tone: b::Tone::Neutral,
             },
             b::ReconLine {
                 label: "Pages read".into(),
-                value: format!(
-                    "{} of {}",
-                    s.pages.len() as u32 - refused - duplicates - blank,
-                    s.pages.len()
-                ),
+                value: format!("{} of {}", thousands(read), thousands(found)),
                 tone: b::Tone::Neutral,
             },
             b::ReconLine {
                 label: "Booklets".into(),
-                value: s.booklets.len().to_string(),
+                value: thousands(s.booklets.len() as u32),
+                tone: b::Tone::Neutral,
+            },
+            // every answer not accepted on its own waits for a person: no lane counts them (Marks
+            // also holds pages that were hard to read, and a row read shifted waits in Scoring)
+            b::ReconLine {
+                label: "Answers sent to you".into(),
+                value: format!(
+                    "{} of {}",
+                    thousands((questions - auto) as u32),
+                    thousands(questions as u32)
+                ),
                 tone: b::Tone::Neutral,
             },
             b::ReconLine {
-                label: "Refused (CAP-001, CAP-004)".into(),
-                value: refused.to_string(),
+                label: "Refused".into(),
+                value: thousands(refused),
                 tone: warn(refused),
             },
             b::ReconLine {
                 label: "Not attributed".into(),
-                value: unattributed.to_string(),
+                value: thousands(unattributed),
                 tone: warn(unattributed),
             },
         ];
@@ -3528,36 +4639,42 @@ impl Opened {
             let absent = self.p.absent_students().len();
             reconciliation.push(b::ReconLine {
                 label: "Roster without a booklet".into(),
-                value: format!("{absent} of {}", roster.len()),
+                value: format!(
+                    "{} of {}",
+                    thousands(absent as u32),
+                    thousands(roster.len() as u32)
+                ),
                 tone: b::Tone::Neutral,
             });
         }
         let mut activity = Vec::new();
-        let ms = |label: &str, v: f64| format!("{label:<12} {v:>7.0} ms");
+        let ms = |label: &str, v: f64| format!("{label:<16} {v:>7.0} ms");
         activity.push(format!(
-            "{} · {} pages · {} threads",
+            "{} · {} pages · {} workers",
             snapshot_label(&s.snapshot_utc),
             t.pages,
             t.threads
         ));
+        // the whole run's time first, in sight however many notices follow
+        activity.push(graded_in(t.total_ms));
         // page notices that never reach the queue: pages read turned (REG-002, §8.3) and blank
         // backs dropped (CAP-012, §7.5), with what the engine did
         activity.extend(self.page_notices());
-        activity.push(ms("ingest", t.ingest_ms));
-        activity.push(ms("page stage", t.page_stage_ms));
-        activity.push(ms("batch stage", t.batch_stage_ms));
-        activity.push(ms("identity", t.identity_ms));
-        activity.push(ms("scoring", t.scoring_ms));
-        activity.push(ms("store", t.store_ms));
-        activity.push(ms("total", t.total_ms));
+        activity.push(ms("files read", t.ingest_ms));
+        activity.push(ms("pages read", t.page_stage_ms));
+        activity.push(ms("marks decided", t.batch_stage_ms));
+        activity.push(ms("students matched", t.identity_ms));
+        activity.push(ms("scored", t.scoring_ms));
+        activity.push(ms("saved", t.store_ms));
         let capture: BTreeSet<String> = s
             .pages
             .iter()
             .filter_map(|p| {
+                let c = p.capture?;
                 Some(format!(
                     "{} dpi · {}",
                     p.source_dpi?,
-                    format!("{:?}", p.capture?).to_lowercase()
+                    scan_kind(c.is_camera(), c.is_bitonal())
                 ))
             })
             .collect();
@@ -3586,21 +4703,21 @@ impl Opened {
         let handled = [
             ("Key sheets, not students", key_sheets, b::Tone::Neutral),
             (
-                "Not read: alignment unverified (REG-003)",
+                "Not read: alignment unverified",
                 unaligned,
                 b::Tone::Warning,
             ),
-            ("Duplicates ignored (CAP-011)", duplicates, b::Tone::Neutral),
-            ("Blank backs dropped (CAP-012)", blank, b::Tone::Neutral),
-            ("Read turned upright (REG-002)", turned, b::Tone::Neutral),
+            ("Duplicates ignored", duplicates, b::Tone::Neutral),
+            ("Blank backs dropped", blank, b::Tone::Neutral),
+            ("Read turned upright", turned, b::Tone::Neutral),
         ];
         let shown = handled.into_iter().filter(|(_, n, _)| *n > 0);
-        for (at, (label, n, tone)) in (3..).zip(shown) {
+        for (at, (label, n, tone)) in (4..).zip(shown) {
             reconciliation.insert(
                 at,
                 b::ReconLine {
                     label: label.into(),
-                    value: n.to_string(),
+                    value: thousands(n),
                     tone,
                 },
             );
@@ -3610,13 +4727,20 @@ impl Opened {
             batch_label: format!("Batch {batches} of {batches} · complete"),
             source: "file import".into(),
             device: match capture.len() {
-                0 => "capture unknown".into(),
+                0 => "Scan settings not recorded".into(),
                 1 => capture.into_iter().next().unwrap_or_default(),
-                n => format!("{n} capture slices"),
+                n => format!("{n} different scan settings"),
             },
-            running: false,
-            pages_done: s.pages.len() as u32,
-            pages_total: s.pages.len() as u32,
+            state: b::BatchState::Complete,
+            pages_done: found,
+            pages_total: found,
+            pages: Some(b::PageTally {
+                found,
+                read,
+                blank,
+                refused,
+                duplicates,
+            }),
             pages_per_sec: pps,
             floor_pages_per_sec: 40.0,
             max_pages_per_sec: 120.0_f64.max(pps * 1.2),
@@ -3642,7 +4766,7 @@ impl Opened {
                     count: s.review.items.iter().filter(|i| i.is_open()).count() as u32,
                 },
                 b::StageCount {
-                    stage: "Quarantined".into(),
+                    stage: "Not graded".into(),
                     count: refused + unattributed,
                 },
             ],
@@ -3666,8 +4790,9 @@ impl Opened {
                 None => b::AppendInfo {
                     allowed: true,
                     note: format!(
-                        "Every page is graded again with the new ones as batch {}; review \
-                         decisions carry over and a disagreeing reread is flagged (SYS-032)",
+                        "Every page is graded again with the new ones as batch {}; your review \
+                         decisions carry over, and a decision this run disagrees with is kept \
+                         and listed for review",
                         batches + 1
                     ),
                 },
@@ -3710,7 +4835,7 @@ impl Opened {
                     format!(" version {}", k.form_text)
                 },
                 if k.declared {
-                    "named"
+                    "named as a key sheet"
                 } else {
                     "found in the stack"
                 },
@@ -3732,17 +4857,10 @@ impl Opened {
                 .chain(pg.refusal.iter().filter(|e| e.code == "CAP-012"));
             for e in notices {
                 // short enough for the activity column: what the engine did with the page
-                let d = e.detail.to_lowercase();
                 let what = if e.code == "CAP-012" {
                     "blank, dropped"
-                } else if d.contains("counter-clockwise") {
-                    "portrait, read turned 90° ccw"
-                } else if d.contains("clockwise") {
-                    "portrait, read turned 90° cw"
-                } else if d.contains("180") || d.contains("upside") {
-                    "upside down, read turned 180°"
                 } else {
-                    "read turned upright"
+                    turned_words(&e.detail)
                 };
                 out.push(format!("{} {} · {what}", e.code, self.serial_of_page(i)));
             }
@@ -3768,7 +4886,7 @@ impl Opened {
                 .iter()
                 .map(|g| b::ExceptionGroup {
                     code: g.code.clone(),
-                    title: g.title.clone(),
+                    title: title_of(&g.code),
                     severity: sev(g.severity),
                     items: g
                         .items
@@ -3776,8 +4894,7 @@ impl Opened {
                         .map(|q| b::QueueItem {
                             id: ItemId(q.id),
                             label: q.label.clone(),
-                            // sub-reasons are identifiers ("weak_mark"): shown as words
-                            detail: q.detail.replace('_', " "),
+                            detail: row_detail(&q.detail, &g.code, &g.title),
                             question: q.question,
                             form: q.form.clone(),
                             serial: q.serial.clone(),
@@ -3873,7 +4990,7 @@ impl Opened {
                     let inf = it.booklet.and_then(|bk| s.booklets[bk].inference.as_ref());
                     Some(b::Suggestion {
                         decision,
-                        source: b::SuggestionSource::Rule("form inference".into()),
+                        source: b::SuggestionSource::Rule("from the answers".into()),
                         fill: 0.0,
                         margin: inf.map_or(0.0, |i| i.margin_milli as f32 / 1000.0),
                     })
@@ -3892,11 +5009,10 @@ impl Opened {
             b::IdentityEvidence {
                 read_id: idv.read_id.clone(),
                 boxes_read: String::new(),
-                hypothesis: if it.detail.is_empty() {
-                    it.sub_reason.clone().unwrap_or_default().replace('_', " ")
-                } else {
-                    it.detail.clone()
-                },
+                hypothesis: identity_words(
+                    it.sub_reason.as_deref().unwrap_or_default(),
+                    &it.detail,
+                ),
                 candidates: idv
                     .candidates
                     .iter()
@@ -3957,7 +5073,12 @@ impl Opened {
                 lines.push(("What to do".into(), alignment_remedy().into()));
             }
             b::NoticeEvidence {
-                headline: window_words(&n.headline),
+                // the core heads a notice with its code's catalogue title
+                headline: if n.headline == v.code_title {
+                    title_of(&v.code)
+                } else {
+                    window_words(&n.headline)
+                },
                 lines,
                 consequence: window_words(&n.consequence),
             }
@@ -3979,17 +5100,32 @@ impl Opened {
                     None | Some("") => "the version bubbles are blank".to_string(),
                     Some(t) => format!("the version bubbles read “{t}”"),
                 },
-                n.lines
-                    .iter()
-                    .filter(|(k, _)| k.starts_with("LL "))
-                    .map(|(k, x)| format!("{} {x}", &k[3..]))
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                // the core calls each version a form ("LL form A"); the list is a sentence of its
+                // own, so it starts with a capital
+                {
+                    let fits = n
+                        .lines
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("LL "))
+                        .map(|(k, x)| format!("{} {x}", k[3..].replacen("form", "version", 1)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mut c = fits.chars();
+                    c.next()
+                        .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                        .unwrap_or_default()
+                },
                 v.suggestion
                     .as_ref()
                     .map_or("No suggestion.".to_string(), |d| format!(
                         "Suggestion {}, inferred from the answers.",
-                        d.text(&def.option_labels(), &def.forms)
+                        match d {
+                            AppDecision::Form(f) => format!(
+                                "version {}",
+                                def.forms.get(usize::from(*f)).map_or("", String::as_str)
+                            ),
+                            _ => d.text(&def.option_labels(), &def.forms),
+                        }
                     ))
             ),
             _ => window_words(&v.summary),
@@ -3997,7 +5133,7 @@ impl Opened {
         Some(b::ReviewItem {
             id: ItemId(v.id),
             code: v.code.clone(),
-            code_title: v.code_title.clone(),
+            code_title: title_of(&v.code),
             sub_reason: v.sub_reason.clone(),
             severity: sev(v.severity),
             kind: kind(v.kind),
@@ -4136,14 +5272,15 @@ impl Opened {
                                 .map(|f| {
                                     let stab = flag_stability(f, stability.as_ref());
                                     b::ItemFlag {
-                                        // the rule's statement; the stability account is its
-                                        // own column (the core may have appended it)
-                                        message: f
-                                            .message
-                                            .split(" — low confidence (proposed)")
-                                            .next()
-                                            .unwrap_or_default()
-                                            .to_string(),
+                                        // the rule's statement, in the window's words; the
+                                        // stability account is its own column (the core may
+                                        // have appended it)
+                                        message: window_words(
+                                            f.message
+                                                .split(" — low confidence (proposed)")
+                                                .next()
+                                                .unwrap_or_default(),
+                                        ),
                                         code: f.rule.code().map(str::to_string),
                                         tone: match f.rank() {
                                             1 => b::Tone::Error,
@@ -4188,7 +5325,8 @@ impl Opened {
                     } else {
                         b::Tone::Error
                     },
-                    text: singular(text),
+                    // routed by the core's words above, shown in the window's
+                    text: singular(&window_words(text)),
                     action: match target {
                         Some(b::CheckTarget::Setup) => "Setup".into(),
                         Some(_) => "Open".into(),
@@ -4228,20 +5366,25 @@ impl Opened {
                 "Saudi grade scale · pass mark {} %",
                 trim(pass_mark(&v.grades))
             ),
-            grades: v
-                .grades
-                .iter()
-                .map(|g| b::GradeBand {
-                    letter: g.letter.clone(),
-                    letter_ar: g.letter_ar.clone(),
-                    lo: g.lo,
-                    hi: g.hi,
-                    gpa5: None,
-                    gpa4: None,
-                    count: g.count,
-                    fail: g.fail,
-                })
-                .collect(),
+            // the chart and its table run A+…F, whatever order the core lists the scale in
+            grades: {
+                let mut bands: Vec<b::GradeBand> = v
+                    .grades
+                    .iter()
+                    .map(|g| b::GradeBand {
+                        letter: g.letter.clone(),
+                        letter_ar: g.letter_ar.clone(),
+                        lo: g.lo,
+                        hi: g.hi,
+                        gpa5: None,
+                        gpa4: None,
+                        count: g.count,
+                        fail: g.fail,
+                    })
+                    .collect();
+                bands.sort_by(|a, b| b.lo.total_cmp(&a.lo));
+                bands
+            },
             statuses: Vec::new(),
             items,
             option_labels: v.option_labels.clone(),
@@ -4314,22 +5457,18 @@ impl Opened {
                     title_ar: d.map_or_else(String::new, |d| d.title_ar.clone()),
                     domain: d.map_or(b::NqfDomain::Knowledge, |d| domain(d.domain)),
                     target: exact!(c.target),
-                    average: mean.unwrap_or(0.0),
-                    average_ci: c
-                        .stats
-                        .mean_ci
-                        .unwrap_or((mean.unwrap_or(0.0), mean.unwrap_or(0.0))),
-                    proportion: prop.unwrap_or(0.0),
-                    proportion_ci: c
-                        .stats
-                        .proportion_ci
-                        .unwrap_or((prop.unwrap_or(0.0), prop.unwrap_or(0.0))),
+                    average: mean,
+                    average_ci: c.stats.mean_ci,
+                    proportion: prop,
+                    proportion_ci: c.stats.proportion_ci,
                     n: c.stats.n as u32,
                     verdict: match c.attained {
+                        _ if c.not_assessed => b::Verdict::NotAssessed,
                         Some(true) => b::Verdict::Attained,
                         Some(false) => b::Verdict::NotAttained,
                         None => b::Verdict::InsufficientEvidence,
                     },
+                    provisional: c.provisional,
                     ci_contains_target: c.indistinguishable,
                     mapping_note: mapping_note(def, &c.clo),
                 }
@@ -4364,10 +5503,7 @@ impl Opened {
                 tau: v.tau,
                 target: v.target,
                 mapping_basis: "every mapping of the exam definition (no approval step)".into(),
-                verdict_basis: match o.policy.verdict_basis {
-                    omr_outcomes::policy::VerdictBasis::Point => "point".into(),
-                    omr_outcomes::policy::VerdictBasis::CiLower => "ci_lower".into(),
-                },
+                verdict_basis: basis_words(o.policy.verdict_basis).into(),
                 version: format!(
                     "{} v{} · sha384 {}…",
                     o.policy.name,
@@ -4384,11 +5520,12 @@ impl Opened {
 
 /// A path for the status bar: `~` for the home folder, and the last folders only when long.
 /// Split on either separator and joined with the platform's, so Windows paths keep their tail.
+/// Written for a sentence ([`path_text`]): a path in Arabic keeps its folders in their order.
 fn short_path(p: &Path) -> String {
     let sep = std::path::MAIN_SEPARATOR;
     let text = crate::bind::home_path(p);
     if text.chars().count() <= 48 {
-        return text;
+        return path_text(&text);
     }
     let parts: Vec<&str> = text
         .split(std::path::is_separator)
@@ -4412,7 +5549,13 @@ fn short_path(p: &Path) -> String {
         let n = last.chars().count();
         tail = last.chars().skip(n.saturating_sub(43)).collect();
     }
-    format!("…{sep}{tail}")
+    path_text(&format!("…{sep}{tail}"))
+}
+
+/// A path written whole in a sentence (a folder to open, the folder an exam is graded into), as
+/// [`path_text`] writes it.
+fn whole_path(p: &Path) -> String {
+    path_text(&p.display().to_string())
 }
 
 fn short_page(page_id: &str) -> String {
@@ -4578,12 +5721,14 @@ fn job_batch(j: &Job, opened: Option<&Opened>) -> b::BatchProgress {
             }
         })
         .collect();
-    let mut activity = j.activity.clone();
+    let mut activity = j.log();
     activity.extend(v.activity.iter().cloned());
     let failed = matches!(j.outcome, Some(Err(_)));
     let n = match j.kind {
         JobKind::Grade { .. } => 1,
-        JobKind::Append { batch, .. } | JobKind::Roster { batch, .. } => batch,
+        JobKind::Append { batch, .. }
+        | JobKind::Roster { batch, .. }
+        | JobKind::KeySheets { batch, .. } => batch,
     };
     b::BatchProgress {
         exam: j.exam.clone(),
@@ -4592,6 +5737,7 @@ fn job_batch(j: &Job, opened: Option<&Opened>) -> b::BatchProgress {
             (None, JobKind::Roster { .. }) => {
                 format!("Batch {n} of {n} · matching students to the roster")
             }
+            (None, JobKind::KeySheets { .. }) => format!("Batch {n} of {n} · applying the key"),
             (None, _) => format!("Batch {n} of {n}"),
             (Some(Ok(_)), _) => format!("Batch {n} of {n} · complete"),
             (Some(Err(_)), _) if j.cancelled => format!("Batch {n} of {n} · cancelled"),
@@ -4599,9 +5745,10 @@ fn job_batch(j: &Job, opened: Option<&Opened>) -> b::BatchProgress {
         },
         source: v.source.clone(),
         device: format!("{} workers", v.workers),
-        running: j.outcome.is_none(),
+        state: j.state(),
         pages_done: v.pages_done,
         pages_total: v.pages_total,
+        pages: None,
         pages_per_sec: v.pages_per_sec,
         floor_pages_per_sec: v.floor_pages_per_sec,
         max_pages_per_sec: v.max_pages_per_sec.max(v.pages_per_sec * 1.2),
@@ -4637,7 +5784,11 @@ fn job_batch(j: &Job, opened: Option<&Opened>) -> b::BatchProgress {
         thumbnails,
         reconciliation: vec![b::ReconLine {
             label: "Pages read".into(),
-            value: format!("{} of {}", v.pages_done, v.pages_total),
+            value: format!(
+                "{} of {}",
+                thousands(v.pages_done),
+                thousands(v.pages_total)
+            ),
             tone: b::Tone::Neutral,
         }],
         reconciliation_code: None,
@@ -4716,25 +5867,139 @@ fn per_version_mapping(o: &Opened) -> Result<(), BackendError> {
     Ok(())
 }
 
-/// The message of an omr-app error without its kind prefix (a refusal's reason), in this
-/// window's words ([`window_words`]).
+/// The message of an omr-app error without its kind prefix (a refusal's reason) and the
+/// store's ([`without_kind`]), in this window's words ([`window_words`], which leave out the
+/// system's error number); an error about the folder of Mizan's own data as
+/// [`data_folder_failure`] says it.
 fn app_message(e: &AppError) -> String {
-    window_words(&core_message(e))
+    data_folder_failure(e).unwrap_or_else(|| window_words(without_kind(&e.message())))
 }
 
-/// The message of an omr-app error without its kind prefix, as the core words it.
-fn core_message(e: &AppError) -> String {
+/// Whether `e` is the system's own error, as the core gives it (a file error) or as the store
+/// does ("i/o: …"): a file the system would not give, not a check the exam failed.
+fn system_error(e: &AppError) -> bool {
     match e {
-        AppError::Definition(m)
-        | AppError::Input(m)
-        | AppError::Store(m)
-        | AppError::Scoring(m)
-        | AppError::Review(m)
-        | AppError::NotFound(m)
-        | AppError::Internal(m) => m.clone(),
-        AppError::Io(e) => e.to_string(),
-        AppError::Cancelled => e.to_string(),
+        AppError::Io(_) => true,
+        AppError::Store(m) => m.starts_with("i/o: "),
+        _ => false,
     }
+}
+
+/// `e`, when it is the system refusing a file Mizan keeps in the exam's folder, named by its
+/// path there ([`package_words`]), as the window says it: "one of the exam's files could not be
+/// read or saved", the system's words without their number in brackets ([`system_words`]), with a
+/// capital where it starts the message (`starts`). `None` for any other error. Whoever reads the
+/// window knows the exam's folder, never the files Mizan keeps in it.
+fn exam_file(e: &AppError, starts: bool) -> Option<String> {
+    let m = e.message();
+    (system_error(e) && package_words(without_kind(&m)).is_some()).then(|| {
+        format!(
+            "{} of the exam's files could not be read or saved ({})",
+            if starts { "One" } else { "one" },
+            system_words(&m)
+        )
+    })
+}
+
+/// Why a run, the check of the New-exam card's scans, key sheets that wait or a closing failed
+/// (`e`), where it starts the message (`starts`) or follows what it is said of: a file Mizan
+/// keeps in the exam's folder as [`exam_file`] says it, anything else as [`app_message`] does.
+fn exam_message(e: &AppError, starts: bool) -> String {
+    exam_file(e, starts).unwrap_or_else(|| app_message(e))
+}
+
+/// What the core's errors about the folder of Mizan's own data start with: that folder holds this
+/// computer's signing key (`device checkpoint key in <folder>: <why>`).
+const DATA_FOLDER: &str = "device checkpoint key in ";
+
+/// What the core's errors about this computer's copy of an exam's checkpoint start with, each
+/// with what Mizan could not do with it: the copy is kept in the `checkpoints` folder of
+/// Mizan's own data, and read back whenever the exam is opened
+/// (`cannot keep the checkpoint in <folder>/<exam's store>.json: <why>`).
+const CHECKPOINT: [(&str, &str); 2] = [
+    ("cannot keep the checkpoint in ", "keep"),
+    ("cannot read the checkpoint in ", "read"),
+];
+
+/// What the core says between what a run saved and why this computer's copy of the exam's
+/// checkpoint was not kept, which starts as [`CHECKPOINT`] says (`the scans were added and saved,
+/// but this computer's copy of the exam's checkpoint was not kept: cannot keep the checkpoint in
+/// …`).
+const NOT_KEPT: &str = ", but this computer's copy of the exam's checkpoint was not kept: ";
+
+/// What the core says when this computer account has no folder for Mizan's own data (no
+/// APPDATA, or no HOME): `no folder for the device's checkpoint key (<setting> is not set): <what
+/// to do>`.
+const NO_DATA_FOLDER: &str = "no folder for the device's checkpoint key (";
+
+/// What an account with no folder for Mizan's own data keeps from being opened
+/// ([`no_data_folder`]): every exam needs that folder.
+const NO_EXAM: &str = "no exam can be opened";
+
+/// What an account with no folder for Mizan's own data does to any other step
+/// ([`no_data_folder`]).
+const UNFINISHED: &str = "the step could not finish";
+
+/// `e` saying this computer account has no folder for Mizan's own data ([`NO_DATA_FOLDER`]), in
+/// this window's words: what that keeps from happening (`what`: [`NO_EXAM`], [`UNFINISHED`]),
+/// then what to do, which no retry replaces: IT support sets up the folder, then Mizan is started
+/// again. Never the system's setting that is missing, nor the setting a window cannot change.
+/// `None` for any other error.
+fn no_data_folder(e: &AppError, what: &str) -> Option<String> {
+    match e {
+        AppError::Store(m) if m.starts_with(NO_DATA_FOLDER) => Some(format!(
+            "Mizan has no folder for its own data on this computer account, so {what}. Ask IT \
+             support to set up a private local folder for Mizan's data, then start Mizan again"
+        )),
+        _ => None,
+    }
+}
+
+/// An error about the folder of Mizan's own data, in this window's words: this computer's
+/// signing key ([`DATA_FOLDER`]) or its copy of the exam's checkpoint ([`CHECKPOINT`]) that could
+/// not be used there, the folder named as Settings names it (for a checkpoint, the `checkpoints`
+/// folder in it, the same for every exam), then the core's reason and what to do, said without
+/// the setting a window cannot change ([`window_words`]); a checkpoint not kept after a run saved
+/// what it did ([`NOT_KEPT`]) after what was saved; an account with no such folder as
+/// [`no_data_folder`] says it of a step. `None` for any other error. No exam's folder can help
+/// with it, nor a backup of one.
+fn data_folder_failure(e: &AppError) -> Option<String> {
+    let AppError::Store(m) = e else {
+        return None;
+    };
+    if let Some(none) = no_data_folder(e, UNFINISHED) {
+        return Some(none);
+    }
+    if let Some((folder, why)) = m.strip_prefix(DATA_FOLDER).and_then(|r| r.split_once(": ")) {
+        return Some(format!(
+            "Mizan's own data folder ({}) could not be used: {}",
+            short_path(Path::new(folder)),
+            window_words(why)
+        ));
+    }
+    let (saved, m) = match m.split_once(NOT_KEPT) {
+        Some((saved, rest)) => (Some(saved), rest),
+        None => (None, m.as_str()),
+    };
+    CHECKPOINT.iter().find_map(|(lead, what)| {
+        let (file, why) = m.strip_prefix(lead)?.split_once(".json: ")?;
+        let file = Path::new(file);
+        let data = format!(
+            "Mizan's own data folder could not be used to {what} the exam's checkpoint in {}: {}",
+            short_path(file.parent().unwrap_or(file)),
+            window_words(why)
+        );
+        Some(match saved {
+            Some(saved) => format!("{saved}, but {data}"),
+            None => data,
+        })
+    })
+}
+
+/// Whether `e` is about this computer's signing key in the folder of Mizan's own data
+/// ([`DATA_FOLDER`]), which every exam is opened with.
+fn device_key_failure(e: &AppError) -> bool {
+    matches!(e, AppError::Store(m) if m.starts_with(DATA_FOLDER))
 }
 
 /// Points given, as text: "version A: question 6 → 0.75, question 10 → 0.75".
@@ -4788,7 +6053,7 @@ fn remark_refusal(
     suggestion: Option<&omr_app::remark::GivenPoints>,
     compare: bool,
 ) -> b::RemarkRefusal {
-    let core = core_message(e);
+    let core = e.message();
     // a licence review that refused parallel runs stops every comparison: no workbook and no
     // points change it, and the record is not this window's to remove
     if core.starts_with(omr_app::parallel::LICENCE_REFUSAL) {
@@ -4802,7 +6067,13 @@ fn remark_refusal(
             exam_points: false,
         };
     }
+    // the core ends the refusal of a file that is not Remark's graded export with the way to
+    // export one: here that is the remedy (below), said once
+    let export = format!("; {}", omr_app::remark::REMEDY_EXPORT);
+    let exported = core.ends_with(export.as_str());
     let message = core
+        .strip_suffix(export.as_str())
+        .unwrap_or(&core)
         .replace(
             "give the points with --points FILE",
             if compare {
@@ -4816,6 +6087,7 @@ fn remark_refusal(
     let suggestion = suggestion.map(given_text).unwrap_or_default();
     let points =
         message.contains("do not determine the points") || message.contains("do not reproduce");
+    let export_remedy = how_to_export(compare);
     let remedy = if !suggestion.is_empty() {
         if compare {
             "Choose Use the suggested points if they are right (your decision: they are never \
@@ -4831,10 +6103,21 @@ fn remark_refusal(
     } else if points {
         "Write the points in a file (question,points or question,points_A,points_B; a question \
          left empty is solved from the totals), give it in Points file and read again"
+    } else if exported {
+        export_remedy.as_str()
+    } else if core.contains("Mizan imports Remark exports of up to") {
+        // a workbook of more questions than Mizan imports: nothing in the files given, and no
+        // new export, changes that
+        if compare {
+            "Nothing in these files can change this: Mizan cannot compare this workbook"
+        } else {
+            "Nothing in these files can change this: Mizan cannot import this workbook"
+        }
+    } else if compare {
+        // the reason says what is wrong with the files given: no new export answers it
+        "Correct the files given, then compare again"
     } else {
-        "Give the graded Excel workbooks Remark exported for this exam (.xlsx: the Advanced \
-         Grade reports with the Student Response Report). Remark's .rmx and .aky files are \
-         never opened; separate several with ;"
+        "Correct the files given, then read again"
     };
     b::RemarkRefusal {
         message,
@@ -4844,12 +6127,26 @@ fn remark_refusal(
     }
 }
 
-fn no_workbooks() -> b::RemarkRefusal {
+/// How to export Remark's graded workbook, and the field to give it in: the parallel run has
+/// its own.
+fn how_to_export(compare: bool) -> String {
+    format!(
+        "In Remark Office OMR, open the graded results and export the Advanced Grade reports to \
+         Excel (.xlsx) with the Student Response Report (answers and answer key) included, then \
+         give that workbook in {} (several: separate them with ;)",
+        if compare {
+            "Remark workbooks to compare"
+        } else {
+            "Remark workbooks"
+        }
+    )
+}
+
+/// No workbook given, said as the core says it: with the way to export one.
+fn no_workbooks(compare: bool) -> b::RemarkRefusal {
     b::RemarkRefusal {
         message: "No Remark workbook given".into(),
-        remedy: "Type the graded Excel workbooks Remark exported for this exam (.xlsx); \
-                 separate several with ;"
-            .into(),
+        remedy: how_to_export(compare),
         suggestion: String::new(),
         exam_points: false,
     }
@@ -4913,7 +6210,7 @@ fn read_import(
 ) -> Result<HeldImport, b::RemarkRefusal> {
     use omr_app::remark::{self, GivenPoints};
     if req.workbooks.is_empty() {
-        return Err(no_workbooks());
+        return Err(no_workbooks(false));
     }
     if let b::RemarkPoints::File(f) = &req.points {
         let (wbs, imp) = remark::import_files(&req.workbooks, Some(f))
@@ -5048,9 +6345,11 @@ fn import_view(
                 why: key_sheet_why(k),
             })
             .collect(),
+        // applying writes no clo.csv here: nothing to correct in it
         notes: imp
             .notes
             .iter()
+            .filter(|n| objectives || !n.contains("clo.csv"))
             .map(|n| window_words(&omr_app::export::mask_numbers(n)))
             .collect(),
         points_note: h.points_note.clone(),
@@ -5075,32 +6374,41 @@ fn new_exam_applies(imp: &omr_app::remark::RemarkImport) -> String {
         .iter()
         .flat_map(|v| v.groups.iter().map(|g| g.name.as_str()))
         .collect();
-    format!(
-        "Use this import fills the form with {} questions and versions {}; the exam is graded \
-         with this key and these points (exact, per version){}",
+    let forms = imp.forms();
+    let base = format!(
+        "Use this import: the exam gets {} questions and version{} {}, and it is graded with \
+         this key and these points (exact, per version).",
         imp.questions,
-        imp.forms().join(", "),
-        if objectives.is_empty() {
-            "; the export has no learning objectives (give a CLO mapping file if you have one)"
-                .to_string()
-        } else {
-            format!(
-                ", and the {} learning objective(s) become CLO mappings with weight 1 flagged \
-                 imported, needs review (proposed: the TP-154 tables stay a draft until they are \
-                 approved)",
-                objectives.len()
-            )
-        }
-    )
+        if forms.len() == 1 { "" } else { "s" },
+        forms.join(", ")
+    );
+    if objectives.is_empty() {
+        format!(
+            "{base} The export has no learning objectives (give a CLO mapping file if you have \
+             one)."
+        )
+    } else {
+        format!(
+            "{base} Its {} {} CLO mappings with weight 1, marked imported, needs review; the \
+             TP-154 tables stay a draft until they are approved.",
+            plural(objectives.len(), "learning objective"),
+            if objectives.len() == 1 {
+                "becomes"
+            } else {
+                "become"
+            }
+        )
+    }
 }
 
 /// The activity-log lines of a new exam created from a Remark import (counts only).
 fn remark_activity(imp: &omr_app::remark::RemarkImport) -> Vec<String> {
+    let forms = imp.forms();
     let mut out = vec![format!(
-        "Remark import · {} workbook(s) · versions {} · {} questions · key and exact points per \
-         version",
-        imp.workbooks.len(),
-        imp.forms().join(", "),
+        "Remark import · {} · version{} {} · {} questions · key and exact points per version",
+        plural(imp.workbooks.len(), "workbook"),
+        if forms.len() == 1 { "" } else { "s" },
+        forms.join(", "),
         imp.questions
     )];
     let objectives: BTreeSet<&str> = imp
@@ -5110,18 +6418,105 @@ fn remark_activity(imp: &omr_app::remark::RemarkImport) -> Vec<String> {
         .collect();
     if !objectives.is_empty() {
         out.push(format!(
-            "Remark import · {} learning objective(s) as CLO mappings, weight 1, imported, \
-             needs review",
-            objectives.len()
+            "Remark import · {} as CLO mappings, weight 1, imported, needs review",
+            plural(objectives.len(), "learning objective")
         ));
     }
     if !imp.key_sheet_rows.is_empty() {
         out.push(format!(
-            "Remark import · {} key-sheet row(s) graded as students in Remark: excluded",
-            imp.key_sheet_rows.len()
+            "Remark import · {} graded as students in Remark: excluded",
+            plural(imp.key_sheet_rows.len(), "key-sheet row")
         ));
     }
     out
+}
+
+/// The lines a run's log keeps above its own about the scans it was given, as the command line
+/// says them before a run ([`omr_app::ingest::collect_inputs`]): each folder below a folder named
+/// that could not be read, in the system's words, then the files of other types left out, the
+/// first three ([`named`]). Each is named by its place in the folder named, masked as the command
+/// line masks it, so that a folder or a file saved under a student number never shows it.
+fn scans_left_out(given: &[PathBuf], found: &omr_app::ingest::InputFiles) -> Vec<String> {
+    let place = |p: &Path| {
+        let rest = given
+            .iter()
+            .find_map(|g| p.strip_prefix(g).ok())
+            .unwrap_or(p);
+        omr_app::export::mask_numbers(&rest.display().to_string())
+    };
+    let mut lines: Vec<String> = found
+        .unreadable
+        .iter()
+        .map(|(folder, why)| {
+            format!(
+                "{} could not be read ({}): any scans in it are left out",
+                path_text(&place(folder)),
+                system_words(why)
+            )
+        })
+        .collect();
+    if !found.left_out.is_empty() {
+        let files: Vec<String> = found.left_out.iter().map(|f| place(f)).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        lines.push(format!(
+            "{} left out (not PDF, JPEG, PNG or TIFF): {}",
+            plural(files.len(), "file"),
+            named(&files)
+        ));
+    }
+    lines
+}
+
+/// What the files and folders `given` as key sheets leave out, as [`scans_left_out`] says it of
+/// scans, each line saying they are key sheets. Key sheets that cannot be walked give none: the
+/// run that reads them says why.
+fn key_sheets_left_out(given: &[PathBuf]) -> Vec<String> {
+    omr_app::ingest::collect_inputs(given).map_or_else(
+        |_| Vec::new(),
+        |found| {
+            scans_left_out(given, &found)
+                .into_iter()
+                .map(|l| format!("key sheets: {l}"))
+                .collect()
+        },
+    )
+}
+
+/// Why the key-sheet files read in Setup gave no page, from their pages' refusals, in this
+/// window's words: the files that cannot be read, each named with why, then once what to do
+/// with them (the core says it of a file in a batch of scans, which is added), then any other
+/// refusal as the core says it. `None` when no page was refused.
+fn key_sheets_unread<'a>(
+    refusals: impl IntoIterator<Item = &'a omr_model::Exception>,
+) -> Option<String> {
+    let batch = format!("; {}", omr_app::ingest::REMEDY_FILE);
+    let (mut files, mut other) = (Vec::new(), Vec::new());
+    for e in refusals {
+        match e.detail.strip_suffix(batch.as_str()) {
+            Some(what) => files.push(window_words(
+                what.strip_suffix("; this page is not graded, the rest of the batch is")
+                    .unwrap_or(what),
+            )),
+            None => other.push(window_words(&e.detail)),
+        }
+    }
+    files.dedup();
+    other.dedup();
+    let mut said = match files.len() {
+        0 => Vec::new(),
+        1 => vec![format!(
+            "{}; rescan the key sheet, or copy or export the file again from the scanner, then \
+             read it again",
+            files[0]
+        )],
+        _ => vec![format!(
+            "{}; rescan the key sheets, or copy or export them again from the scanner, then read \
+             them again",
+            files.join("; ")
+        )],
+    };
+    said.extend(other);
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// Whether the import fits a graded exam, and what applying it does there.
@@ -5143,8 +6538,9 @@ fn setup_applies(h: &HeldImport, p: &ExamProject) -> (String, bool) {
     if forms.iter().collect::<BTreeSet<_>>() != def.forms.iter().collect::<BTreeSet<_>>() {
         return (
             format!(
-                "Not applicable: the Remark export gives version(s) {} and this exam has {}; \
+                "Not applicable: the Remark export gives version{} {} and this exam has {}; \
                  import every version's workbook of this exam",
+                if forms.len() == 1 { "" } else { "s" },
                 forms.join(", "),
                 def.forms.join(", ")
             ),
@@ -5197,12 +6593,10 @@ fn setup_applies(h: &HeldImport, p: &ExamProject) -> (String, bool) {
             false,
         );
     }
-    let next = p.session.key.as_ref().map_or(1, |k| k.version + 1);
     (
-        format!(
-            "Apply puts this key in force as key version {next}: the exam is rescored and the \
-             change audited with the workbooks' SHA-384"
-        ),
+        "Apply puts this key in force as a new key version: the exam is rescored, and the change \
+         is recorded with a fingerprint of each workbook"
+            .into(),
         true,
     )
 }
@@ -5253,6 +6647,24 @@ fn stats_text(
     )
 }
 
+/// One of our findings on a question of the parallel run, in words: a code with its reason
+/// keeps it, said as words ("MRK-001 weak mark"); a code found without one is followed by its
+/// title ([`title_of`]), which starts in lower case as a reason does ("MRK-002 multiple marks").
+fn finding_words(f: &str) -> String {
+    if f.contains(' ') {
+        return f.replace('_', " ");
+    }
+    let title = title_of(f);
+    let mut c = title.chars();
+    match (c.next(), c.next()) {
+        (Some(a), Some(b)) if a.is_ascii_uppercase() && b.is_ascii_lowercase() => {
+            format!("{f} {}{}", a.to_ascii_lowercase(), &title[1..])
+        }
+        (Some(_), _) => format!("{f} {title}"),
+        (None, _) => f.to_string(),
+    }
+}
+
 /// The parallel run as the instructor adjudicates it (student numbers masked on screen; the
 /// saved report has them).
 fn parallel_view(
@@ -5279,7 +6691,14 @@ fn parallel_view(
                 Agreement::DifferPending => b::ParallelAgreement::DifferPending,
                 _ => b::ParallelAgreement::AgreePending,
             },
-            findings: d.findings.clone(),
+            // each code with its reason in words ("MRK-001 weak mark"), or with its title where
+            // it has none ("MRK-002 multiple marks")
+            findings: d
+                .findings
+                .split(", ")
+                .map(finding_words)
+                .collect::<Vec<_>>()
+                .join(", "),
             crop: d.crop.as_ref().map(marked_crop),
         })
         .collect();
@@ -5367,7 +6786,7 @@ fn parallel_view(
                     if i.our_flags.is_empty() {
                         id
                     } else {
-                        format!("{id} · {}", i.our_flags.join(", "))
+                        format!("{id} · {}", i.our_flags.join(", ").replace('_', " "))
                     }
                 },
                 remark: match (i.remark_row.is_empty(), i.remark_id.is_empty()) {
@@ -5377,7 +6796,7 @@ fn parallel_view(
                         format!("{} · {}", i.remark_row, mask_numbers(&i.remark_id))
                     }
                 },
-                detail: mask_numbers(&i.detail),
+                detail: window_words(&mask_numbers(&i.detail)),
             })
             .collect(),
         totals: run
@@ -5454,7 +6873,7 @@ fn run_parallel(
 ) -> Result<(omr_app::parallel::ParallelRun, String), b::RemarkRefusal> {
     use omr_app::remark::{self, GivenPoints};
     if req.workbooks.is_empty() {
-        return Err(no_workbooks());
+        return Err(no_workbooks(true));
     }
     if matches!(req.points, b::RemarkPoints::File(_)) {
         return Err(b::RemarkRefusal {
@@ -5474,7 +6893,11 @@ fn run_parallel(
     let mut handwritten = Vec::new();
     for f in &req.handwritten {
         let bytes = std::fs::read(f).map_err(|e| b::RemarkRefusal {
-            message: format!("{}: {e}", f.display()),
+            message: format!(
+                "{} could not be read: {}",
+                short_path(f),
+                omr_app::export::read_words(f, &e)
+            ),
             remedy: "Check the path of the handwritten-ID file (file,page,student_id)".into(),
             suggestion: String::new(),
             exam_points: false,
@@ -5549,15 +6972,7 @@ impl Backend for AppBackend {
         let open: u32 = exams.iter().map(|e| e.open_exceptions.total()).sum();
         let errors: u32 = exams.iter().map(|e| e.open_exceptions.blocking()).sum();
         let term = exams.first().map(|e| e.term.clone()).unwrap_or_default();
-        let initials: String = self
-            .operator
-            .trim_start_matches("principal:")
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .take(2)
-            .filter_map(|w| w.chars().next())
-            .flat_map(char::to_uppercase)
-            .collect();
+        let name = self.operator.trim_start_matches("principal:");
         let engine = {
             let opened = self.opened.borrow();
             self.default
@@ -5570,10 +6985,10 @@ impl Backend for AppBackend {
         };
         b::Dashboard {
             user: b::UserInfo {
-                name: self.operator.trim_start_matches("principal:").to_string(),
+                name: name.to_string(),
                 // the core has no roles: none is shown rather than one made up
                 role: String::new(),
-                initials,
+                initials: b::initials(name),
             },
             term,
             stats: b::DashboardStats {
@@ -5590,15 +7005,20 @@ impl Backend for AppBackend {
                 .workspace
                 .as_ref()
                 .map_or_else(|| "no exams folder".to_string(), |w| short_path(w)),
-            data_note: "Scans, names and student numbers are read from the exams in this folder \
-                        and stay on this computer (PDPL); every review action is recorded as an \
-                        audited event in the exam's folder."
+            data_note: "Each exam's folder here keeps a copy of its scans, with the answer key, \
+                        the results and every review decision. They stay on this computer (PDPL)."
                 .into(),
         }
     }
 
     fn default_exam(&self) -> Option<ExamId> {
         self.default.clone()
+    }
+
+    fn engine_line_for(&self, exam: Option<&ExamId>) -> String {
+        // the version alone while the exam is being graded or cannot be opened
+        exam.and_then(|e| self.with(e, |o| engine_line(&o.p)))
+            .unwrap_or_else(|| format!("Mizan {}", env!("CARGO_PKG_VERSION")))
     }
 
     fn exam_setup(&self, exam: &ExamId) -> Option<b::ExamSetup> {
@@ -5635,6 +7055,8 @@ impl Backend for AppBackend {
                         window_words(why)
                     ))
                 }
+                // a question or a version the exam does not have: nothing was resolved elsewhere
+                AppError::NotFound(m) => BackendError::Invalid(window_words(&m)),
                 e => app_err(e),
             })
         })
@@ -5673,10 +7095,10 @@ impl Backend for AppBackend {
         self.with_mut(exam, |o| {
             per_version_mapping(o)?;
             o.p.set_mapping_note(q, clo, note).map_err(|e| match e {
-                AppError::NotFound(m) => BackendError::NotFound(format!(
-                    "{}: give the cell a weight first, then its note",
-                    window_words(&m)
-                )),
+                // the window names the cell the note was given to
+                AppError::NotFound(_) => {
+                    BackendError::NotFound("give the cell a weight first, then its note".into())
+                }
                 e => app_err(e),
             })
         })
@@ -5824,38 +7246,14 @@ impl Backend for AppBackend {
             let out = o.dir.parent().map(Path::to_path_buf).ok_or_else(|| {
                 BackendError::Denied(format!(
                     "{} has no parent folder to export into; move the project into a folder",
-                    o.dir.display()
+                    whole_path(&o.dir)
                 ))
             })?;
-            let sum = o.p.export(&out).map_err(app_err)?;
-            let tp154: Vec<&str> = sum
-                .files
-                .iter()
-                .map(String::as_str)
-                .filter(|f| f.starts_with("tp154"))
-                .collect();
-            let blackboard = if sum
-                .files
-                .iter()
-                .any(|f| f == omr_app::export::BLACKBOARD_FILE)
-            {
-                format!(
-                    "; the Blackboard upload is {}",
-                    omr_app::export::BLACKBOARD_FILE
-                )
-            } else {
-                String::new()
-            };
-            Ok(format!(
-                "Wrote {} files to {}{}{blackboard}",
-                sum.files.len(),
-                short_path(&out),
-                if tp154.is_empty() {
-                    " (no TP-154 tables: the exam has no CLO mapping)".to_string()
-                } else {
-                    format!(" (TP-154: {})", tp154.join(", "))
-                }
-            ))
+            let sum = o
+                .p
+                .export(&out)
+                .map_err(|e| unwritten(e, "The exports were not written", "Write all exports"))?;
+            Ok(exported(&sum.files, &sum.removed, &short_path(&out)))
         })
     }
 
@@ -5869,11 +7267,17 @@ impl Backend for AppBackend {
             let out = o.dir.parent().map(Path::to_path_buf).ok_or_else(|| {
                 BackendError::Denied(format!(
                     "{} has no parent folder to export into; move the project into a folder",
-                    o.dir.display()
+                    whole_path(&o.dir)
                 ))
             })?;
             let path = out.join(omr_app::export::BLACKBOARD_FILE);
-            o.p.export_blackboard(&path, column_id).map_err(app_err)?;
+            o.p.export_blackboard(&path, column_id).map_err(|e| {
+                unwritten(
+                    e,
+                    "The Blackboard upload was not written",
+                    "Write Blackboard CSV",
+                )
+            })?;
             Ok(format!(
                 "Wrote {}: upload it in Blackboard's Grade Center (Work offline → Upload){}",
                 short_path(&path),
@@ -5893,6 +7297,10 @@ impl Backend for AppBackend {
         self.workspace.clone()
     }
 
+    fn data_dir(&self) -> Option<PathBuf> {
+        omr_app::keys::key_dir()
+    }
+
     fn can_open_workspace(&self) -> bool {
         true
     }
@@ -5907,22 +7315,19 @@ impl Backend for AppBackend {
 
     fn open_exam_folder(&mut self, dir: &Path) -> Result<(ExamId, String), BackendError> {
         let package = project_dir(dir);
-        let package = std::path::absolute(&package)
-            .map_err(|e| BackendError::Invalid(format!("{}: {e}", dir.display())))?;
+        let package = std::path::absolute(&package).map_err(|e| path_refused(dir, &e))?;
         if !package.join("project.omr").exists() {
             return Err(BackendError::Invalid(format!(
                 "{}: no graded exam here; choose the folder of a graded exam, or the folder that \
                  holds your exam folders",
-                dir.display()
+                whole_path(dir)
             )));
         }
-        let p = ExamProject::open_read_only(&package).map_err(|e| {
-            BackendError::Invalid(format!("{} cannot be opened: {e}", dir.display()))
-        })?;
+        let p = ExamProject::open_read_only(&package).map_err(|e| exam_not_read(&package, e))?;
         let Some(workspace) = package.parent().and_then(Path::parent) else {
             return Err(BackendError::Invalid(format!(
                 "{}: the exam folder has no folder above it to open",
-                dir.display()
+                whole_path(dir)
             )));
         };
         let opened = self.open_folder(workspace)?;
@@ -5938,11 +7343,65 @@ impl Backend for AppBackend {
             .find(|e| e.id == exam)
             .map(|e| format!("{} {}", e.summary.course_code, e.summary.assessment))
             .unwrap_or_default();
-        Ok((exam, format!("{opened}; {} is selected", title.trim())))
+        Ok((
+            exam,
+            format!("{opened}; {} is selected", isolate(title.trim())),
+        ))
     }
 
     fn refresh_workspace(&mut self) -> Result<String, BackendError> {
         self.reread_folder()
+    }
+
+    fn unreadable_exams(&self) -> Option<String> {
+        // the note stays a few lines however many folders there are (the Exams screen does not
+        // scroll it): the folders with the same reason are named together, three reasons at
+        // most are said, and the folders of the other reasons are named in the folder's order
+        const REASONS: usize = 3;
+        let n = self.unreadable.len();
+        (n > 0).then(|| {
+            let mut reasons: Vec<(&str, Vec<&str>)> = Vec::new();
+            for u in &self.unreadable {
+                match reasons.iter_mut().find(|(why, _)| *why == u.why) {
+                    Some((_, names)) => names.push(&u.name),
+                    None => reasons.push((&u.why, vec![&u.name])),
+                }
+            }
+            let mut lines: Vec<String> = reasons
+                .iter()
+                .take(REASONS)
+                .map(|(why, names)| format!("{}: {why}", named(names)))
+                .collect();
+            let said = &reasons[..reasons.len().min(REASONS)];
+            let others: Vec<&str> = self
+                .unreadable
+                .iter()
+                .filter(|u| !said.iter().any(|(why, _)| *why == u.why))
+                .map(|u| u.name.as_str())
+                .collect();
+            if !others.is_empty() {
+                lines.push(format!(
+                    "{} more for other reasons: {}",
+                    others.len(),
+                    named(&others)
+                ));
+            }
+            let one = n == 1;
+            let head = if self.unreadable.iter().all(|u| is_package(&u.package)) {
+                format!(
+                    "{} could not be read, so {} not listed",
+                    plural(n, "exam folder"),
+                    if one { "it is" } else { "they are" }
+                )
+            } else {
+                format!(
+                    "{} could not be read, so the exams in {} are not listed",
+                    plural(n, "folder"),
+                    if one { "it" } else { "them" }
+                )
+            };
+            format!("{head}:\n{}", lines.join("\n"))
+        })
     }
 
     fn exam_folder(&self, exam: &ExamId) -> Option<PathBuf> {
@@ -5963,12 +7422,12 @@ impl Backend for AppBackend {
         .unwrap_or_default()
     }
 
-    fn close_all(&mut self) -> Vec<String> {
+    fn close_all(&mut self) -> Vec<b::Unclosed> {
         let opened = std::mem::take(&mut *self.opened.borrow_mut());
         self.failed.borrow_mut().clear();
         opened
             .into_iter()
-            .filter_map(|(id, o)| o.p.close().err().map(|e| format!("{id}: {e}")))
+            .filter_map(|(id, o)| o.p.close().err().map(|e| unclosed_exam(&id, &e)))
             .collect()
     }
 
@@ -6116,10 +7575,34 @@ impl Backend for AppBackend {
             ));
         }
         self.with_mut(exam, |o| {
+            // said before the files are read, not once every row of theirs is checked
+            key_waits(&o.p, "read these key sheets")?;
+            if o.p.session.key_sheets.superseded {
+                return Err(BackendError::Invalid(
+                    "A key file replaced this exam's key sheets, so more key sheets would not be \
+                     used: give the whole key as a file with Replace key…, or correct one entry \
+                     in the key grid"
+                        .into(),
+                ));
+            }
             let def = o.p.session.definition.clone();
+            // what the files and folders given leave out, said after what they give
+            let found = omr_app::ingest::collect_inputs(inputs).map_err(app_err)?;
+            let left_out = scans_left_out(inputs, &found);
+            let said = |m: String| {
+                if left_out.is_empty() {
+                    m
+                } else {
+                    format!("{m}. Key sheets: {}", left_out.join("; "))
+                }
+            };
             // read by omr-app with the exam's own recognizer (R2: key-blind; R4: its I/O and
-            // thread pool), in memory: nothing is written to the exam yet
-            let p = omr_app::keysheet::read_key_sheets(&def, inputs, 0).map_err(app_err)?;
+            // thread pool), in memory: nothing is written to the exam yet. Refused (no scan among
+            // the files given), they say what they leave out as well
+            let p = match omr_app::keysheet::read_key_sheets(&def, inputs, 0).map_err(app_err) {
+                Err(BackendError::Invalid(m)) => return Err(BackendError::Invalid(said(m))),
+                r => r?,
+            };
             let files: Vec<String> = inputs
                 .iter()
                 .map(|i| {
@@ -6128,11 +7611,15 @@ impl Backend for AppBackend {
                 })
                 .collect();
             let Some(sum) = p.key_sheet_summary(false) else {
-                return Err(BackendError::Invalid(format!(
-                    "No page of {} could be read as a key sheet: check that the files are scans \
-                     or photos of this exam's answer sheet",
+                // why, as the core refused each file's page
+                let refused = p.session.pages.iter().filter_map(|g| g.refusal.as_ref());
+                let why = key_sheets_unread(refused).unwrap_or_else(|| {
+                    "check that the files are scans or photos of this exam's answer sheet".into()
+                });
+                return Err(BackendError::Invalid(said(format!(
+                    "No page of {} could be read as a key sheet: {why}",
                     files.join(", ")
-                )));
+                ))));
             };
             let msg = if sum.versions.is_empty() {
                 format!(
@@ -6168,7 +7655,7 @@ impl Backend for AppBackend {
                 files,
                 paths: inputs.to_vec(),
             });
-            Ok(msg)
+            Ok(said(msg))
         })
     }
 
@@ -6179,7 +7666,15 @@ impl Backend for AppBackend {
         decisions: &[b::KeyRowDecision],
     ) -> Result<String, BackendError> {
         let operator = self.operator.clone();
-        self.with_mut(exam, |o| {
+        // key sheets read in Setup are applied in the background when the window has a thread
+        // to run them on, never while another run holds it
+        let background = self.spawn.is_some();
+        let other = self
+            .job
+            .as_ref()
+            .filter(|j| background && j.running())
+            .map(|j| self.job_name(j));
+        let confirmed = self.with_mut(exam, |o| {
             let summary = o.key_summary().ok_or_else(|| {
                 BackendError::Invalid(
                     "This exam has no key sheets to confirm: read them with Read key from answer \
@@ -6250,13 +7745,19 @@ impl Backend for AppBackend {
                 let r =
                     o.p.confirm_key_sheets(version, decs, None)
                         .map_err(app_err)?;
-                return Ok(confirmed_message(&r));
+                return Ok(Confirmed::Said(confirmed_message(&r)));
             };
+            if let Some(name) = &other {
+                return Err(BackendError::Denied(format!(
+                    "{name} is being graded: confirm the key when the Scan screen says it is \
+                     complete"
+                )));
+            }
             let r =
                 pv.p.confirm_key_sheets(version, decs, None)
                     .map_err(app_err)?;
             if r.held {
-                return Ok(format!(
+                return Ok(Confirmed::Said(format!(
                     "Version {} checked; {} still {} for your confirmation. The exam's key \
                      changes when every version read is confirmed",
                     r.confirmed.join(" and "),
@@ -6266,7 +7767,7 @@ impl Backend for AppBackend {
                     } else {
                         "wait"
                     }
-                ));
+                )));
             }
             // every version read is confirmed in the preview: the key sheets join the exam as
             // named key sheets (their originals stored with the scans, the exam graded again
@@ -6294,7 +7795,16 @@ impl Backend for AppBackend {
             let decided: Vec<omr_app::model::KeyRowDecision> =
                 pv.p.session.key_sheets.decisions.clone();
             let paths = pv.paths.clone();
-            let files = pv.files.join(", ");
+            let names = pv.files.join(", ");
+            if background {
+                return Ok(Confirmed::Apply {
+                    paths,
+                    names,
+                    decided,
+                });
+            }
+            // no thread to run it on: here, a call that failed after the exam was saved with the
+            // key sheets standing as one that did not fail
             let opts = GradeOptions {
                 threads: 0,
                 project_dir: None,
@@ -6303,61 +7813,20 @@ impl Backend for AppBackend {
                 max_pages: None,
                 cancel: Default::default(),
             };
-            o.p.add_key_sheets(&paths, &opts, &|_| {})
-                .map_err(app_err)?;
+            let before = saved_at(&o.p);
+            let added = o.p.add_key_sheets(&paths, &opts, &|_| {});
+            stood(added, saved_anyway(before, saved_at(&o.p))).map_err(app_err)?;
             o.preview = None;
-            // read again with the exam's own baselines: a row that now needs a decision is
-            // decided in Setup's Key from answer sheets (the exam stays held until then)
-            let r = match o.p.confirm_key_sheets(None, decided, None) {
-                Ok(r) => r,
-                // rows that now wait for a decision are decided there (the core names the
-                // command line's way)
-                Err(AppError::Review(_)) => {
-                    return Ok(format!(
-                        "The key sheets from {files} were added to the exam and wait for your \
-                         confirmation in Key from answer sheets: decide the highlighted rows \
-                         there, then confirm the key"
-                    ));
-                }
-                Err(e) => {
-                    return Ok(format!(
-                        "The key sheets from {files} were added to the exam and wait for your \
-                         confirmation in Key from answer sheets: {}",
-                        app_message(&e)
-                    ));
-                }
-            };
-            if r.held {
-                return Ok(format!(
-                    "The key sheets from {files} were added to the exam; {} still {} for your \
-                     confirmation in Key from answer sheets",
-                    r.waiting.join(" and "),
-                    if r.waiting.len() == 1 {
-                        "waits"
-                    } else {
-                        "wait"
-                    }
-                ));
-            }
-            let v = o.p.session.key.as_ref().map_or(0, |k| k.version);
-            let mut m = format!(
-                "Key version {v} in force: read from {files} (stored with the exam's scans), \
-                 confirmed by you; the exam was graded again with them"
-            );
-            if !r.warnings.is_empty() {
-                m.push_str(&format!(
-                    ". Check: {}",
-                    window_words(&r.warnings.join("; "))
-                ));
-            }
-            if let Some(why) = o.p.session.release_blocked() {
-                m.push_str(&format!(
-                    ". Release is still blocked: {}",
-                    window_words(&why)
-                ));
-            }
-            Ok(m)
-        })
+            Ok(Confirmed::Said(key_sheets_added(&mut o.p, decided, &names)))
+        })?;
+        match confirmed {
+            Confirmed::Said(m) => Ok(m),
+            Confirmed::Apply {
+                paths,
+                names,
+                decided,
+            } => self.start_key_sheets(exam, paths, names, decided),
+        }
     }
 
     fn discard_key_sheets(&mut self, exam: &ExamId) -> Result<String, BackendError> {
@@ -6471,8 +7940,8 @@ impl Backend for AppBackend {
             let v = o.p.session.key.as_ref().map_or(0, |k| k.version);
             let mut m = format!(
                 "Key version {v} in force from the Remark import (versions {versions}, exact \
-                 points per version): the exam was rescored and the change recorded with the \
-                 workbooks' SHA-384"
+                 points per version): the exam was rescored, and the change was recorded with a \
+                 fingerprint of each workbook"
             );
             if objectives {
                 m.push_str(
@@ -6544,7 +8013,9 @@ impl Backend for AppBackend {
             // rerun on the exam as it stands, so the report never lags a review decision
             let (run, _) = run_parallel(o, &req)
                 .map_err(|r| BackendError::Invalid(format!("{}. {}", r.message, r.remedy)))?;
-            let sum = o.p.export_parallel_run(&run, dir).map_err(app_err)?;
+            let sum =
+                o.p.export_parallel_run(&run, dir)
+                    .map_err(|e| report_not_written(e, dir))?;
             Ok(format!(
                 "Wrote the Restricted parallel-run report ({} files, signed manifest) to {}; \
                  its figures comparing Remark with Mizan stay inside the university until the \
@@ -6566,8 +8037,9 @@ impl Backend for AppBackend {
                 )
                 .map_err(app_err)?;
             Ok(format!(
-                "Approved {n} imported CLO mapping row(s) as {approver} (an audited approval): \
-                 the TP-154 tables leave the draft watermark at the next export"
+                "Approved {} as {approver} (an audited approval): the TP-154 tables leave the \
+                 draft watermark at the next export",
+                plural(n, "imported CLO mapping row")
             ))
         })
     }
@@ -6580,16 +8052,19 @@ impl Backend for AppBackend {
         }
         let bytes = std::fs::read(path).map_err(|e| {
             BackendError::Invalid(format!(
-                "{}: {e}; check the path of the CLO file",
-                short_path(path)
+                "{} could not be read: {}; check the path of the CLO file",
+                short_path(path),
+                omr_app::export::read_words(path, &e)
             ))
         })?;
         let name = file_label(path);
         self.with_mut(exam, |o| {
             let (clos, rows) = o.p.replace_outcomes(&bytes, &name).map_err(app_err)?;
             Ok(format!(
-                "Replaced the CLO mapping from {name}: {clos} CLO(s), {rows} row(s) (audited); \
-                 the outcomes recompute from the same scores"
+                "Replaced the CLO mapping from {name}: {}, {} (audited); the outcomes recompute \
+                 from the same scores",
+                plural(clos, "CLO"),
+                plural(rows, "row")
             ))
         })
     }
@@ -6611,9 +8086,10 @@ impl Backend for AppBackend {
                 format!("Nothing new to queue. {}", window_words(&run.hold_text()))
             } else {
                 format!(
-                    "Queued {n} parallel-run difference(s) in Review (Marks lane): each holds \
-                     release until you decide it; keeping this exam's reading is Enter, \
-                     Remark's or another answer needs a reason"
+                    "Queued {} in Review (Marks lane): {} release until you decide it; keeping \
+                     this exam's reading is Enter, Remark's or another answer needs a reason",
+                    plural(n, "parallel-run difference"),
+                    if n == 1 { "it holds" } else { "each holds" }
                 )
             })
         })
@@ -6626,21 +8102,46 @@ impl Backend for AppBackend {
         .flatten()
     }
 
-    fn release(&mut self, exam: &ExamId) -> Result<String, BackendError> {
+    fn release(&mut self, exam: &ExamId) -> Result<b::Released, BackendError> {
         self.with_mut(exam, |o| {
             let out = o.dir.parent().map(Path::to_path_buf).ok_or_else(|| {
                 BackendError::Denied(format!(
                     "{} has no parent folder to export into; move the project into a folder",
-                    o.dir.display()
+                    whole_path(&o.dir)
                 ))
             })?;
-            o.p.release(None).map_err(app_err)?;
-            let sum = o.p.export(&out).map_err(app_err)?;
-            let r =
+            let recorded = o.p.release(None);
+            let released =
                 o.p.session
                     .release
-                    .clone()
-                    .unwrap_or_else(|| unreachable!("released"));
+                    .as_ref()
+                    .filter(|_| o.p.session.released())
+                    .map(|r| {
+                        format!(
+                            "Results released (key version {}, score run {}…)",
+                            r.key_version,
+                            &r.score_run[..12.min(r.score_run.len())],
+                        )
+                    });
+            if let Err(e) = recorded {
+                return release_stopped(released.as_deref(), e);
+            }
+            let released = released.unwrap_or_else(|| unreachable!("released"));
+            // the release is recorded: exports that cannot be written now (a file open in
+            // Excel) are written again from the Exports bar
+            let sum = match o.p.export(&out) {
+                Ok(sum) => sum,
+                Err(e) => {
+                    return Ok(b::Released {
+                        text: format!(
+                            "{released}. The exports were not written: {}, then press Write \
+                             all exports",
+                            export_stopped(&e)
+                        ),
+                        exported: false,
+                    });
+                }
+            };
             let bb = if sum
                 .files
                 .iter()
@@ -6653,13 +8154,18 @@ impl Backend for AppBackend {
             } else {
                 "; no Blackboard upload (an exam without a roster is never pushed)".to_string()
             };
-            Ok(format!(
-                "Results released (key version {}, score run {}…) and exported to {}{bb}",
-                r.key_version,
-                &r.score_run[..12.min(r.score_run.len())],
-                short_path(&out)
-            ))
+            let gone = removed_list(&sum.removed)
+                .map(|gone| format!("; removed from the earlier export: {gone}"))
+                .unwrap_or_default();
+            Ok(b::Released {
+                text: format!("{released} and exported to {}{bb}{gone}", short_path(&out)),
+                exported: true,
+            })
         })
+    }
+
+    fn released(&self, exam: &ExamId) -> bool {
+        self.with(exam, |o| o.p.session.released()).unwrap_or(false)
     }
 
     fn set_auto_export(&mut self, on: bool) {
@@ -6677,6 +8183,7 @@ impl Backend for AppBackend {
             JobKind::Grade { .. } => format!("{name} is being graded"),
             JobKind::Append { .. } => format!("Scans are being added to {name}"),
             JobKind::Roster { .. } => format!("The roster of {name} is being matched"),
+            JobKind::KeySheets { .. } => format!("The key of {name} is being applied"),
         })
     }
 
@@ -6686,14 +8193,18 @@ impl Backend for AppBackend {
             .is_some_and(|j| j.running() && j.cancel.is_committed())
     }
 
-    fn can_cancel(&self, exam: &ExamId) -> bool {
-        self.job.as_ref().is_some_and(|j| {
-            j.running()
-                && &j.exam == exam
-                && matches!(j.kind, JobKind::Grade { .. })
-                && !j.cancel.is_cancelled()
-                && !j.cancel.is_committed()
-        })
+    fn can_cancel(&self, exam: &ExamId) -> Option<b::RunKind> {
+        let j = self.job.as_ref().filter(|j| {
+            j.running() && &j.exam == exam && !j.cancel.is_cancelled() && !j.cancel.is_committed()
+        })?;
+        match j.kind {
+            JobKind::Grade { .. } => Some(b::RunKind::Grading),
+            JobKind::Roster { .. } => Some(b::RunKind::RosterMatch),
+            // stopped half-way, an added batch leaves its batch open and its originals stored:
+            // it is not offered until what it should leave is decided; key sheets being added
+            // are such a batch (closing the window still stops them)
+            JobKind::Append { .. } | JobKind::KeySheets { .. } => None,
+        }
     }
 
     fn cancel_job(&mut self) -> Result<String, BackendError> {
@@ -6717,6 +8228,9 @@ impl Backend for AppBackend {
                     "Too late to cancel: the booklets are matched and the roster of {name} is \
                      being saved"
                 ),
+                JobKind::KeySheets { .. } => format!(
+                    "Too late to cancel: the pages are read and the key of {name} is being saved"
+                ),
             }));
         }
         let now = snapshot_label(&omr_app::pipeline::now_utc());
@@ -6728,7 +8242,17 @@ impl Backend for AppBackend {
             JobKind::Grade { .. } => {
                 "Cancelling: grading stops after the pages being read, and nothing is saved"
             }
-            _ => "Cancelling: the run stops after the pages being read; the exam stays as it was",
+            JobKind::Roster { .. } => {
+                "Cancelling: matching stops after the pages being read; the exam keeps the \
+                 roster it had"
+            }
+            JobKind::Append { .. } => {
+                "Cancelling: the run stops after the pages being read; the exam stays as it was"
+            }
+            JobKind::KeySheets { .. } => {
+                "Cancelling: the run stops after the pages being read; the exam keeps the key it \
+                 had"
+            }
         }
         .into())
     }
@@ -6773,7 +8297,7 @@ mod tests {
 
     /// Setup's Confirm version and Confirm every version say the core's checks of the key in
     /// this window's words: a key that never uses one option names the window's control, not
-    /// the command line's flag.
+    /// the command line's flag, and the check names the version, not its code.
     #[test]
     fn a_confirmed_key_names_its_checks_in_the_window_words() {
         let never_e = omr_scoring::LetterPattern::Distribution {
@@ -6803,8 +8327,46 @@ mod tests {
             let m = confirmed_message(&r);
             assert_eq!(crate::words::technical(&m), None, "{m}");
             assert!(m.contains("Options per question set to 4"), "{m}");
-            assert!(m.contains("SCO-027 version A"), "{m}");
+            assert!(
+                m.contains("the key of version A uses its letters unusually unevenly"),
+                "{m}"
+            );
+            assert!(!m.contains("SCO-"), "{m}");
         }
+    }
+
+    /// A check the core raises on the key confirmed is said by what it found, without the code
+    /// and the severity word the core lists it with ("SCO-027 Warn: item A-Q3: …").
+    #[test]
+    fn a_confirmed_key_says_its_checks_without_their_codes() {
+        let check = omr_model::Exception::must(
+            "SCO-027",
+            omr_model::Severity::Warn,
+            omr_model::Scope::Exam,
+        )
+        .with_detail("item A-Q3: several full-credit options without explicit multi-accept");
+        let core = format!("{} {:?}: {}", check.code, check.severity, check.detail);
+        let r = omr_app::keysheet::KeyConfirmReport {
+            confirmed: vec!["A".into()],
+            waiting: Vec::new(),
+            held: false,
+            key_version: Some(2),
+            warnings: vec![core],
+        };
+        let m = confirmed_message(&r);
+        assert!(
+            m.ends_with(
+                ". Check: item A-Q3: several full-credit options without explicit multi-accept"
+            ),
+            "{m}"
+        );
+        for word in m.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+            assert!(
+                omr_model::exceptions::lookup(word).is_none(),
+                "{word} in {m}"
+            );
+        }
+        assert!(!m.contains("Warn"), "{m}");
     }
 
     #[test]
@@ -6822,7 +8384,7 @@ mod tests {
         assert_eq!(
             text,
             "8 students on the roster · 7 booklets matched · 1 not on the roster · 1 absent · \
-             1 decision of yours disagrees with this run: kept, and listed for review (SYS-032)"
+             1 decision of yours disagrees with this run: kept, and listed for review"
         );
         let r = omr_app::append::RosterReport {
             carried_over: 3,
@@ -6833,11 +8395,70 @@ mod tests {
         assert!(
             text.ends_with(
                 "3 decisions kept · 2 decisions of yours disagree with this run: kept, and \
-                 listed for review (SYS-032)"
+                 listed for review"
             ),
             "{text}"
         );
         assert!(!text.contains("reread"), "{text}");
+    }
+
+    /// An added batch says a decision of yours that the new run reads otherwise as a roster run
+    /// says it: kept, and listed for review, never "reread" nor the code of that finding.
+    #[test]
+    fn an_added_batch_says_a_decision_it_disagrees_with_is_kept() {
+        let r = omr_app::append::AppendReport {
+            batch: "batch-2".into(),
+            files: 4,
+            new_pages: 4,
+            duplicates: 0,
+            booklets_before: 6,
+            booklets_after: 8,
+            carried_over: 3,
+            conflicts: 2,
+        };
+        let text = append_summary(&r);
+        assert!(
+            text.contains(
+                "2 decisions of yours disagree with this run: kept, and listed for review"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("reread") && !text.contains("SYS-032"),
+            "{text}"
+        );
+        let text = append_summary(&omr_app::append::AppendReport {
+            carried_over: 0,
+            conflicts: 1,
+            ..r
+        });
+        assert!(
+            text.contains("1 decision of yours disagrees with this run"),
+            "{text}"
+        );
+        // "0 decisions kept" beside a decision kept for review would contradict it
+        assert!(!text.contains("0 decisions kept"), "{text}");
+    }
+
+    /// An added batch counts the files it found already imported in words, without the code of
+    /// that finding: the line is said again in the notice when the run ends.
+    #[test]
+    fn an_added_batch_says_the_files_already_imported_in_words() {
+        let r = omr_app::append::AppendReport {
+            batch: "batch-2".into(),
+            files: 4,
+            new_pages: 3,
+            duplicates: 1,
+            booklets_before: 6,
+            booklets_after: 8,
+            carried_over: 2,
+            conflicts: 0,
+        };
+        assert_eq!(
+            append_summary(&r),
+            "batch-2 · 4 files · 3 new pages · 6 → 8 booklets · 2 decisions kept · 1 already \
+             imported"
+        );
     }
 
     #[test]
@@ -6878,6 +8499,1477 @@ mod tests {
         let done = app.job_done(false).expect("a notice");
         assert_eq!(done.title, "The roster of Another exam was not added");
         assert_eq!(done.tone, b::Tone::Error);
+    }
+
+    /// A run whose call failed after the exam was saved with it (this computer's copy of the
+    /// exam's checkpoint not kept, for one) is a saved run, told as the command line tells it:
+    /// the exam's saved state moved on in its audit log. Its change stands: it is said saved;
+    /// closed cleanly, it is done; not closed cleanly, it says what it saved, why the exam could
+    /// not be closed and what to do, in the warning tone, never that nothing was added or to do it
+    /// again. A call that saved nothing failed, in the run's words. Where the window says the
+    /// core's text itself, the checkpoint is said as the folder of Mizan's own data's, after what
+    /// was saved.
+    #[test]
+    fn a_run_saved_whose_checkpoint_was_not_kept_says_its_change_stands() {
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let folder = short_path(&data.join("checkpoints"));
+        let uuid = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let project: PathBuf = ["exams", "cs213-quiz-1", "project.omrproj"]
+            .iter()
+            .collect();
+        let failed = [
+            "Nothing was added",
+            "the exam is as it was",
+            "choose them again",
+            "no roster was added",
+            "keeps the key it had",
+            "read them again",
+        ];
+        let runs = [
+            (
+                "the scans were added and saved",
+                &SCANS,
+                "Nothing was added",
+                JobKind::Append {
+                    project: project.clone(),
+                    batch: 2,
+                },
+            ),
+            (
+                "the roster was added and saved",
+                &ROSTER,
+                "no roster was added",
+                JobKind::Roster {
+                    project: project.clone(),
+                    batch: 2,
+                },
+            ),
+            (
+                "the key sheets were added and saved",
+                &KEY_SHEETS,
+                "keeps the key it had",
+                JobKind::KeySheets {
+                    project: project.clone(),
+                    batch: 2,
+                },
+            ),
+        ];
+        for (saved, run, unsaved, kind) in runs {
+            // the core's text: what it saved, then why this computer's copy was not kept
+            let core = || {
+                AppError::Store(format!(
+                    "{saved}, but this computer's copy of the exam's checkpoint was not kept: {}",
+                    checkpoint_not_kept(&data, uuid).message()
+                ))
+            };
+            // saved, and the exam not closed after it, for the same reason
+            let (tx, rx) = std::sync::mpsc::channel();
+            let end = rerun_ended(
+                stood::<()>(Err(core()), true),
+                &tx,
+                |_| {},
+                |_| Err(checkpoint_not_kept(&data, uuid)),
+                run,
+                &project,
+            );
+            let sent: Vec<JobEvent> = rx.try_iter().collect();
+            assert!(
+                matches!(sent.as_slice(), [JobEvent::Saved]),
+                "{saved}: {sent:?}"
+            );
+            let JobEvent::Finished(Err(said)) = end else {
+                panic!("{saved}: {end:?}");
+            };
+            assert!(said.contains(run.done), "{said}");
+            for never in failed {
+                assert!(!said.contains(never), "{never}: {said}");
+            }
+            says_the_checkpoints_folder(&said, &folder);
+            // its notice: done, but not closed cleanly, in the warning tone
+            let mut app = AppBackend::empty("principal:test", None);
+            let (_job_tx, job_rx) = std::sync::mpsc::channel();
+            let mut job = Job::new(ExamId("x".into()), kind, job_rx, Cancel::default());
+            job.saved = sent.iter().any(|e| matches!(e, JobEvent::Saved));
+            job.outcome = Some(Err(said.clone()));
+            app.job = Some(job);
+            let done = app.job_done(false).expect("a notice");
+            for never in ["failed", "was not added", "was not applied"] {
+                assert!(!done.title.contains(never), "{never}: {}", done.title);
+            }
+            assert_eq!((done.text, done.tone), (said, b::Tone::Warning));
+            // saved, and closed cleanly: closing the exam kept the checkpoint, the run is done
+            let end = rerun_ended(
+                stood::<()>(Err(core()), true),
+                &tx,
+                |_| {},
+                |_| Ok(()),
+                run,
+                &project,
+            );
+            assert!(
+                matches!(&end, JobEvent::Finished(Ok(p)) if *p == project),
+                "{end:?}"
+            );
+            // nothing saved: the run failed, in its own words
+            let _ = rx.try_iter().count();
+            let full = || AppError::Io(std::io::Error::other("No space left on device"));
+            let end = rerun_ended(
+                stood::<()>(Err(full()), false),
+                &tx,
+                |_| {},
+                |_| Ok(()),
+                run,
+                &project,
+            );
+            assert!(rx.try_recv().is_err(), "said saved: {saved}");
+            match &end {
+                JobEvent::Finished(Err(m)) => {
+                    assert_eq!(*m, (run.failed)(&full()));
+                    assert!(m.contains(unsaved), "{m}");
+                }
+                other => panic!("{other:?}"),
+            }
+            // the core's text where the window says it: the checkpoint after what was saved
+            let said = app_message(&core());
+            assert!(
+                said.starts_with(&format!(
+                    "{saved}, but Mizan's own data folder could not be used to keep the exam's \
+                     checkpoint in "
+                )),
+                "{said}"
+            );
+            says_the_checkpoints_folder(&said, &folder);
+        }
+        // where the exam's saved state stands in its audit log, before the call and after it
+        assert!(saved_anyway(Some(44), Some(58)));
+        assert!(saved_anyway(None, Some(58)));
+        assert!(!saved_anyway(Some(44), Some(44)));
+        assert!(!saved_anyway(Some(44), None));
+    }
+
+    /// A run saved but not closed cleanly because the folder of Mizan's own data could not keep
+    /// or read the exam's checkpoint says it as that folder's, with the core's reason and what to
+    /// do, then that the change stands: nothing about the disk, which is not what failed, nor the
+    /// exam's folder. An exam not saved and closed as another folder opened says it the same way.
+    #[test]
+    fn a_run_not_closed_for_mizans_own_data_folder_says_that_folder() {
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let folder = short_path(&data.join("checkpoints"));
+        for e in CHECKPOINT_ERRORS {
+            let e = || e(&data, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
+            let closed = unclosed("The roster was added and saved", REOPEN, &e());
+            let line = unclosed_line(&ExamId("cs213-quiz-1".into()), &e());
+            for t in [&closed, &line] {
+                says_the_checkpoints_folder(t, &folder);
+            }
+            assert!(
+                closed.starts_with(&format!(
+                    "{}. The roster was added and saved, but the exam could not be closed \
+                     cleanly: ",
+                    app_message(&e())
+                )),
+                "{closed}"
+            );
+            assert!(closed.ends_with(REOPEN), "{closed}");
+            assert_eq!(line, format!("cs213-quiz-1: {}", app_message(&e())));
+        }
+    }
+
+    /// A new exam with nothing to show says why: nothing of it is graded yet; its grading did
+    /// not finish, and what to do; or, saved but not closed cleanly, the run's own words (the
+    /// exam is graded and opens once the folder is read again).
+    #[test]
+    fn a_new_exam_whose_grading_failed_says_why_it_shows_nothing() {
+        let mut app = AppBackend::empty("principal:test", None);
+        let exam = ExamId("x".into());
+        assert_eq!(
+            app.closed_reason(&exam),
+            "Nothing of this exam is graded yet"
+        );
+        let definition = ExamDefinition::new(
+            "T",
+            TemplateChoice::Legacy("iau-ccsit-v1".into()),
+            12,
+            5,
+            vec!["A".into()],
+            omr_model::CancelMode::EraseOnly,
+        );
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let mut job = Job::new(
+            exam.clone(),
+            JobKind::Grade {
+                definition: Box::new(definition),
+            },
+            rx,
+            Cancel::default(),
+        );
+        let failed = "The scans could not be read. Nothing was saved; your scan files are \
+                      unchanged. Fix what this names, then Edit and grade again";
+        job.outcome = Some(Err(failed.into()));
+        app.job = Some(job);
+        assert_eq!(
+            app.closed_reason(&exam),
+            "Grading did not finish: the activity log on the Scan screen says why. Correct it \
+             and grade the exam again with New exam"
+        );
+        let e = AppError::Io(std::io::Error::other("No space left on device"));
+        let why = unclosed(
+            "The exam was graded and saved",
+            "refresh the exams folder (F5) to open it",
+            &e,
+        );
+        let job = app.job.as_mut().expect("the run");
+        job.outcome = Some(Err(why.clone()));
+        job.saved = true;
+        assert_eq!(app.closed_reason(&exam), why);
+    }
+
+    /// A run that reads many pages turned keeps the definition's warnings on top of its log and
+    /// counts those pages in one line: a line a page would push the warnings out of the log.
+    #[test]
+    fn a_long_run_keeps_its_warnings_and_counts_the_pages_it_turned() {
+        let mut app = AppBackend::empty("principal:test", None);
+        let definition = ExamDefinition::new(
+            "T",
+            TemplateChoice::Legacy("iau-ccsit-v1".into()),
+            12,
+            5,
+            vec!["A".into()],
+            omr_model::CancelMode::EraseOnly,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let warning = "the key leaves question 7 blank";
+        let first = vec![warning.to_string()];
+        let exam = app.start_grade_job(&definition, rx, Cancel::default(), first);
+        for done in 1..=60 {
+            let page = omr_app::pipeline::ProvisionalPage {
+                page_id: format!("pg-{done:016x}-001"),
+                questions: 12,
+                auto_accepted: 12,
+                worst_code: Some(("REG-002".into(), AppSeverity::Info)),
+            };
+            let p = Progress::Page {
+                done,
+                total: 60,
+                elapsed_ms: 10.0 * done as f64,
+                page,
+            };
+            tx.send(JobEvent::Progress(p)).expect("the run");
+        }
+        assert!(app.drain_job());
+        let log = app.batch_view(&exam).expect("the run").activity;
+        assert_eq!(
+            log.iter()
+                .position(|l| l.ends_with(&format!(" · {warning}"))),
+            Some(0),
+            "{log:?}"
+        );
+        let turned: Vec<&String> = log.iter().filter(|l| l.contains("REG-002")).collect();
+        assert_eq!(turned.len(), 1, "{log:?}");
+        assert!(
+            turned[0].ends_with(" · REG-002 · 60 pages read turned upright"),
+            "{log:?}"
+        );
+    }
+
+    /// A new exam's definition warnings say whose they are, as a roster added after grading
+    /// says its own: the key file's as it is, never as the roster's; a roster's that names the
+    /// student's line in the file as it is; any other after "roster: ".
+    #[test]
+    fn a_new_exams_warnings_say_whose_they_are() {
+        let key = omr_app::exam::KeyFile {
+            forms: Vec::new(),
+            points: Default::default(),
+            ignored_questions: vec![31],
+        }
+        .ignored_warning(30)
+        .expect("the key file's warning");
+        assert!(key.starts_with("key file: question 31 "), "{key}");
+        assert_eq!(definition_note(&key), key);
+        assert_eq!(
+            definition_note("roster line 3: no name"),
+            "roster line 3: no name"
+        );
+        assert_eq!(
+            definition_note("roster row 3: no name"),
+            "roster row 3: no name"
+        );
+        assert_eq!(
+            definition_note("IDs of different lengths: 9 × 9 characters, 1 × 10 characters"),
+            "roster: IDs of different lengths: 9 × 9 characters, 1 × 10 characters"
+        );
+    }
+
+    /// The reconciliation of a batch being read groups its figures by thousands, as the tiles
+    /// over it do: "1,284 of 12,480", never "1284 of 12480".
+    #[test]
+    fn a_long_run_groups_the_pages_it_counts_by_thousands() {
+        let mut app = AppBackend::empty("principal:test", None);
+        let definition = ExamDefinition::new(
+            "T",
+            TemplateChoice::Legacy("iau-ccsit-v1".into()),
+            12,
+            5,
+            vec!["A".into()],
+            omr_model::CancelMode::EraseOnly,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let exam = app.start_grade_job(&definition, rx, Cancel::default(), Vec::new());
+        let started = Progress::Started {
+            pages: 12_480,
+            workers: 4,
+        };
+        tx.send(JobEvent::Progress(started)).expect("the run");
+        let page = omr_app::pipeline::ProvisionalPage {
+            page_id: format!("pg-{:016x}-001", 1_284),
+            questions: 12,
+            auto_accepted: 12,
+            worst_code: None,
+        };
+        let p = Progress::Page {
+            done: 1_284,
+            total: 12_480,
+            elapsed_ms: 32_100.0,
+            page,
+        };
+        tx.send(JobEvent::Progress(p)).expect("the run");
+        assert!(app.drain_job());
+        let recon = app.batch_view(&exam).expect("the run").reconciliation;
+        let read = recon.iter().find(|r| r.label == "Pages read");
+        assert_eq!(
+            read.map(|r| r.value.as_str()),
+            Some("1,284 of 12,480"),
+            "{recon:?}"
+        );
+    }
+
+    /// What the scans given leave out, said above the run's own lines: each folder below a
+    /// named one that could not be read, in the system's words without their number, then the
+    /// files of other types, the first three and how many more; each by its place in the folder
+    /// named, a student number in it masked. Nothing left out, nothing said.
+    #[test]
+    fn a_run_names_what_the_scans_given_leave_out() {
+        let scans = PathBuf::from("scans");
+        // access denied, as the system gives it
+        let refused = std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        let found = omr_app::ingest::InputFiles {
+            files: vec![scans.join("scan-001.jpg")],
+            unreadable: vec![(scans.join("day 2"), refused.to_string())],
+            left_out: vec![
+                scans.join("9123456789.docx"),
+                scans.join("day 3").join("notes.txt"),
+                scans.join("photo.bmp"),
+                scans.join("room.heic"),
+            ],
+        };
+        let why = system_words(&refused.to_string());
+        assert!(!why.is_empty() && !why.contains("os error"), "{why}");
+        assert_eq!(
+            scans_left_out(std::slice::from_ref(&scans), &found),
+            [
+                format!("day 2 could not be read ({why}): any scans in it are left out"),
+                format!(
+                    "4 files left out (not PDF, JPEG, PNG or TIFF): •••••••789.docx, {}, \
+                     photo.bmp and 1 more",
+                    Path::new("day 3").join("notes.txt").display()
+                ),
+            ]
+        );
+        let nothing = omr_app::ingest::InputFiles {
+            files: found.files.clone(),
+            ..Default::default()
+        };
+        assert!(scans_left_out(&[scans], &nothing).is_empty());
+    }
+
+    /// What the core refuses names the exam's folder, never the project; an internal error asks
+    /// for the message and the version, and never for the exam's folder, which holds the
+    /// students' data.
+    #[test]
+    fn a_refusal_names_the_exams_folder_and_never_asks_for_it() {
+        let internal = app_err(AppError::Internal("a cell out of range".into())).to_string();
+        for words in [
+            "Report this message and the version shown in Settings",
+            "Do not send the exam's folder: it holds student data",
+        ] {
+            assert!(internal.contains(words), "{internal}");
+        }
+        for e in [
+            AppError::Internal("a cell out of range".into()),
+            AppError::Store("conflict: the event is already recorded".into()),
+            AppError::Io(std::io::Error::other("the disk was unplugged")),
+        ] {
+            let t = app_err(e).to_string();
+            let project = t
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.eq_ignore_ascii_case("project"));
+            assert!(!project, "{t}");
+            assert_eq!(crate::words::technical(&t), None, "{t}");
+        }
+    }
+
+    /// An export names the two files to open to read or print (a CSV opened in Excel loses the
+    /// leading zeros of student numbers) and says what the CSVs are for, then the Blackboard
+    /// upload and the NCAAA tables when they were written. An exam not scored yet has neither,
+    /// and no reason is made up for the missing tables.
+    #[test]
+    fn an_export_names_the_files_to_read_and_what_the_csvs_are_for() {
+        let files =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_string()).collect() };
+        let released = files(&[
+            "results.csv",
+            "results.xlsx",
+            "item_analysis.csv",
+            "item_analysis.xlsx",
+            "test_stats.csv",
+            "tp154_a1.csv",
+            "tp154.xlsx",
+            "report.html",
+            "blackboard_grade_center.csv",
+            "manifest.json",
+        ]);
+        assert_eq!(
+            exported(&released, &[], "~/exams"),
+            "Wrote 10 files to ~/exams. To read or print, open results.xlsx and report.html; the \
+             .csv files are for Blackboard and other programs. Blackboard upload: \
+             blackboard_grade_center.csv. NCAAA course report tables: tp154.xlsx."
+        );
+        let inferred = files(&[
+            "results-INFERRED.csv",
+            "results-INFERRED.xlsx",
+            "tp154-INFERRED.xlsx",
+            "report-INFERRED.html",
+            "manifest.json",
+        ]);
+        assert_eq!(
+            exported(&inferred, &[], "~/exams"),
+            "Wrote 5 files to ~/exams. To read or print, open results-INFERRED.xlsx and \
+             report-INFERRED.html; the .csv files are for other programs. NCAAA course report \
+             tables: tp154-INFERRED.xlsx."
+        );
+        let unscored = files(&["key.csv", "decisions.csv", "manifest.json"]);
+        assert_eq!(
+            exported(&unscored, &[], "~/exams"),
+            "Wrote 3 files to ~/exams."
+        );
+    }
+
+    /// An export names, after what it wrote, the files of the exam's earlier export that it took
+    /// away (those of a key since replaced): the first three, then how many more.
+    #[test]
+    fn an_export_names_the_earlier_files_it_removed() {
+        let files =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_string()).collect() };
+        let written = files(&[
+            "results.csv",
+            "results.xlsx",
+            "report.html",
+            "manifest.json",
+        ]);
+        let removed = files(&[
+            "results-INFERRED.csv",
+            "results-INFERRED.xlsx",
+            "item_analysis-INFERRED.csv",
+            "report-INFERRED.html",
+            "summary-INFERRED.json",
+        ]);
+        assert_eq!(
+            exported(&written, &removed, "~/exams"),
+            "Wrote 4 files to ~/exams. To read or print, open results.xlsx and report.html; the \
+             .csv files are for other programs. Removed from the earlier export: \
+             results-INFERRED.csv, results-INFERRED.xlsx, item_analysis-INFERRED.csv and 2 more."
+        );
+        assert_eq!(
+            exported(&written, &removed[..2], "~/exams"),
+            "Wrote 4 files to ~/exams. To read or print, open results.xlsx and report.html; the \
+             .csv files are for other programs. Removed from the earlier export: \
+             results-INFERRED.csv, results-INFERRED.xlsx."
+        );
+    }
+
+    /// A file the exam keeps in its folder, refused as the core says it (`io_at`): access
+    /// denied, as the system gives it, on the copy of its pages saved before the exports.
+    fn exam_file_refused() -> AppError {
+        let refused = std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        let copy: PathBuf = [
+            "exams",
+            "cs213-quiz-1",
+            "project.omrproj",
+            "cache",
+            "pages.json.tmp",
+        ]
+        .iter()
+        .collect();
+        omr_app::export::io_at(&copy, refused)
+    }
+
+    /// An export the exam's own folder refuses (its files are saved before the exports are
+    /// written, and read where the save needs them) names no export file and none of the files
+    /// Mizan keeps in the exam's folder: it says that one of the exam's files could not be read or
+    /// saved, in the system's words without their number, and once what to check (the folder
+    /// writable, no other program holding its files, the disk not full), then the button that
+    /// writes the exports again.
+    #[test]
+    fn an_export_the_exams_folder_refuses_says_what_to_do() {
+        let said = match unwritten(
+            exam_file_refused(),
+            "The exports were not written",
+            "Write all exports",
+        ) {
+            BackendError::Failed(m) => m,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            said.starts_with(
+                "The exports were not written: one of the exam's files could not be read or \
+                 saved ("
+            ) && said.ends_with(
+                ". Check that the exam's folder is writable, that no other program (a backup or \
+                 sync program, for example) has its files open, and that the disk is not full, \
+                 then press Write all exports again"
+            ),
+            "{said}"
+        );
+        // the copy of its pages the save reads first, held by another program (Windows) or not
+        // given (elsewhere)
+        let pages: PathBuf = [
+            "exams",
+            "cs213-quiz-1",
+            "project.omrproj",
+            "cache",
+            "pages.json",
+        ]
+        .iter()
+        .collect();
+        let held = std::io::Error::from_raw_os_error(if cfg!(windows) { 32 } else { 13 });
+        let read = export_stopped(&omr_app::export::io_at(&pages, held));
+        assert!(
+            read.starts_with("one of the exam's files could not be read or saved (")
+                && read.contains("no other program"),
+            "{read}"
+        );
+        for t in [&said, &read] {
+            assert_eq!(t.matches("Check that").count(), 1, "{t}");
+            assert!(!t.contains("(os error"), "{t}");
+            for never in ["project.omrproj", "pages.json", "cache"] {
+                assert!(!t.contains(never), "{never}: {t}");
+            }
+        }
+    }
+
+    /// Write all exports stopped by the folder of Mizan's own data, which could not keep the
+    /// exam's checkpoint that comes before the exports, keeps its lead: the exports were not
+    /// written, why as that folder's, then the button that writes them again; never the exam's
+    /// folder refusing a change. The exports a run writes when it ends say it the same way.
+    #[test]
+    fn an_export_mizans_own_data_folder_stops_keeps_its_lead() {
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let folder = short_path(&data.join("checkpoints"));
+        for e in CHECKPOINT_ERRORS {
+            let e = || e(&data, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
+            let why = export_stopped(&e());
+            says_the_checkpoints_folder(&why, &folder);
+            let said = match unwritten(e(), "The exports were not written", "Write all exports") {
+                BackendError::Failed(m) => m,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(
+                said,
+                format!("The exports were not written: {why}, then press Write all exports again")
+            );
+            assert_eq!(
+                exports_not_written(&e()),
+                format!(
+                    "The exports were not written: {why}. Write them again with Write all exports \
+                     in Results"
+                )
+            );
+        }
+    }
+
+    /// A release recorded before the folder of Mizan's own data could not keep the exam's
+    /// checkpoint says that the results are released, then why the checkpoint was not kept, as
+    /// that folder's, and that the exports were not written, with the button that writes them.
+    /// Anything else that stops a release, or a release not recorded, is said as a change the
+    /// exam refused.
+    #[test]
+    fn a_release_whose_checkpoint_was_not_kept_says_the_results_are_released() {
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let folder = short_path(&data.join("checkpoints"));
+        let released = "Results released (key version 2, score run 0190a1b2c3d4…)";
+        for e in CHECKPOINT_ERRORS {
+            let e = || e(&data, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
+            let r = release_stopped(Some(released), e()).expect("released");
+            assert!(!r.exported);
+            assert_eq!(
+                r.text,
+                format!(
+                    "{released}. The exports were not written: {}, then press Write all exports",
+                    app_message(&e())
+                )
+            );
+            says_the_checkpoints_folder(&r.text, &folder);
+            assert_eq!(release_stopped(None, e()), Err(app_err(e())));
+        }
+        let other = || AppError::Store("sqlite: disk I/O error".into());
+        assert_eq!(
+            release_stopped(Some(released), other()),
+            Err(app_err(other()))
+        );
+    }
+
+    /// The exports a run writes when it ends, refused by the exam's own folder, are said as
+    /// Write all exports says them: the system's words without their number and what to check,
+    /// then where to write them again; never the files Mizan keeps in the exam's folder.
+    #[test]
+    fn exports_a_run_could_not_write_say_what_to_do() {
+        let said = exports_not_written(&exam_file_refused());
+        assert!(
+            said.starts_with("The exports were not written: ")
+                && said.ends_with(
+                    ". Check that the exam's folder is writable, that no other program (a backup \
+                     or sync program, for example) has its files open, and that the disk is not \
+                     full. Write them again with Write all exports in Results"
+                ),
+            "{said}"
+        );
+        assert!(!said.contains("(os error"), "{said}");
+        assert!(!said.contains("project.omrproj"), "{said}");
+    }
+
+    /// The exam's folder, the disk or Mizan itself failing is a failure (said in the error tone,
+    /// at once); what was asked being refused (not there, not valid, not allowed now) is not.
+    #[test]
+    fn a_folder_disk_or_internal_error_is_a_failure() {
+        for e in [
+            AppError::Internal("a cell out of range".into()),
+            AppError::Store("conflict: the event is already recorded".into()),
+            AppError::Io(std::io::Error::other("the disk was unplugged")),
+        ] {
+            let d = format!("{:?}", app_err(e));
+            assert!(d.starts_with("Failed("), "{d}");
+        }
+        for e in [
+            AppError::NotFound("item 7".into()),
+            AppError::Input("the roster lists 0412 twice".into()),
+            AppError::Review("release refused: 2 items are open".into()),
+        ] {
+            let d = format!("{:?}", app_err(e));
+            assert!(!d.starts_with("Failed("), "{d}");
+        }
+    }
+
+    /// An exam's own folder opened to be read (Open folder… on it) whose files the system will
+    /// not give is a failure too, said at once, whether the core or the store met it first (the
+    /// store reads the exam's marker file before its snapshot); an exam a newer version saved, or
+    /// a damaged one, is refused. Both in the words of an exam opened to be read.
+    #[test]
+    fn an_exam_folder_the_system_will_not_read_is_a_failure() {
+        let package: PathBuf = ["exams", "cs213-quiz-1", "project.omrproj"]
+            .iter()
+            .collect();
+        let again = "choose it with Open folder…";
+        // held by another program (Windows), an input/output error (elsewhere)
+        let code = if cfg!(windows) { 32 } else { 5 };
+        let io = || {
+            omr_app::export::io_at(
+                &package.join("cache").join("session.json"),
+                std::io::Error::from_raw_os_error(code),
+            )
+        };
+        let store = || omr_app::store::store_error(std::io::Error::from_raw_os_error(code).into());
+        match exam_not_read(&package, io()) {
+            BackendError::Failed(m) => assert_eq!(m, read_failure(&package, &io(), again)),
+            other => panic!("{other:?}"),
+        }
+        match exam_not_read(&package, store()) {
+            BackendError::Failed(m) => assert_eq!(m, read_failure(&package, &store(), again)),
+            other => panic!("{other:?}"),
+        }
+        for e in [
+            || {
+                AppError::Store(
+                    "SYS-016 this exam was saved by a newer version of Mizan (project format 99; \
+                     this version reads up to 4); nothing was changed"
+                        .into(),
+                )
+            },
+            || AppError::Store("SYS-010 the exam snapshot is damaged: no session".into()),
+        ] {
+            match exam_not_read(&package, e()) {
+                BackendError::Invalid(m) => assert_eq!(m, read_failure(&package, &e(), again)),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// The exam's folder or the disk failing is said in the system's words, on every system
+    /// (each gives its own number for a refused access): never the system's number nor the
+    /// store's kind of error, wherever the window says it. A file error and a change the folder
+    /// refused; a run that failed (its notice and its line in the Scan log) or that saved but
+    /// could not close the exam; an exam not saved and closed as another folder opened; and a
+    /// folder to open whose full path the system could not give, named once.
+    #[test]
+    fn a_failure_is_said_in_the_systems_words_without_their_number() {
+        // access denied, as the system gives it
+        let denied = || std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        let words = system_words(&denied().to_string());
+        assert!(!words.is_empty() && !words.contains("os error"), "{words}");
+        let store = || omr_app::store::store_error(denied().into());
+        let folder = Path::new("exams").join("cs213-quiz-1");
+        let said = [
+            app_err(AppError::Io(denied())).to_string(),
+            app_err(store()).to_string(),
+            app_message(&AppError::Io(denied())),
+            app_message(&store()),
+            unclosed("The scans were added and saved", REOPEN, &store()),
+            unclosed_line(&ExamId("cs213-quiz-1".into()), &store()),
+            path_refused(&folder, &denied()).to_string(),
+        ];
+        for t in &said {
+            assert!(t.contains(&words), "{t}");
+            for never in ["(os error", "i/o", "project store"] {
+                assert!(!t.contains(never), "{never:?} in {t}");
+            }
+            assert_eq!(crate::words::technical(t), None, "{t}");
+        }
+        assert_eq!(
+            said[0],
+            format!(
+                "File error: {words}. Check that the exam's folder is writable and the disk is \
+                 not full"
+            )
+        );
+        assert_eq!(said[5], format!("cs213-quiz-1: {words}"));
+        assert_eq!(said[6], format!("{}: {words}", folder.display()));
+    }
+
+    /// An exam that cannot be opened says why in words and what to do next: never the store's
+    /// own words ("project store", "i/o") or the system's error number, on every system (each
+    /// gives its own number for a refused access, a full disk and a missing folder).
+    #[test]
+    fn an_exam_that_cannot_be_opened_says_why_and_what_to_do() {
+        let exam: PathBuf = ["exams", "cs213-quiz-1"].iter().collect();
+        let package = exam.join("project.omrproj");
+        let folder = short_path(&exam);
+        let io =
+            |code: i32| omr_app::store::store_error(std::io::Error::from_raw_os_error(code).into());
+        let (denied, full, missing) = if cfg!(windows) {
+            (5, 112, 3)
+        } else {
+            (13, 28, 2)
+        };
+        let says = |e: &AppError| {
+            let t = open_failure(&package, e, REFRESH);
+            for never in [
+                "project store",
+                "i/o",
+                "sqlite",
+                "(os error",
+                "project.omrproj",
+            ] {
+                assert!(!t.contains(never), "{never}: {t}");
+            }
+            assert_eq!(crate::words::technical(&t), None, "{t}");
+            t
+        };
+        let may_not_write = format!(
+            "Mizan may not write to {folder}. Copy the exam's folder to a folder of your own, or \
+             ask for write access, then {REFRESH}"
+        );
+        let disk_full = format!(
+            "The disk is full, so the exam could not be opened. Free some space, then {REFRESH}"
+        );
+        assert_eq!(says(&io(denied)), may_not_write);
+        let read_only = AppError::Store("sqlite: attempt to write a readonly database".into());
+        assert_eq!(says(&read_only), may_not_write);
+        assert_eq!(says(&io(full)), disk_full);
+        let sqlite_full = AppError::Store("sqlite: database or disk is full".into());
+        assert_eq!(says(&sqlite_full), disk_full);
+        let t = says(&io(missing));
+        assert!(
+            t.starts_with(&format!("{folder} could not be opened: ")),
+            "{t}"
+        );
+        assert!(
+            t.ends_with(
+                ". Press Refresh (F5) on the Exams screen to try again; if it still cannot be \
+                 opened, restore the exam's folder from your backup"
+            ),
+            "{t}"
+        );
+        // a check the exam failed keeps the core's reason and what to do
+        let damaged = "SYS-010 the exam snapshot is damaged: no session. Restore it from your \
+                       backup";
+        assert_eq!(
+            says(&AppError::Store(damaged.into())),
+            format!("{folder} could not be opened: {damaged}")
+        );
+    }
+
+    /// An exam opened only to be read (Open folder… on an exam's own folder, or while another
+    /// program writes it) whose files the system will not let Mizan read says so, never that
+    /// Mizan may not write there; anything else is said as when it is opened to be written.
+    #[test]
+    fn an_exam_opened_to_be_read_says_when_it_may_not_be_read() {
+        let exam: PathBuf = ["exams", "cs213-quiz-1"].iter().collect();
+        let package = exam.join("project.omrproj");
+        let folder = short_path(&exam);
+        let again = "choose it with Open folder…";
+        let denied = || std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        let may_not_read = format!(
+            "Mizan may not read {folder}. Ask for access to the exam's folder, then {again}"
+        );
+        assert_eq!(crate::words::technical(&may_not_read), None);
+        for e in [
+            omr_app::store::store_error(denied().into()),
+            AppError::Io(denied()),
+        ] {
+            assert_eq!(read_failure(&package, &e, again), may_not_read);
+        }
+        for e in [
+            AppError::Store("sqlite: attempt to write a readonly database".into()),
+            AppError::Store("sqlite: database or disk is full".into()),
+            AppError::Store("SYS-016 newer".into()),
+        ] {
+            assert_eq!(
+                read_failure(&package, &e, again),
+                open_failure(&package, &e, again)
+            );
+        }
+    }
+
+    /// A file Mizan keeps in an exam's folder that the system would not give (held by another
+    /// program on Windows, a folder in its place elsewhere) is said in the system's words where
+    /// the exam is opened, listed or changed and where its exports stop: never by its path inside
+    /// the exam's folder, which names nothing whoever reads the window knows. Where a run, the
+    /// check of the scans, key sheets that wait or a closing say why, it is one of the exam's
+    /// files that could not be read or saved, the system's words in brackets, and each keeps its
+    /// own ending.
+    #[test]
+    fn an_exams_own_files_are_never_named_by_their_path() {
+        let exam: PathBuf = ["exams", "cs213-quiz-1"].iter().collect();
+        let package = exam.join("project.omrproj");
+        let code = if cfg!(windows) { 32 } else { 21 };
+        let e = || {
+            omr_app::export::io_at(
+                &package.join("cache").join("session.json"),
+                std::io::Error::from_raw_os_error(code),
+            )
+        };
+        let words = system_words(&std::io::Error::from_raw_os_error(code).to_string());
+        let said = [
+            open_failure(&package, &e(), REFRESH),
+            read_failure(&package, &e(), REFRESH),
+            unreadable_why(&e()),
+            app_err(e()).to_string(),
+            export_stopped(&e()),
+        ];
+        for t in &said {
+            assert!(t.contains(&words), "{words}: {t}");
+            for never in ["project.omrproj", "session.json", "cache", "(os error"] {
+                assert!(!t.contains(never), "{never}: {t}");
+            }
+            assert_eq!(crate::words::technical(t), None, "{t}");
+        }
+        assert_eq!(
+            said[3],
+            format!(
+                "File error: {words}. Check that the exam's folder is writable and the disk is \
+                 not full"
+            )
+        );
+        // the copy of its pages refused as a run, a check or a closing went: as the core names
+        // the file, and as the store does
+        let refused: [fn() -> AppError; 2] = [exam_file_refused, || {
+            AppError::Store(format!("i/o: {}", exam_file_refused().message()))
+        }];
+        let file =
+            "of the exam's files could not be read or saved (Mizan is not allowed to use it)";
+        for e in refused {
+            // where why starts the message, and after what it is said of
+            let starting = [
+                not_graded(&e()),
+                scans_not_added(&e()),
+                roster_not_added(&e()),
+                key_not_applied(&e()),
+                unclosed("The scans were added and saved", REOPEN, &e()),
+            ];
+            let after = [
+                key_sheets_waiting("key-A.jpg", &e()),
+                scans_unchecked(&e()),
+                unclosed_line(&ExamId("cs213-quiz-1".into()), &e()),
+            ];
+            for t in &starting {
+                assert!(t.starts_with(&format!("One {file}. ")), "{t}");
+            }
+            for t in &after {
+                assert!(t.ends_with(&format!(": one {file}")), "{t}");
+            }
+            for t in starting.iter().chain(&after) {
+                for never in ["project.omrproj", "cache", "(os error"] {
+                    assert!(!t.contains(never), "{never}: {t}");
+                }
+                assert_eq!(crate::words::technical(t), None, "{t}");
+            }
+            // each keeps its own ending
+            assert!(
+                starting[0].ends_with(
+                    ". Nothing was saved; your scan files are unchanged. Fix what this names, \
+                     then Edit and grade again"
+                ),
+                "{}",
+                starting[0]
+            );
+            assert!(
+                starting[4].ends_with(
+                    ". The scans were added and saved, but the exam could not be closed cleanly: \
+                     free disk space if the disk is full, then open the exam again"
+                ),
+                "{}",
+                starting[4]
+            );
+        }
+    }
+
+    /// A folder where a file goes is said as a folder (Windows refuses it as it refuses a file
+    /// Mizan may not use), never with the remedy for a refused access, which would send whoever
+    /// reads the window to ask for an access they have.
+    #[test]
+    fn a_folder_in_a_files_place_is_never_said_as_a_refused_access() {
+        let package: PathBuf = ["exams", "cs213-quiz-1", "project.omrproj"]
+            .iter()
+            .collect();
+        let e = || {
+            AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{}: a folder, not a file",
+                    package.join("cache").join("session.json").display()
+                ),
+            ))
+        };
+        for t in [
+            open_failure(&package, &e(), REFRESH),
+            read_failure(&package, &e(), REFRESH),
+            unreadable_why(&e()),
+            app_err(e()).to_string(),
+            export_stopped(&e()),
+        ] {
+            assert!(t.contains("a folder, not a file"), "{t}");
+            for never in ["may not", "Ask for access", "project.omrproj"] {
+                assert!(!t.contains(never), "{never}: {t}");
+            }
+        }
+    }
+
+    /// The folder of Mizan's own data, which holds this computer's signing key, failing is said
+    /// as that folder's wherever the window says it (an exam opened, the exams list, a change, a
+    /// run, the exports): never the exam's folder, which cannot help, nor the setting a window
+    /// cannot change. The core's reason stays, and a file where the folder goes is named, with
+    /// what to do about it.
+    #[test]
+    fn the_folder_of_mizans_own_data_is_never_the_exams_folder() {
+        let package: PathBuf = ["exams", "cs213-quiz-1", "project.omrproj"]
+            .iter()
+            .collect();
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let file: PathBuf = ["profile", "keys"].iter().collect();
+        let folder = short_path(&data);
+        let in_place = format!(
+            "device checkpoint key in {}: {} is a file, not a folder; move or rename that file",
+            data.display(),
+            file.display()
+        );
+        let refused = format!(
+            "device checkpoint key in {}: cannot create the folder: Mizan is not allowed to use \
+             it; make the folder writable by this user only, or set OMR_KEY_DIR to a private \
+             local folder (not a sync or network folder)",
+            data.display()
+        );
+        for (m, says) in [
+            (
+                in_place,
+                format!(
+                    "{} is a file, not a folder; move or rename that file",
+                    file.display()
+                ),
+            ),
+            (
+                refused,
+                "cannot create the folder: Mizan is not allowed to use it; make that folder \
+                 writable by you only"
+                    .to_string(),
+            ),
+        ] {
+            let e = || AppError::Store(m.clone());
+            let said = [
+                open_failure(&package, &e(), REFRESH),
+                read_failure(&package, &e(), REFRESH),
+                unreadable_why(&e()),
+                app_err(e()).to_string(),
+                app_message(&e()),
+                export_stopped(&e()),
+                exports_not_written(&e()),
+                unwritten(e(), "The exports were not written", "Write all exports").to_string(),
+            ];
+            let named = format!("Mizan's own data folder ({folder}) could not be used: {says}");
+            for t in &said {
+                assert!(t.contains(&named), "{named}\n  in {t}");
+                for never in [
+                    "exam's folder",
+                    "OMR_KEY_DIR",
+                    "device checkpoint key",
+                    "project store",
+                ] {
+                    assert!(!t.contains(never), "{never}: {t}");
+                }
+                assert_eq!(crate::words::technical(t), None, "{t}");
+            }
+        }
+    }
+
+    /// The core's text when the folder of Mizan's own data (`data`) cannot keep this computer's
+    /// copy of the checkpoint of the exam whose store is `project`: a file stands where its
+    /// `checkpoints` folder goes.
+    fn checkpoint_not_kept(data: &Path, project: &str) -> AppError {
+        let folder = data.join("checkpoints");
+        AppError::Store(format!(
+            "cannot keep the checkpoint in {}: {} is a file, not a folder; move or rename that \
+             file",
+            folder.join(format!("{project}.json")).display(),
+            folder.display()
+        ))
+    }
+
+    /// The core's text when the folder of Mizan's own data (`data`) cannot give back this
+    /// computer's copy of the checkpoint of the exam whose store is `project`: Mizan is not
+    /// allowed to use it.
+    fn checkpoint_not_read(data: &Path, project: &str) -> AppError {
+        AppError::Store(format!(
+            "cannot read the checkpoint in {}: Mizan is not allowed to use it; make the folder \
+             writable by this user only, or set OMR_KEY_DIR to a private local folder (not a \
+             sync or network folder)",
+            data.join("checkpoints")
+                .join(format!("{project}.json"))
+                .display()
+        ))
+    }
+
+    /// Both, for the tests that say each.
+    const CHECKPOINT_ERRORS: [fn(&Path, &str) -> AppError; 2] =
+        [checkpoint_not_kept, checkpoint_not_read];
+
+    /// Asserts that `t` says the folder of Mizan's own data failed, names its `checkpoints`
+    /// folder (`folder`) and none of what cannot help: the exam's folder, its backup, the disk,
+    /// the setting a window cannot change, the core's own words.
+    fn says_the_checkpoints_folder(t: &str, folder: &str) {
+        assert!(
+            t.contains("Mizan's own data folder could not be used to "),
+            "{t}"
+        );
+        assert!(t.contains(folder), "{folder}\n  in {t}");
+        for never in [
+            "exam's folder",
+            "backup",
+            "free disk space",
+            "OMR_KEY_DIR",
+            "cannot keep the checkpoint",
+            "cannot read the checkpoint",
+            "project store",
+        ] {
+            assert!(!t.contains(never), "{never}: {t}");
+        }
+        assert_eq!(crate::words::technical(t), None, "{t}");
+    }
+
+    /// The folder of Mizan's own data that cannot keep or give back this computer's copy of an
+    /// exam's checkpoint (in its `checkpoints` folder) is said as that folder's wherever the
+    /// window says it (an exam opened, or opened to be read, a change, a run): that folder named,
+    /// the core's reason and what to do, never the exam's folder, which cannot help, nor its
+    /// backup, nor the setting a window cannot change.
+    #[test]
+    fn a_checkpoint_mizans_own_data_folder_cannot_keep_or_read_is_that_folders() {
+        let package: PathBuf = ["exams", "cs213-quiz-1", "project.omrproj"]
+            .iter()
+            .collect();
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let folder = short_path(&data.join("checkpoints"));
+        let reasons = [
+            format!(
+                "{} is a file, not a folder; move or rename that file",
+                data.join("checkpoints").display()
+            ),
+            "Mizan is not allowed to use it; make that folder writable by you only".to_string(),
+        ];
+        for (e, reason) in CHECKPOINT_ERRORS.into_iter().zip(reasons) {
+            let e = || e(&data, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
+            let said = app_message(&e());
+            assert!(
+                said.ends_with(&format!(": {reason}")),
+                "{reason}\n  in {said}"
+            );
+            for t in [
+                open_failure(&package, &e(), REFRESH),
+                read_failure(&package, &e(), REFRESH),
+                app_err(e()).to_string(),
+                said,
+            ] {
+                says_the_checkpoints_folder(&t, &folder);
+            }
+        }
+    }
+
+    /// An exam the folder of Mizan's own data keeps from being closed for a run (added scans, a
+    /// roster, key sheets) says that nothing was changed and that the exam is still open, then
+    /// why as that folder's and what to do: never to open the exam again, which is open, nor the
+    /// exam's folder. Anything else is said as a change the exam refused.
+    #[test]
+    fn an_exam_not_closed_for_a_run_says_nothing_changed_and_it_is_open() {
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let folder = short_path(&data.join("checkpoints"));
+        for e in CHECKPOINT_ERRORS {
+            let said = match unclosed_for_run(e(&data, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")) {
+                BackendError::Failed(m) => m,
+                other => panic!("{other:?}"),
+            };
+            assert!(
+                said.starts_with("Nothing was changed, and the exam is still open: "),
+                "{said}"
+            );
+            assert!(!said.contains("open the exam again"), "{said}");
+            says_the_checkpoints_folder(&said, &folder);
+        }
+        let full = || AppError::Io(std::io::Error::other("No space left on device"));
+        assert_eq!(unclosed_for_run(full()), app_err(full()));
+    }
+
+    /// A computer account with no folder for Mizan's own data (the system names none) is told so
+    /// wherever the window says it: no exam can be opened, or the step could not finish, and to
+    /// ask IT support for a private local folder for Mizan's data, then start Mizan again. Never
+    /// the system's setting that is missing, the setting a window cannot change, a folder that is
+    /// not there, the exam's folder or its backup.
+    #[test]
+    fn an_account_with_no_folder_for_mizans_own_data_is_told_to_ask_for_one() {
+        let package: PathBuf = ["exams", "cs213-quiz-1", "project.omrproj"]
+            .iter()
+            .collect();
+        for var in ["APPDATA", "HOME"] {
+            let e = || {
+                AppError::Store(format!(
+                    "no folder for the device's checkpoint key ({var} is not set): make the folder \
+                     writable by this user only, or set OMR_KEY_DIR to a private local folder \
+                     (not a sync or network folder)"
+                ))
+            };
+            let opened = [
+                open_failure(&package, &e(), REFRESH),
+                read_failure(&package, &e(), REFRESH),
+                unreadable_why(&e()),
+            ];
+            let step = [app_err(e()).to_string(), app_message(&e())];
+            for t in opened.iter().chain(&step) {
+                assert!(
+                    t.starts_with("Mizan has no folder for its own data on this computer account"),
+                    "{t}"
+                );
+                assert!(
+                    t.ends_with(
+                        ". Ask IT support to set up a private local folder for Mizan's data, then \
+                         start Mizan again"
+                    ),
+                    "{t}"
+                );
+                for never in [
+                    var,
+                    "is not set",
+                    "OMR_KEY_DIR",
+                    "that folder",
+                    "exam's folder",
+                    "backup",
+                    "checkpoint key",
+                ] {
+                    assert!(!t.contains(never), "{never}: {t}");
+                }
+                assert_eq!(crate::words::technical(t), None, "{t}");
+            }
+            for t in &opened {
+                assert!(t.contains(", so no exam can be opened. "), "{t}");
+            }
+            for t in &step {
+                assert!(t.contains(", so the step could not finish. "), "{t}");
+            }
+        }
+    }
+
+    /// A folder the exams list could not enter is named by itself, from the exams folder down
+    /// (the exams folder by its own path), never by the folder above it as an exam's folder is;
+    /// why says what Mizan may not do in words, and never calls it an exam's folder. It is
+    /// counted and listed as a folder, whose exams are not listed.
+    #[test]
+    fn a_folder_the_exams_list_cannot_enter_is_named_by_itself() {
+        let ws = PathBuf::from("exams");
+        let sec2 = ws.join("sec2");
+        assert_eq!(folder_name(&ws, &sec2), "sec2");
+        assert_eq!(folder_name(&ws, &ws), short_path(&ws));
+        let denied = std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        let may_not = folder_why(&sec2, &omr_app::export::io_at(&sec2, denied));
+        assert_eq!(
+            may_not,
+            format!("Mizan may not open it. Ask for access to it, then {REFRESH}")
+        );
+        let unplugged = std::io::Error::other("the disk was unplugged");
+        let failed = folder_why(&sec2, &omr_app::export::io_at(&sec2, unplugged));
+        assert_eq!(
+            failed,
+            format!("It could not be opened (the disk was unplugged): {REFRESH} to try again")
+        );
+        for t in [&may_not, &failed] {
+            assert!(!t.contains("exam's folder"), "{t}");
+            assert_eq!(crate::words::technical(t), None, "{t}");
+        }
+        let mut app = AppBackend::empty("principal:test", None);
+        app.unreadable = vec![Unreadable {
+            package: sec2.clone(),
+            name: "sec2".into(),
+            why: may_not.clone(),
+        }];
+        assert_eq!(
+            app.unreadable_said(&ws, &[]).as_deref(),
+            Some("1 folder could not be read: sec2")
+        );
+        assert_eq!(
+            app.unreadable_exams(),
+            Some(format!(
+                "1 folder could not be read, so the exams in it are not listed:\nsec2: {may_not}"
+            ))
+        );
+    }
+
+    /// An exam's package is the folder the exams list takes for one, `project.omrproj`: another
+    /// folder whose name ends the same way (an old copy) that the list could not enter is a
+    /// folder, named by itself, never as an exam's folder by the folder above it.
+    #[test]
+    fn only_a_folder_named_project_omrproj_is_an_exams_package() {
+        assert!(is_package(Path::new("x/project.omrproj")));
+        assert!(!is_package(Path::new("x/old.omrproj")));
+        let ws = PathBuf::from("exams");
+        assert_eq!(folder_name(&ws, &ws.join("old.omrproj")), "old.omrproj");
+        let package = ws.join("cs213-quiz-1").join("project.omrproj");
+        assert_eq!(folder_name(&ws, &package), "cs213-quiz-1");
+    }
+
+    /// A status message names the exams folder before it says what could not be read: the exams
+    /// folder that cannot itself be listed is said without its name ("it could not be read"),
+    /// before the folders in it that could not be read either; named before for the same reason,
+    /// it is not said again.
+    #[test]
+    fn a_status_message_says_the_exams_folder_without_its_name() {
+        let ws = PathBuf::from("exams");
+        let sec2 = ws.join("sec2");
+        let folder = |package: &Path| Unreadable {
+            package: package.to_path_buf(),
+            name: folder_name(&ws, package),
+            why: "Why".to_string(),
+        };
+        let mut app = AppBackend::empty("principal:test", None);
+        app.unreadable = vec![folder(&ws)];
+        assert_eq!(
+            app.unreadable_said(&ws, &[]).as_deref(),
+            Some("it could not be read")
+        );
+        app.unreadable = vec![folder(&ws), folder(&sec2)];
+        assert_eq!(
+            app.unreadable_said(&ws, &[]).as_deref(),
+            Some("it and 1 folder could not be read: sec2")
+        );
+        assert_eq!(
+            app.unreadable_said(&ws, &[folder(&ws)]).as_deref(),
+            Some("1 folder could not be read: sec2")
+        );
+        assert_eq!(
+            app.unreadable_said(&ws, &[folder(&ws), folder(&sec2)]),
+            None
+        );
+    }
+
+    /// An exam folder that cannot be read is named on the Exams screen from the exams folder
+    /// down, with why in words and what to do: an exam a newer version saved and a check it
+    /// failed as when it is opened, a folder Mizan may not read as such, and anything else with
+    /// the system's reason, never its error number or the store's own words.
+    #[test]
+    fn an_exam_folder_that_cannot_be_read_says_why_and_what_to_do() {
+        let ws = PathBuf::from("exams");
+        let package: PathBuf = ["exams", "fall", "cs299-quiz-9", "project.omrproj"]
+            .iter()
+            .collect();
+        let name = Path::new("fall").join("cs299-quiz-9");
+        assert_eq!(folder_name(&ws, &package), name.display().to_string());
+        let io =
+            |code: i32| omr_app::store::store_error(std::io::Error::from_raw_os_error(code).into());
+        let (denied, missing) = if cfg!(windows) { (5, 3) } else { (13, 2) };
+        let says = |e: &AppError| {
+            let t = unreadable_why(e);
+            for never in ["project store", "i/o", "sqlite", "json:", "(os error"] {
+                assert!(!t.contains(never), "{never}: {t}");
+            }
+            assert_eq!(crate::words::technical(&t), None, "{t}");
+            t
+        };
+        assert_eq!(
+            says(&io(denied)),
+            format!("Mizan may not read it. Ask for access to the exam's folder, then {REFRESH}")
+        );
+        for e in [
+            io(missing),
+            AppError::Store("json: EOF while parsing a value at line 1 column 0".into()),
+        ] {
+            let t = says(&e);
+            assert!(t.starts_with("Its files could not be read ("), "{t}");
+            assert!(
+                t.ends_with(&format!(
+                    "): {REFRESH} to try again, and if they still cannot be read, restore the \
+                     exam's folder from your backup"
+                )),
+                "{t}"
+            );
+        }
+        let newer = AppError::Store(
+            "SYS-016 this exam was saved by a newer version of Mizan (project format 99; this \
+             version reads up to 4); nothing was changed"
+                .into(),
+        );
+        assert_eq!(says(&newer), NEWER);
+        let damaged = "SYS-011 the exam snapshot does not match the audit log: cache/session.json \
+                       is not the file the app saved. Restore it from your backup";
+        assert_eq!(says(&AppError::Store(damaged.into())), damaged);
+    }
+
+    /// An exam folder the exams list cannot read because the folder of Mizan's own data cannot
+    /// give back the exam's checkpoint says it as that folder's, then how to read the exams
+    /// folder again: never its files, the exam's folder or its backup.
+    #[test]
+    fn an_exam_folder_whose_checkpoint_cannot_be_read_names_mizans_own_data_folder() {
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        let folder = short_path(&data.join("checkpoints"));
+        for e in CHECKPOINT_ERRORS {
+            let e = e(&data, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b");
+            let t = unreadable_why(&e);
+            says_the_checkpoints_folder(&t, &folder);
+            assert_eq!(t, format!("{}, then {REFRESH}", app_message(&e)));
+        }
+    }
+
+    /// The exam folders that could not be read are named in a few lines however many there
+    /// are: the folders with the same reason together (three named, and how many more), three
+    /// reasons at most, and the folders of the other reasons last, by name.
+    #[test]
+    fn exam_folders_that_cannot_be_read_are_named_in_a_few_lines() {
+        let ws = Path::new("exams");
+        let mut app = AppBackend::empty("principal:test", None);
+        assert_eq!(app.unreadable_exams(), None);
+        assert_eq!(app.unreadable_said(ws, &[]), None);
+        let folder = |name: &str, why: &str| Unreadable {
+            package: Path::new(name).join("project.omrproj"),
+            name: name.to_string(),
+            why: why.to_string(),
+        };
+        app.unreadable = vec![folder("a", "Why A")];
+        assert_eq!(
+            app.unreadable_exams().as_deref(),
+            Some("1 exam folder could not be read, so it is not listed:\na: Why A")
+        );
+        assert_eq!(
+            app.unreadable_said(ws, &[]).as_deref(),
+            Some("1 exam folder could not be read: a")
+        );
+        app.unreadable = [
+            ("a", "Why A"),
+            ("b", "Why B"),
+            ("c", "Why A"),
+            ("d", "Why A"),
+            ("e", "Why A"),
+            ("f", "Why C"),
+            ("g", "Why D"),
+            ("h", "Why E"),
+            ("i", "Why D"),
+        ]
+        .into_iter()
+        .map(|(name, why)| folder(name, why))
+        .collect();
+        assert_eq!(
+            app.unreadable_exams().as_deref(),
+            Some(
+                "9 exam folders could not be read, so they are not listed:\na, c, d and 1 more: \
+                 Why A\nb: Why B\nf: Why C\n3 more for other reasons: g, h, i"
+            )
+        );
+        assert_eq!(
+            app.unreadable_said(ws, &[]).as_deref(),
+            Some("9 exam folders could not be read: a, b, c and 6 more")
+        );
+    }
+
+    /// Exam folders the exams list cannot read for one cause in the folder of Mizan's own data,
+    /// whose core texts differ only in each exam's own checkpoint file, are named together on
+    /// one line, under that one reason.
+    #[test]
+    fn exam_folders_with_one_checkpoint_cause_are_named_on_one_line() {
+        let data: PathBuf = ["profile", "keys", "omr"].iter().collect();
+        for e in CHECKPOINT_ERRORS {
+            let mut app = AppBackend::empty("principal:test", None);
+            app.unreadable = ["a", "b", "c", "d", "e"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| Unreadable {
+                    package: Path::new(name).join("project.omrproj"),
+                    name: name.to_string(),
+                    why: unreadable_why(&e(
+                        &data,
+                        &format!("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5{i}"),
+                    )),
+                })
+                .collect();
+            let why = unreadable_why(&e(&data, "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f"));
+            assert_eq!(
+                app.unreadable_exams(),
+                Some(format!(
+                    "5 exam folders could not be read, so they are not listed:\na, b, c and 2 \
+                     more: {why}"
+                ))
+            );
+        }
+    }
+
+    /// An exam folder that cannot be read is named when the exams folder is read again only if
+    /// it was not named before, or now could not be read for another reason: the Exams screen
+    /// names every one.
+    #[test]
+    fn an_exam_folder_named_before_is_named_again_only_for_another_reason() {
+        let ws = Path::new("exams");
+        let mut app = AppBackend::empty("principal:test", None);
+        let folder = |name: &str, why: &str| Unreadable {
+            package: Path::new(name).join("project.omrproj"),
+            name: name.to_string(),
+            why: why.to_string(),
+        };
+        let said = [folder("a", "Why A"), folder("b", "Why B")];
+        app.unreadable = vec![
+            folder("a", "Why A"),
+            folder("b", "Why C"),
+            folder("c", "Why A"),
+        ];
+        assert_eq!(
+            app.unreadable_said(ws, &said).as_deref(),
+            Some("2 exam folders could not be read: b, c")
+        );
+        app.unreadable = vec![folder("a", "Why A")];
+        assert_eq!(app.unreadable_said(ws, &said), None);
+        assert!(
+            app.unreadable_exams()
+                .is_some_and(|n| n.ends_with("\na: Why A"))
+        );
     }
 
     #[test]
@@ -6929,6 +10021,51 @@ mod tests {
         );
     }
 
+    /// A folder written in Arabic is one left-to-right run in a sentence (LRI … PDI), a
+    /// left-to-right mark after each separator: its folders keep their order, and what follows
+    /// it stays out of it. A long one is shortened first, by the letters it shows. So is a
+    /// folder written whole, and a folder below the scans given that could not be read.
+    #[test]
+    fn an_arabic_folder_keeps_its_folders_in_order_in_a_sentence() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let p: PathBuf = ["مقررات", "الاختبارات"].iter().collect();
+        assert_eq!(
+            short_path(&p),
+            format!("\u{2066}مقررات{sep}\u{200E}الاختبارات\u{2069}")
+        );
+        let long: PathBuf = [
+            "a-workspace-folder-with-a-long-name",
+            "مقررات الفصل الأول",
+            "الاختبارات",
+            "احص-101-اختبار-قصير",
+        ]
+        .iter()
+        .collect();
+        assert_eq!(
+            short_path(&long),
+            format!("\u{2066}…{sep}\u{200E}الاختبارات{sep}\u{200E}احص-101-اختبار-قصير\u{2069}")
+        );
+        // access denied, as the system gives it
+        let refused = std::io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
+        let why = system_words(&refused.to_string());
+        let scans = PathBuf::from("scans");
+        let found = omr_app::ingest::InputFiles {
+            unreadable: vec![(scans.join("اليوم 2").join("الصباح"), refused.to_string())],
+            ..Default::default()
+        };
+        assert_eq!(
+            scans_left_out(&[scans], &found),
+            [format!(
+                "\u{2066}اليوم 2{sep}\u{200E}الصباح\u{2069} could not be read ({why}): any scans \
+                 in it are left out"
+            )]
+        );
+        assert_eq!(
+            path_refused(&p, &refused).to_string(),
+            format!("\u{2066}مقررات{sep}\u{200E}الاختبارات\u{2069}: {why}")
+        );
+    }
+
     #[test]
     fn dates_and_labels() {
         assert_eq!(epoch_day("1970-01-01T00:00:00Z"), Some(0));
@@ -6940,12 +10077,6 @@ mod tests {
         assert_eq!(short_page("pg-3fa29c0011aa22bb-002"), "3fa2·2");
         assert_eq!(digits(" 9 26-1 "), "9261");
         assert_eq!(parse_weight("1/4"), 0.25);
-        assert_eq!(singular("1 forms inferred"), "1 form inferred");
-        assert_eq!(
-            singular("1 ERROR/BLOCKER review items open"),
-            "1 ERROR/BLOCKER review item open"
-        );
-        assert_eq!(singular("11 provisional totals"), "11 provisional totals");
         assert_eq!(parse_weight("0.5"), 0.5);
     }
 
@@ -7020,6 +10151,31 @@ mod tests {
         );
     }
 
+    /// A page scanned in portrait is said in words whichever way the engine turned it to read
+    /// it, as its notice's detail says it: never "ccw" or "cw".
+    #[test]
+    fn a_page_read_turned_says_which_way_in_words() {
+        let turned = |way: &str| {
+            turned_words(&format!(
+                "page scanned in portrait (rotated a quarter turn); read turned 90° {way}"
+            ))
+        };
+        assert_eq!(
+            turned("counter-clockwise"),
+            "portrait, read turned 90° counter-clockwise"
+        );
+        assert_eq!(turned("clockwise"), "portrait, read turned 90° clockwise");
+    }
+
+    /// Every kind of capture the engine reads is named in words on the Scan screen: a photo,
+    /// a black-and-white scan (read as it is, or reduced: bitonal both) and a greyscale scan.
+    #[test]
+    fn the_kind_of_scans_is_said_in_words() {
+        assert_eq!(scan_kind(true, false), "photo");
+        assert_eq!(scan_kind(false, true), "black-and-white scan");
+        assert_eq!(scan_kind(false, false), "greyscale scan");
+    }
+
     #[test]
     fn flag_stability_is_read_from_the_job_report() {
         use omr_analytics::{FlagStability, ItemFlag, Rule, StabilityMethod, StabilityReport};
@@ -7082,6 +10238,34 @@ mod tests {
         assert!(same_entry("*", "*"));
     }
 
+    /// Questions count from 1: a key-sheet row numbered 0 is left out of Setup's key summary.
+    /// Its 0-based question was 0 − 1, which panicked in a debug build and, in a release
+    /// build, became the largest index.
+    #[test]
+    fn a_key_sheet_row_numbered_0_is_left_out() {
+        use omr_app::keysheet::{KeyRowView, RowStatus};
+        let row = |question| KeyRowView {
+            question,
+            read: "B".into(),
+            answer: "B".into(),
+            status: RowStatus::Read,
+            highlight: false,
+            detail: String::new(),
+            key_file: None,
+            fills: vec![0.1, 0.8, 0.1, 0.1, 0.1],
+            crop: None,
+        };
+        let asked = std::cell::Cell::new(None);
+        let look_up = |q: usize| -> Option<String> {
+            asked.set(Some(q));
+            None
+        };
+        assert!(key_sheet_row(&row(0), look_up).is_none());
+        assert_eq!(asked.get(), None, "no key entry is looked up for it");
+        let first = key_sheet_row(&row(1), look_up).expect("question 1's row");
+        assert_eq!((first.question, asked.get()), (1, Some(0)));
+    }
+
     #[test]
     fn mapping_notes_compress_runs() {
         let mut d = ExamDefinition::new(
@@ -7109,8 +10293,19 @@ mod tests {
             split: false,
             policy: omr_app::PolicyChoice::Default,
         });
-        assert_eq!(mapping_note(&d, "CLO1"), "Q3–5, Q12 · 4 items · Σw 3.5");
+        assert_eq!(mapping_note(&d, "CLO1"), "Q3–5, Q12 · 4 items · weight 3.5");
         assert_eq!(mapping_note(&d, "CLO2"), "no items mapped");
+    }
+
+    /// The basis of a verdict is said in words in Outcomes' policy line and footnote: a policy
+    /// that decides on the lower bound of the CI read "verdict on π, ci_lower basis".
+    #[test]
+    fn a_verdict_basis_is_said_in_words() {
+        use omr_outcomes::policy::VerdictBasis;
+        assert_eq!(basis_words(VerdictBasis::Point), "point");
+        let lower = basis_words(VerdictBasis::CiLower);
+        assert!(!lower.contains('_'), "{lower}");
+        assert_eq!(lower, "lower CI bound");
     }
 
     /// A licence review that refused parallel runs stops every comparison: the refusal offers
@@ -7131,11 +10326,7 @@ mod tests {
         assert!(r.suggestion.is_empty(), "{r:?}");
         assert!(r.message.contains("does not permit"), "{}", r.message);
         assert!(r.remedy.contains("legal affairs"), "{}", r.remedy);
-        assert!(
-            !r.remedy.contains("workbooks Remark exported"),
-            "{}",
-            r.remedy
-        );
+        assert!(!r.remedy.contains("give that workbook"), "{}", r.remedy);
         for t in [&r.message, &r.remedy] {
             assert!(!t.contains("licence_review") && !t.contains(".json"), "{t}");
             assert_eq!(crate::words::technical(t), None, "{t}");
@@ -7147,6 +10338,322 @@ mod tests {
                 .into(),
         );
         assert!(remark_refusal(&points, None, true).exam_points);
-        assert!(!no_workbooks().exam_points);
+        assert!(!no_workbooks(true).exam_points);
+    }
+
+    /// No workbook given is refused as the core refuses it: with the way to export Remark's
+    /// graded workbook, as a file that is not one is, a whole sentence naming the field to give
+    /// it in, never one that ends on the `;` that separates several.
+    #[test]
+    fn no_workbook_given_says_how_to_export_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let Err(r) = read_import(&b::RemarkRequest::default(), None) else {
+            panic!("no workbook is refused");
+        };
+        assert_eq!(r.message, "No Remark workbook given");
+        assert!(!r.remedy.trim_end().ends_with(';'), "{}", r.remedy);
+        let rmx = omr_app::remark::read_workbook_files(&[dir.path().join("All_Section_A.rmx")])
+            .expect_err("Remark's own files are never opened");
+        assert_eq!(r.remedy, remark_refusal(&rmx, None, false).remedy);
+        assert!(
+            r.remedy
+                .contains("give that workbook in Remark workbooks ("),
+            "{}",
+            r.remedy
+        );
+        assert_eq!(crate::words::technical(&r.remedy), None, "{}", r.remedy);
+    }
+
+    /// A refusal the core answers with no new export (a mistyped path, the same workbook given
+    /// twice, the workbooks of two exams) keeps the core's own words in its reason, and What to
+    /// do asks for no export of workbooks already given: it says to correct the files given, then
+    /// to read them again, or to compare again. A file that is not Remark's graded export still
+    /// gets the way to export one, naming the field.
+    #[test]
+    fn a_refusal_no_new_export_answers_asks_for_none() {
+        use omr_app::remark::{self, GivenPoints, RemarkWorkbook};
+        let dir = tempfile::tempdir().expect("temp dir");
+        let book = |file: &str, questions: usize| RemarkWorkbook {
+            file: file.into(),
+            sha384: format!("sha-384 of {file}"),
+            questions,
+            key: vec!["A".into(); questions],
+            total_possible: omr_scoring::Exact::from_integer(30),
+            has_section: false,
+            has_gender: false,
+            has_version: false,
+            rows: Vec::new(),
+            footer_rows: 0,
+            groups: Vec::new(),
+            stats: None,
+        };
+        let refused = |books: &[RemarkWorkbook]| {
+            remark::import(books, &GivenPoints::new()).expect_err("refused")
+        };
+        let first = book("All_Section_A.xlsx", 30);
+        let again = RemarkWorkbook {
+            file: "All_Section_A (2).xlsx".into(),
+            ..first.clone()
+        };
+        let core = [
+            (
+                remark::read_workbook_files(&[dir.path().join("All_Sectoin_A.xlsx")])
+                    .expect_err("not there"),
+                "; check the path of the file",
+            ),
+            (refused(&[first, again]), "; give each workbook once"),
+            (
+                refused(&[book("Midterm_A.xlsx", 30), book("Final_A.xlsx", 40)]),
+                "; import each exam on its own",
+            ),
+        ];
+        for (e, own) in &core {
+            for (compare, then) in [(false, "read again"), (true, "compare again")] {
+                let r = remark_refusal(e, None, compare);
+                assert!(r.message.ends_with(own), "{}", r.message);
+                assert!(!r.remedy.contains("export"), "{}", r.remedy);
+                assert_eq!(r.remedy, format!("Correct the files given, then {then}"));
+            }
+        }
+        let rmx = remark::read_workbook_files(&[dir.path().join("All_Section_A.rmx")])
+            .expect_err("Remark's own files are never opened");
+        for (compare, field) in [
+            (false, "give that workbook in Remark workbooks ("),
+            (true, "give that workbook in Remark workbooks to compare ("),
+        ] {
+            let r = remark_refusal(&rmx, None, compare);
+            assert!(
+                !r.message.contains("Advanced Grade reports"),
+                "{}",
+                r.message
+            );
+            assert!(
+                r.remedy.contains("Advanced Grade reports") && r.remedy.contains(field),
+                "{}",
+                r.remedy
+            );
+        }
+    }
+
+    /// A workbook of more questions than Mizan imports keeps the core's own words in its
+    /// reason, and What to do asks for nothing the files could change: no correction of the files
+    /// given and no new export answers it.
+    #[test]
+    fn a_workbook_of_more_questions_than_mizan_imports_asks_for_no_correction() {
+        use omr_app::remark::{self, GivenPoints, RemarkWorkbook};
+        let long = RemarkWorkbook {
+            file: "Long_A.xlsx".into(),
+            sha384: "sha-384 of Long_A.xlsx".into(),
+            questions: 250,
+            key: vec!["A".into(); 250],
+            total_possible: omr_scoring::Exact::from_integer(250),
+            has_section: false,
+            has_gender: false,
+            has_version: false,
+            rows: Vec::new(),
+            footer_rows: 0,
+            groups: Vec::new(),
+            stats: None,
+        };
+        let e = remark::import(&[long], &GivenPoints::new()).expect_err("refused");
+        for (compare, what) in [(false, "import"), (true, "compare")] {
+            let r = remark_refusal(&e, None, compare);
+            assert!(
+                r.message
+                    .ends_with("; Mizan imports Remark exports of up to 200 questions"),
+                "{}",
+                r.message
+            );
+            assert!(
+                !r.remedy.contains("Correct the files given") && !r.remedy.contains("export"),
+                "{}",
+                r.remedy
+            );
+            assert_eq!(
+                r.remedy,
+                format!(
+                    "Nothing in these files can change this: Mizan cannot {what} this workbook"
+                )
+            );
+            assert_eq!(crate::words::technical(&r.remedy), None, "{}", r.remedy);
+        }
+    }
+
+    /// What using a Remark import on the New-exam form does, said in sentences: the exam gets the
+    /// questions and the versions (one version said as one) and is graded with the import's key
+    /// and points; then what becomes of the learning objectives (one said as one), or that the
+    /// export has none.
+    #[test]
+    fn using_a_remark_import_is_said_in_sentences() {
+        use omr_app::remark::{ImportedVersion, LoGroup, PointsSource, RemarkImport};
+        use omr_scoring::Exact;
+        let version = |form: &str, groups: Vec<LoGroup>| ImportedVersion {
+            form: form.into(),
+            remark_version: form.into(),
+            workbooks: vec![format!("Quiz_{form}.xlsx")],
+            key: vec!["A".into(); 30],
+            points: vec![Exact::from_integer(1); 30],
+            points_source: PointsSource::SolvedFromTotals,
+            total_possible: Exact::from_integer(30),
+            groups,
+            students: 0,
+            key_sheet_rows: 0,
+            totals_reproduced: 0,
+            rows_checked: 0,
+            group_points_checked: 0,
+        };
+        let import = |versions: Vec<ImportedVersion>| RemarkImport {
+            questions: 30,
+            versions,
+            workbooks: Vec::new(),
+            key_sheet_rows: Vec::new(),
+            notes: Vec::new(),
+        };
+        let lo1 = LoGroup {
+            name: "LO1".into(),
+            label: "LO1 (1-30)".into(),
+            questions: (1..=30).collect(),
+            possible: Exact::from_integer(30),
+        };
+        assert_eq!(
+            new_exam_applies(&import(vec![version("A", vec![lo1])])),
+            "Use this import: the exam gets 30 questions and version A, and it is graded with \
+             this key and these points (exact, per version). Its 1 learning objective becomes \
+             CLO mappings with weight 1, marked imported, needs review; the TP-154 tables stay a \
+             draft until they are approved."
+        );
+        assert_eq!(
+            new_exam_applies(&import(vec![
+                version("A", Vec::new()),
+                version("B", Vec::new())
+            ])),
+            "Use this import: the exam gets 30 questions and versions A, B, and it is graded \
+             with this key and these points (exact, per version). The export has no learning \
+             objectives (give a CLO mapping file if you have one)."
+        );
+    }
+
+    /// The key sheets read in Setup live only in the exam open in the window, which is closed
+    /// for the run that applies them. When it cannot be closed for the run, as when the run
+    /// cannot start, the window says why, that the exam keeps the key it had and that the key
+    /// sheets are read again. Only a run that cannot start asks to close other programs first:
+    /// that frees no disk.
+    #[test]
+    fn key_sheets_that_cannot_start_say_to_read_them_again() {
+        let again = "; the exam keeps the key it had. Read the key sheets again";
+        // the disk full as the exam is saved for the run: still a failure, its reason first
+        let full = std::io::Error::other("No space left on device");
+        let said = key_sheets_unstarted(app_err(AppError::Io(full)), READ_KEY_SHEETS_AGAIN);
+        assert!(matches!(said, BackendError::Failed(_)), "{said:?}");
+        let said = said.to_string();
+        assert!(
+            said.starts_with("File error: No space left on device") && said.ends_with(again),
+            "{said}"
+        );
+        assert!(!said.contains("Close other programs"), "{said}");
+        // a run that cannot start (no thread for it): other programs closed may free one
+        let said = key_sheets_unstarted(
+            BackendError::Denied("Cannot start the grading worker (no threads left)".into()),
+            CLOSE_OTHERS_THEN_READ_AGAIN,
+        );
+        assert_eq!(
+            said,
+            BackendError::Denied(
+                "Cannot start the grading worker (no threads left); the exam keeps the key it \
+                 had. Close other programs, then read the key sheets again"
+                    .into()
+            )
+        );
+        // an exam the run cannot be handed (here, one that is not open): nothing starts
+        let mut app = AppBackend::empty("principal:test", None);
+        app.set_spawner(Box::new(|_| Ok(())));
+        let e = app
+            .start_key_sheets(
+                &ExamId("x".into()),
+                Vec::new(),
+                "key-A.png".into(),
+                Vec::new(),
+            )
+            .expect_err("not handed to the run");
+        let e = e.to_string();
+        assert!(
+            e.ends_with(again) && !e.contains("Close other programs"),
+            "{e}"
+        );
+        assert!(app.job.is_none(), "no run started");
+    }
+
+    /// Key-sheet files read in Setup that give no page say why the core refused each, in words:
+    /// the files that cannot be read, each named with why, then once what to do with them, one
+    /// file or several; a page refused for another reason as the core says it.
+    #[test]
+    fn key_sheets_that_give_no_page_say_why() {
+        let refused = |detail: String| {
+            omr_model::Exception::must(
+                "CAP-001",
+                omr_model::Severity::Blocker,
+                omr_model::Scope::Page,
+            )
+            .with_detail(detail)
+        };
+        let empty = |name: &str| {
+            refused(format!(
+                "{name}: empty (zero-byte) file; this page is not graded, the rest of the batch \
+                 is; {}",
+                omr_app::ingest::REMEDY_FILE
+            ))
+        };
+        assert_eq!(key_sheets_unread(std::iter::empty()), None);
+        assert_eq!(
+            key_sheets_unread([&empty("key-A.png")]).as_deref(),
+            Some(
+                "key-A.png: empty (zero-byte) file; rescan the key sheet, or copy or export the \
+                 file again from the scanner, then read it again"
+            )
+        );
+        let compact = refused(
+            "key-C.pdf page 1: JBIG2 page image refused (admin override forces double review); \
+             scan the sheets again with JBIG2/MRC (\"compact PDF\") compression switched off"
+                .into(),
+        );
+        assert_eq!(
+            key_sheets_unread([&empty("key-A.png"), &empty("key-B.png"), &compact]).as_deref(),
+            Some(
+                "key-A.png: empty (zero-byte) file; key-B.png: empty (zero-byte) file; rescan \
+                 the key sheets, or copy or export them again from the scanner, then read them \
+                 again; key-C.pdf page 1: the scanner saved the page as a compact PDF, which can \
+                 change faint marks, so it is not graded; scan the sheets again with compact PDF \
+                 off"
+            )
+        );
+    }
+
+    /// The card of what the channels read says what the core found of an unresolved identity
+    /// in a sentence of words, never in its account (a gap in nats, G_∅, τ_m); a finding without
+    /// a sentence of its own is said in the window's words, from its sub-reason when the core
+    /// gave no detail.
+    #[test]
+    fn an_identity_finding_is_said_in_a_sentence() {
+        assert_eq!(
+            identity_words(
+                "not_on_roster",
+                "read 1000001 is not a roster ID (gap 9.1 nat ≥ G_∅); never snapped to the \
+                 nearest entry"
+            ),
+            "No student on the roster matches the number read"
+        );
+        assert_eq!(
+            identity_words("low_margin", "margin 0.42 nat < τ_m 2.0 (+h)"),
+            "Two candidates match the number read almost equally"
+        );
+        assert_eq!(
+            identity_words(
+                "roster_diff",
+                "roster snapshot changed: previously 1000001, now ∅"
+            ),
+            "Roster snapshot changed: previously 1000001, now ∅"
+        );
+        assert_eq!(identity_words("wrong_field", ""), "Wrong field");
+        assert_eq!(identity_words("", ""), "");
     }
 }

@@ -7,7 +7,7 @@ import {
     MeterBar, Breadcrumb, TableRow,
 } from "../theme.slint";
 import { App, OutcomesVM, CloRow, B1Row, Page } from "../state.slint";
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import {
     Icons, ThemeToggle, Centered, StatusText, EmptyState, NoExamState, MessageText,
 } from "../widgets.slint";
@@ -73,11 +73,14 @@ component Legend inherits HorizontalLayout {
 
 component CloAttainmentRow inherits Rectangle {
     in property <CloRow> data;
+    in property <bool> narrow;
     in property <bool> last;
-    height: 54px;
+    // 54 px, a two-line note with 4 px above and below; a row whose note wraps to more lines (a
+    // CLO measured by scattered questions, provisional) grows to hold it whole, with the same 4 px
+    height: max(54px, cols.preferred-height + 2 * Theme.space-xs);
     accessible-role: AccessibleRole.list-item;
     accessible-label: root.data.label;
-    HorizontalLayout {
+    cols := HorizontalLayout {
         spacing: Theme.space-lg;
         VerticalLayout {
             width: 372px;
@@ -124,6 +127,7 @@ component CloAttainmentRow inherits Rectangle {
             horizontal-stretch: 1;
             alignment: center;
             spacing: 3px;
+            // each figure's place holds the widest, "π 100 %": 50.4 px of IBM Plex Mono at 12 px
             MeterBar {
                 value: root.data.average;
                 target: root.data.target;
@@ -131,6 +135,7 @@ component CloAttainmentRow inherits Rectangle {
                 ci-high: root.data.average-hi;
                 fill: Theme.series-1;
                 value-text: root.data.average-text;
+                value-width: 52px;
                 thickness: 7px;
                 height: 17px;
                 accessible-label: root.data.code + " average";
@@ -142,6 +147,7 @@ component CloAttainmentRow inherits Rectangle {
                 ci-high: root.data.proportion-hi;
                 fill: Theme.series-2;
                 value-text: root.data.proportion-text;
+                value-width: 52px;
                 thickness: 7px;
                 height: 17px;
                 accessible-label: root.data.code + " share at or above threshold";
@@ -205,7 +211,8 @@ component CloAttainmentRow inherits Rectangle {
             }
         }
         VerticalLayout {
-            width: 200px;
+            // where the window has room, a note that ends in "provisional" keeps to one line
+            width: root.narrow ? 200px : 240px;
             alignment: center;
             spacing: 2px;
             Text {
@@ -260,25 +267,27 @@ component BiHeader inherits Rectangle {
     }
 }
 
-component B1Cell inherits Rectangle {
+// A cell's text wraps whole: the row is as tall as its tallest cell.
+component B1Cell inherits VerticalLayout {
     in property <string> text;
     in property <bool> mono;
     in property <color> tint: Theme.ink;
+    padding-left: Theme.space-md;
+    padding-right: Theme.space-md;
+    padding-top: 5px;
+    padding-bottom: 5px;
+    alignment: center;
     Text {
-        x: Theme.space-md;
-        width: parent.width - 2 * Theme.space-md;
-        height: parent.height;
         text: root.text;
         font-family: root.mono ? Theme.font-mono : Theme.font-sans;
         font-size: Theme.text-xs;
         color: root.tint;
-        vertical-alignment: center;
         wrap: word-wrap;
-        overflow: elide;
     }
 }
 
 component B1Table inherits VerticalLayout {
+    in property <bool> narrow;
     padding-bottom: Theme.space-md;
     // column widths
     property <length> c-num: 52px;
@@ -287,11 +296,25 @@ component B1Table inherits VerticalLayout {
     // demo's "70 % of students ≥ 60 %" (133px), on one line
     property <length> c-plo: 108px;
     property <length> c-methods: 156px;
-    // the report's actual level ("Average 80.0%; 90.0% of students ≥ 60.0% *") wraps; rows grow
-    // with the lines their longest cell needs (`B1Row.lines`)
+    // the report's actual level ("Average 80.0%; 90.0% of students ≥ 60.0% *") wraps; a row is
+    // as tall as the lines its tallest cell wraps to. Where the window has room, the second line
+    // holds "(provisional)" as well (177px)
     property <length> c-target: 164px;
-    property <length> c-actual: 168px;
+    property <length> c-actual: root.narrow ? 168px : 204px;
     property <length> c-comment: 252px;
+    // PageUp, PageDown, Home and End that no control took (`App.scroll-tick`): the table scrolls
+    // 0.9 of its height up or down, or to its first row or its last, its end space under it
+    property <int> scroll-tick: App.scroll-tick;
+    changed scroll-tick => {
+        let page = 0.9 * b1-list.visible-height;
+        if (App.scroll-dir == -2 || (App.scroll-dir == -1 && b1-list.content-y + page >= 0px)) {
+            b1-list.ensure-row-visible(0, ScrollBehavior.instant);
+        } else if (App.scroll-dir == 2 || (App.scroll-dir == 1 && b1-list.content-y - page <= b1-list.visible-height - b1-list.content-height)) {
+            b1-list.ensure-row-visible(OutcomesVM.b1.length - 1, ScrollBehavior.instant);
+        } else {
+            b1-list.content-y -= App.scroll-dir * page;
+        }
+    }
     TableRow {
         header: true;
         min-height: 46px;
@@ -331,77 +354,85 @@ component B1Table inherits VerticalLayout {
             ar: "التعليق على النتائج";
         }
     }
-    ListView {
+    b1-list := ListView {
         vertical-stretch: 1;
         min-height: 3 * 34px;
-        for r in OutcomesVM.b1: Rectangle {
-        height: r.header ? 26px : max(34px, 8px + r.lines * 14px);
-        background: r.header ? Theme.surface-sunken : transparent;
-        accessible-role: AccessibleRole.list-item;
-        accessible-label: r.header ? r.domain-title : r.number + " " + r.clo + ", actual " + r.actual + ", " + r.comment;
-        if r.header: HorizontalLayout {
-            padding-left: Theme.space-md;
-            padding-right: Theme.space-md;
-            spacing: Theme.space-md;
-            Text {
-                text: r.number + "  " + r.domain-title;
-                font-size: Theme.text-xs;
-                font-weight: Theme.weight-semibold;
-                color: Theme.ink;
-                vertical-alignment: center;
-                accessible-role: none;
+        // the last row is 16 px taller: the table's end space
+        for r[i] in OutcomesVM.b1: Rectangle {
+            height: b1-row.height + (i == OutcomesVM.b1.length - 1 ? Theme.space-lg : 0px);
+            b1-row := Rectangle {
+                y: 0;
+                height: r.header ? 26px : max(34px, cells.preferred-height);
+                background: r.header ? Theme.surface-sunken : transparent;
+                accessible-role: AccessibleRole.list-item;
+                accessible-label: r.header ? r.domain-title : r.number + " " + r.clo + ", actual " + r.actual + ", " + r.comment;
+                if r.header: HorizontalLayout {
+                    padding-left: Theme.space-md;
+                    padding-right: Theme.space-md;
+                    spacing: Theme.space-md;
+                    Text {
+                        text: r.number + "  " + r.domain-title;
+                        font-size: Theme.text-xs;
+                        font-weight: Theme.weight-semibold;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: r.domain-title-ar;
+                        font-family: Theme.font-arabic;
+                        font-size: Theme.text-xs;
+                        font-weight: Theme.weight-semibold;
+                        color: Theme.ink-2;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+                cells := HorizontalLayout {
+                    visible: !r.header;
+                    B1Cell {
+                        width: root.c-num;
+                        text: r.number;
+                        mono: true;
+                    }
+                    B1Cell {
+                        horizontal-stretch: 1;
+                        text: r.clo;
+                    }
+                    B1Cell {
+                        width: root.c-plo;
+                        text: r.plo;
+                        mono: true;
+                    }
+                    B1Cell {
+                        width: root.c-methods;
+                        text: r.methods;
+                    }
+                    B1Cell {
+                        width: root.c-target;
+                        text: r.targeted;
+                    }
+                    B1Cell {
+                        width: root.c-actual;
+                        text: r.actual;
+                    }
+                    // the last cell keeps its text out of the scroll bar's lane
+                    B1Cell {
+                        width: root.c-comment;
+                        padding-right: Theme.scroll-lane;
+                        text: r.comment;
+                        tint: r.comment-tone == Tone.neutral ? Theme.ink : Theme.tone-fg(r.comment-tone);
+                    }
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Theme.border;
+                }
             }
-            Text {
-                text: r.domain-title-ar;
-                font-family: Theme.font-arabic;
-                font-size: Theme.text-xs;
-                font-weight: Theme.weight-semibold;
-                color: Theme.ink-2;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-            Rectangle {
-                horizontal-stretch: 1;
-            }
-        }
-        if !r.header: HorizontalLayout {
-            B1Cell {
-                width: root.c-num;
-                text: r.number;
-                mono: true;
-            }
-            B1Cell {
-                horizontal-stretch: 1;
-                text: r.clo;
-            }
-            B1Cell {
-                width: root.c-plo;
-                text: r.plo;
-                mono: true;
-            }
-            B1Cell {
-                width: root.c-methods;
-                text: r.methods;
-            }
-            B1Cell {
-                width: root.c-target;
-                text: r.targeted;
-            }
-            B1Cell {
-                width: root.c-actual;
-                text: r.actual;
-            }
-            B1Cell {
-                width: root.c-comment;
-                text: r.comment;
-                tint: r.comment-tone == Tone.neutral ? Theme.ink : Theme.tone-fg(r.comment-tone);
-            }
-        }
-        Rectangle {
-            y: parent.height - 1px;
-            height: 1px;
-            background: Theme.border;
-        }
         }
     }
     // §11.4: the Actual level cell prints μ and π; this note names the deciding method, τ and T
@@ -423,6 +454,7 @@ component B1Table inherits VerticalLayout {
 export component OutcomesScreen inherits VerticalLayout {
     in property <length> win-w: 1440px;
     in property <length> win-h: 900px;
+    property <bool> narrow: root.win-w < 1400px;
     // CLO rows shown before the list scrolls; the B.1 table takes the rest of the height
     property <int> clo-rows: root.win-h < 880px ? 5 : 7;
     TopBar {
@@ -448,10 +480,12 @@ export component OutcomesScreen inherits VerticalLayout {
                 }
             }
             Centered {
+                // the same export as Results' button of the same name
                 SecondaryButton {
-                    text: "Export TP-154 tables…";
+                    text: "Write all exports";
                     icon: Icons.export;
-                    enabled: OutcomesVM.available;
+                    accessible-description: "Results, item analysis, TP-154 tables, key and decisions (CSV, XLSX, HTML) in the exam's folder";
+                    enabled: OutcomesVM.available && !App.busy;
                     clicked => {
                         OutcomesVM.export-tp154();
                     }
@@ -510,14 +544,28 @@ export component OutcomesScreen inherits VerticalLayout {
                         Legend { }
                     }
                 }
-                ListView {
-                    height: min(OutcomesVM.clos.length, root.clo-rows) * 54px + Theme.space-sm;
-                    for c[i] in OutcomesVM.clos: HorizontalLayout {
-                        padding-left: Theme.space-lg;
-                        padding-right: Theme.space-lg;
-                        CloAttainmentRow {
-                            data: c;
-                            last: i == OutcomesVM.clos.length - 1;
+                // as tall as its rows, up to `clo-rows` rows of 54 px; with no more rows than that,
+                // up to two lines of a note (14 px each) more, so a row or two whose note wraps to a
+                // third line show whole and the B.1 table keeps its least height; past that the
+                // list scrolls
+                ScrollView {
+                    height: min(clo-list.preferred-height, root.clo-rows * 54px + (OutcomesVM.clos.length <= root.clo-rows ? 2 * 14px : 0px)) + Theme.space-sm;
+                    // rows taller than the list scroll to 16 px past the last row, the tables' end
+                    // space; rows that fit do not scroll
+                    content-height: clo-list.preferred-height > self.visible-height ? clo-list.preferred-height + Theme.space-lg : self.visible-height;
+                    accessible-role: AccessibleRole.list;
+                    accessible-label: "CLO attainment";
+                    accessible-orientation: Orientation.vertical;
+                    clo-list := VerticalLayout {
+                        alignment: start;
+                        for c[i] in OutcomesVM.clos: HorizontalLayout {
+                            padding-left: Theme.space-lg;
+                            padding-right: Theme.space-lg;
+                            CloAttainmentRow {
+                                narrow: root.narrow;
+                                data: c;
+                                last: i == OutcomesVM.clos.length - 1;
+                            }
                         }
                     }
                 }
@@ -556,6 +604,7 @@ export component OutcomesScreen inherits VerticalLayout {
                             text: OutcomesVM.attained-summary;
                             font-size: Theme.text-xs;
                             color: Theme.ink-2;
+                            wrap: word-wrap;
                         }
                     }
                     Centered {
@@ -566,6 +615,7 @@ export component OutcomesScreen inherits VerticalLayout {
                     }
                 }
                 B1Table {
+                    narrow: root.narrow;
                     vertical-stretch: 1;
                 }
             }

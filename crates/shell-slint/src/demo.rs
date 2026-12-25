@@ -565,7 +565,7 @@ impl DemoBackend {
             id_grid: None,
             notice: None,
             label: format!("Q{q:02}"),
-            detail: format!("Form {form}"),
+            detail: format!("Version {form}"),
         });
     }
 
@@ -1114,7 +1114,7 @@ impl DemoBackend {
                         "Absent list".into(),
                         "4 students marked absent by exam control".into(),
                     ),
-                    ("Duplicates ignored".into(), "1 (CAP-011)".into()),
+                    ("Duplicates ignored".into(), "1".into()),
                 ],
                 consequence:
                     "Acknowledging records a reasoned count correction against the absent list."
@@ -1125,7 +1125,7 @@ impl DemoBackend {
         self.push_notice(
             CS211, Lane::Scoring, "SCO-001", "Probable mis-key", err, "rank_1", "Q12 · key C",
             NoticeEvidence {
-                headline: "Probable mis-key on Q12: the keyed option C has r_ir −0.14 while D has r_d 0.21.".into(),
+                headline: "Probable mis-key on Q12: the keyed option C has an item–rest r of −0.14, while option D's is 0.21.".into(),
                 lines: vec![
                     ("Difficulty p".into(), "0.21 (key C)".into()),
                     ("Option D".into(), "chosen by 58 %, r 0.21".into()),
@@ -1146,7 +1146,7 @@ impl DemoBackend {
                 headline: "On Q07 the top 27 % prefer distractor C over the key.".into(),
                 lines: vec![
                     ("p_U(C)".into(), "0.46 vs key 0.38".into()),
-                    ("r_ir".into(), "0.08".into()),
+                    ("Item–rest r".into(), "0.08".into()),
                 ],
                 consequence: "Acknowledge keeps the item; void or re-key it from Results.".into(),
             },
@@ -1544,7 +1544,8 @@ impl DemoBackend {
                             MarkState::Unreadable => "unreadable",
                             MarkState::Blank => "blank",
                         };
-                        format!("{} {word} {:.2}", b.label, b.fill)
+                        // no-break spaces (U+00A0): the letter, its word and its fill wrap as one
+                        format!("{}\u{a0}{word}\u{a0}{:.2}", b.label, b.fill)
                     })
                     .collect();
                 let sugg = item
@@ -1561,7 +1562,7 @@ impl DemoBackend {
                     })
                     .unwrap_or_default();
                 format!(
-                    "Question {}, form {}. {}.{sugg}",
+                    "Question {}, version {}. {}.{sugg}",
                     item.question,
                     item.form,
                     if parts.is_empty() {
@@ -1572,7 +1573,7 @@ impl DemoBackend {
                 )
             }
             ReviewKind::BlindVerify => format!(
-                "Question {}, form {}. Blind verify: enter what is marked; the engine's reading is withheld.",
+                "Question {}, version {}. Blind verify: enter what is marked; the engine's reading is withheld.",
                 item.question, item.form
             ),
             ReviewKind::Identity => {
@@ -1754,10 +1755,24 @@ impl DemoBackend {
             exam: ExamId(MATH101.into()),
             batch_label: "Batch 3 of 5".into(),
             source: "hot folder".into(),
-            device: "fi-8170 · 300 dpi · gray".into(),
-            running,
+            device: "300 dpi · greyscale scan".into(),
+            state: if running {
+                BatchState::Running
+            } else if done < total {
+                BatchState::Paused
+            } else {
+                BatchState::Complete
+            },
             pages_done: done,
             pages_total: total,
+            // once every page is in, counted as the reconciliation and the pipeline count them
+            pages: (done == total).then(|| PageTally {
+                found: total,
+                read: total - 418 - 1 - 3,
+                blank: 418,
+                refused: 3,
+                duplicates: 1,
+            }),
             pages_per_sec: pps,
             floor_pages_per_sec: 40.0,
             max_pages_per_sec: 120.0,
@@ -1790,7 +1805,7 @@ impl DemoBackend {
                     count: done.saturating_sub(4),
                 },
                 StageCount {
-                    stage: "Quarantined".into(),
+                    stage: "Not graded".into(),
                     count: 3,
                 },
             ],
@@ -1813,12 +1828,12 @@ impl DemoBackend {
                     tone: Tone::Error,
                 },
                 ReconLine {
-                    label: "Duplicates ignored (CAP-011)".into(),
+                    label: "Duplicates ignored".into(),
                     value: "1".into(),
                     tone: Tone::Neutral,
                 },
                 ReconLine {
-                    label: "Blank backs dropped (CAP-012)".into(),
+                    label: "Blank backs dropped".into(),
                     value: "418".into(),
                     tone: Tone::Neutral,
                 },
@@ -1868,10 +1883,15 @@ impl DemoBackend {
             exam: ExamId(CS211.into()),
             batch_label: "Batch 2 of 2 · complete".into(),
             source: "file import".into(),
-            device: "fi-7160 · 200 dpi · gray".into(),
-            running: false,
+            device: "200 dpi · greyscale scan".into(),
+            state: BatchState::Complete,
             pages_done: 186,
             pages_total: 186,
+            pages: Some(PageTally {
+                found: 186,
+                read: 186,
+                ..PageTally::default()
+            }),
             pages_per_sec: 48.0,
             floor_pages_per_sec: 40.0,
             max_pages_per_sec: 120.0,
@@ -1904,7 +1924,7 @@ impl DemoBackend {
                     count: 186,
                 },
                 StageCount {
-                    stage: "Quarantined".into(),
+                    stage: "Not graded".into(),
                     count: 1,
                 },
             ],
@@ -2273,7 +2293,7 @@ fn math101_setup() -> ExamSetup {
         template: TemplateInfo {
             id: "gen:a4-mcq-40x4 rev 3".into(),
             kind: TemplateKind::Generated,
-            name: "Generated A4 sheet, 40 questions × 4 options, 4 forms".into(),
+            name: "Generated A4 sheet, 40 questions × 4 options, 4 versions".into(),
             questions: n as u32,
             capacity: 50,
             option_labels: letters(4),
@@ -2598,10 +2618,10 @@ fn cs211_results(setup: &ExamSetup) -> (Results, Outcomes) {
     let target = 0.70;
     let tau = 0.60;
     let specs: [(f64, u32, &str); 5] = [
-        (0.74, 151, "Q01–06 · 6 items · Σw 5.5"),
-        (0.78, 160, "Q05, Q07–12 · 7 items · Σw 6.5"),
-        (0.69, 134, "Q13–19 · 7 items · Σw 6.6"),
-        (0.62, 108, "Q18, Q20–26 · 8 items · Σw 7.2"),
+        (0.74, 151, "Q01–06 · 6 items · weight 5.5"),
+        (0.78, 160, "Q05, Q07–12 · 7 items · weight 6.5"),
+        (0.69, 134, "Q13–19 · 7 items · weight 6.6"),
+        (0.62, 108, "Q18, Q20–26 · 8 items · weight 7.2"),
         (0.75, 147, "Q27–28 · 2 items · thin evidence (SCO-014)"),
     ];
     let clos: Vec<CloAttainment> = setup
@@ -2618,16 +2638,18 @@ fn cs211_results(setup: &ExamSetup) -> (Results, Outcomes) {
                 title_ar: c.title_ar.clone(),
                 domain: c.domain,
                 target,
-                average: mu,
-                average_ci: (mu - half, mu + half),
-                proportion: pi,
-                proportion_ci: ci,
+                average: Some(mu),
+                average_ci: Some((mu - half, mu + half)),
+                proportion: Some(pi),
+                proportion_ci: Some(ci),
                 n: n_students,
                 verdict: if pi >= target {
                     Verdict::Attained
                 } else {
                     Verdict::NotAttained
                 },
+                // `outcomes` sets it from the review queue
+                provisional: false,
                 ci_contains_target: ci.0 <= target && target <= ci.1,
                 mapping_note: note.into(),
             }
@@ -2662,8 +2684,8 @@ fn cs211_results(setup: &ExamSetup) -> (Results, Outcomes) {
                 targeted: format!("{:.0} % of students ≥ {:.0} %", target * 100.0, tau * 100.0),
                 actual: format!(
                     "π {:.0} % · μ {:.0} %",
-                    a.proportion * 100.0,
-                    a.average * 100.0
+                    a.proportion.unwrap_or_default() * 100.0,
+                    a.average.unwrap_or_default() * 100.0
                 ),
                 comment: match a.verdict {
                     Verdict::Attained if a.ci_contains_target => {
@@ -2675,6 +2697,7 @@ fn cs211_results(setup: &ExamSetup) -> (Results, Outcomes) {
                     Verdict::Attained => "Attained".into(),
                     Verdict::NotAttained => "Not attained: B.2 recommendation required".into(),
                     Verdict::InsufficientEvidence => "Insufficient evidence".into(),
+                    Verdict::NotAssessed => "Not assessed".into(),
                 },
             }
         })
@@ -2859,6 +2882,11 @@ impl Backend for DemoBackend {
         true
     }
 
+    /// The demo's settings are saved where Mizan's are.
+    fn data_dir(&self) -> Option<std::path::PathBuf> {
+        omr_app::keys::key_dir()
+    }
+
     fn create_exam_blocker(&self) -> Option<String> {
         Some("The demo grades nothing: close it and start Mizan again to grade your scans".into())
     }
@@ -2875,13 +2903,20 @@ impl Backend for DemoBackend {
         ))
     }
 
-    fn release(&mut self, exam: &ExamId) -> Result<String, BackendError> {
+    fn release(&mut self, exam: &ExamId) -> Result<Released, BackendError> {
         let _ = exam;
         Err(BackendError::Denied(
             "Demo data: nothing is released. Close the demo and start Mizan again to see your \
              exams"
                 .into(),
         ))
+    }
+
+    /// The exams the dashboard shows as released.
+    fn released(&self, exam: &ExamId) -> bool {
+        self.exams
+            .iter()
+            .any(|e| &e.summary.id == exam && e.summary.status == ExamStatus::Released)
     }
 
     fn dashboard(&self) -> Dashboard {
@@ -2905,11 +2940,12 @@ impl Backend for DemoBackend {
             .collect();
         let open: u32 = exams.iter().map(|e| e.open_exceptions.total()).sum();
         let errors: u32 = exams.iter().map(|e| e.open_exceptions.blocking()).sum();
+        let name = "Dr. Huda Al-Qahtani";
         Dashboard {
             user: UserInfo {
-                name: "Dr. Huda Al-Qahtani".into(),
+                name: name.into(),
                 role: "Instructor".into(),
-                initials: "HA".into(),
+                initials: initials(name),
             },
             term: term_now(),
             stats: DashboardStats {
@@ -2931,6 +2967,16 @@ impl Backend for DemoBackend {
 
     fn default_exam(&self) -> Option<ExamId> {
         Some(ExamId(CS211.into()))
+    }
+
+    /// An exam the demo lists without its screens: each of them says so, and names the two it
+    /// shows whole.
+    fn closed(&self, exam: &ExamId) -> Option<String> {
+        self.exam(exam).filter(|e| e.setup.is_none()).map(|_| {
+            "The demo shows this exam in the list only. Open CS 211 Midterm 1 or MATH 101 \
+             Midterm 1 to see every screen."
+                .to_string()
+        })
     }
 
     fn exam_setup(&self, exam: &ExamId) -> Option<ExamSetup> {
@@ -3097,7 +3143,7 @@ impl Backend for DemoBackend {
             median_secs_per_item: Some(1.4),
             audit_head: format!("{:04x}…b21c", 0x7f3a + self.seq as u32),
             two_person_rule: true,
-            unavailable: None,
+            unavailable: self.closed(exam),
         }
     }
 
@@ -3228,6 +3274,11 @@ impl Backend for DemoBackend {
         Ok(ApplyOutcome { affected, next })
     }
 
+    /// The demo records a duplicate: it suggests one where two booklets resolve to one student.
+    fn records_duplicates(&self) -> bool {
+        true
+    }
+
     fn undo(&mut self, exam: &ExamId) -> Result<Option<ItemId>, BackendError> {
         let Some(pos) = self.history.iter().rposition(|h| {
             !h.record.undone
@@ -3279,6 +3330,13 @@ impl Backend for DemoBackend {
             lane_err(Lane::Scoring),
         );
         let blocking = counts.blocking();
+        // the probable mis-key and the batch count read as settled once Review has decided them
+        let open = |code: &str| {
+            self.items
+                .iter()
+                .any(|i| &i.exam == exam && i.code == code && i.status.is_open())
+        };
+        let missing = r.stats.roster.saturating_sub(r.stats.students);
         r.readiness = vec![
             ReadinessCheck {
                 tone: if blocking > 0 {
@@ -3300,12 +3358,21 @@ impl Backend for DemoBackend {
                 },
                 target: (blocking > 0).then_some(CheckTarget::Review(None)),
             },
-            // SCO-001 is ERROR in Appendix A: the check carries the error glyph
-            ReadinessCheck {
-                tone: Tone::Error,
-                text: "1 probable mis-key flagged (Q12, SCO-001)".into(),
-                action: "Review".into(),
-                target: Some(CheckTarget::Review(Some(Lane::Scoring))),
+            // SCO-001 is ERROR in Appendix A: the check carries the error glyph while it is open
+            if open("SCO-001") {
+                ReadinessCheck {
+                    tone: Tone::Error,
+                    text: "1 probable mis-key flagged (Q12)".into(),
+                    action: "Review".into(),
+                    target: Some(CheckTarget::Review(Some(Lane::Scoring))),
+                }
+            } else {
+                ReadinessCheck {
+                    tone: Tone::Success,
+                    text: "Probable mis-key on Q12: decided".into(),
+                    action: String::new(),
+                    target: None,
+                }
             },
             ReadinessCheck {
                 tone: Tone::Success,
@@ -3313,11 +3380,20 @@ impl Backend for DemoBackend {
                 action: String::new(),
                 target: None,
             },
-            ReadinessCheck {
-                tone: Tone::Error,
-                text: "Batch count: 4 serials missing (COL-005)".into(),
-                action: "Reconcile".into(),
-                target: Some(CheckTarget::Scan),
+            if open("COL-005") {
+                ReadinessCheck {
+                    tone: Tone::Error,
+                    text: format!("Batch count: {missing} serials missing"),
+                    action: "Reconcile".into(),
+                    target: Some(CheckTarget::Review(Some(Lane::Capture))),
+                }
+            } else {
+                ReadinessCheck {
+                    tone: Tone::Success,
+                    text: format!("Batch count: {missing} missing serials accounted for"),
+                    action: String::new(),
+                    target: None,
+                }
             },
             ReadinessCheck {
                 tone: Tone::Info,
@@ -3331,7 +3407,19 @@ impl Backend for DemoBackend {
     }
 
     fn outcomes(&self, exam: &ExamId) -> Option<Outcomes> {
-        self.exam(exam)?.outcomes.clone()
+        let mut o = self.exam(exam)?.outcomes.clone()?;
+        // provisional while answers wait in Review (SCO-033); the B.1 Actual level says so, as
+        // the core's does
+        let waiting = self.open_counts(exam).total() > 0;
+        for c in &mut o.clos {
+            c.provisional = waiting;
+        }
+        if waiting {
+            for r in &mut o.tp154_b1 {
+                r.actual.push_str(" (provisional)");
+            }
+        }
+        Some(o)
     }
 
     fn pause_batch(&mut self, exam: &ExamId, paused: bool) -> Result<(), BackendError> {
@@ -3601,5 +3689,19 @@ mod tests {
         b.live_pages += 100.0;
         let p1 = b.batch_progress(&math).unwrap();
         assert_eq!(p1.pages_done, 1384);
+    }
+
+    #[test]
+    fn outcomes_are_provisional_while_answers_wait_in_review() {
+        let mut b = DemoBackend::new();
+        let provisional = |b: &DemoBackend| -> Vec<bool> {
+            let o = b.outcomes(&cs()).unwrap();
+            o.clos.iter().map(|c| c.provisional).collect()
+        };
+        assert_eq!(provisional(&b), [true; 5]);
+        for i in b.items.iter_mut().filter(|i| i.exam == cs()) {
+            i.status = Status::Resolved;
+        }
+        assert_eq!(provisional(&b), [false; 5]);
     }
 }

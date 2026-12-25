@@ -27,7 +27,7 @@ use omr_model::exceptions::Target;
 use omr_model::{Exception, Response, Scope, Severity};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -289,7 +289,7 @@ pub fn cap002(page_id: &str, dpi: u32) -> Option<Exception> {
             Severity::Error,
             format!(
                 "effective resolution {dpi} dpi is below {reject} dpi: the page is not graded; \
-                 rescan it at 200–300 dpi"
+                 rescan it at 200 to 300 dpi in greyscale, or 600 dpi in black and white"
             ),
         )
     } else if dpi <= warn {
@@ -297,7 +297,7 @@ pub fn cap002(page_id: &str, dpi: u32) -> Option<Exception> {
             Severity::Warn,
             format!(
                 "effective resolution {dpi} dpi ({reject}–{warn} dpi): read, but light marks are \
-                 less reliable; scan at 200–300 dpi"
+                 less reliable; scan at 200 to 300 dpi in greyscale, or 600 dpi in black and white"
             ),
         )
     } else if dpi > info {
@@ -423,7 +423,7 @@ pub fn grade_with_key_sheets(
             Err((_, e)) => {
                 return Err(AppError::Input(format!(
                     "key sheet {}: {e}; check the path or rescan the key sheet",
-                    p.display()
+                    crate::export::mask_numbers(&p.display().to_string())
                 )));
             }
         }
@@ -453,8 +453,9 @@ pub struct Append<'a> {
 }
 
 /// [`grade_sources`], or with `append` the re-run of an exam over its stored originals and a
-/// new batch (`sources` holds both): new batch and runs in the same store, the key in force
-/// and the human resolutions carried over ([`crate::append`]).
+/// new batch (`sources` holds both, the originals first, as [`crate::append::stored_sources`]
+/// reads them back): new batch and runs in the same store, the key in force and the human
+/// resolutions carried over ([`crate::append`]), and a page that could not be read keeps its ID.
 pub fn grade_into(
     def: &ExamDefinition,
     sources: Vec<Result<SourceFile, (PathBuf, String)>>,
@@ -510,8 +511,30 @@ pub fn grade_into(
             .then_with(|| a.1.path.cmp(&b.1.path))
             .then(a.0.cmp(&b.0))
     });
-    // Unreadable files follow, by path (not by input position: A5).
+    // Unreadable files follow. Their page IDs are given in path order (not by input position:
+    // A5); one the exam holds keeps the page ID it was stored with. They take their places by file
+    // name, then page ID, never by path: a re-run gives the exam's own back by name, without their
+    // folder, and the same scans take the same places however many batches brought them.
     broken.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    let broken_shas = unreadable_shas(
+        &broken,
+        append
+            .as_ref()
+            .map(|a| a.prior.sources.as_slice())
+            .unwrap_or_default(),
+    );
+    let mut broken: Vec<(usize, String, String, String)> = broken
+        .into_iter()
+        .zip(broken_shas)
+        .map(|((k, p, e), sha)| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (k, name, e, sha)
+        })
+        .collect();
+    broken.sort_by(|a, b| (&a.1, &a.3).cmp(&(&b.1, &b.3)));
     let mut source_infos: Vec<SourceInfo> = Vec::new();
     let mut source_files: Vec<Option<SourceFile>> = Vec::new();
     let mut first_of: BTreeMap<String, usize> = BTreeMap::new();
@@ -535,13 +558,8 @@ pub fn grade_into(
         source_files.push(Some(f));
         unreadable.push(None);
     }
-    for (k, p, e) in broken {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    for (k, name, e, sha) in broken {
         unreadable.push(Some(format!("{name}: {e}")));
-        let sha = omr_store::jcs::sha384_hex(format!("unreadable:{}", p.display()).as_bytes());
         source_infos.push(SourceInfo {
             name: format!("{name} (unreadable: {e})"),
             sha384: sha,
@@ -1053,7 +1071,10 @@ pub fn grade_into(
     let mut exam_exceptions = Vec::new();
     let mut key = resolve_key(def, &mut booklets, &mut exam_exceptions, &key_sheets)?;
     if let Some(p) = prior_run {
-        crate::append::carry_key(p, &mut key);
+        let next = store
+            .as_ref()
+            .map_or(Ok(1), StoreWriter::next_key_version)?;
+        crate::append::carry_key(p, &mut key, next);
         crate::keysheet::carry(
             def,
             p,
@@ -1127,6 +1148,51 @@ pub fn grade_into(
         scoring,
         store,
     })
+}
+
+/// The SHA-384 that the page ID of each input that could not be read derives from
+/// ([`ingest::page_id`]), for `broken` (input position, path, why) in its order. There are no
+/// bytes to hash: a new input takes the hash of its path as given. One the exam holds already
+/// keeps the SHA-384 it was stored with, so that its page, and a decision taken on it, keep their
+/// IDs when the exam is graded again: a re-run's inputs begin with the exam's sources (`exam`,
+/// none when it is first graded), in their order, as [`crate::append::stored_sources`] reads them
+/// back, and one that could not be read comes back under its stored name, without its folder. No
+/// two inputs share a SHA-384: a path given twice, or again in a later batch, is told apart by a
+/// count, and never takes the one of a page the exam holds.
+fn unreadable_shas(broken: &[(usize, PathBuf, String)], exam: &[SourceInfo]) -> Vec<String> {
+    let held: Vec<Option<&str>> = broken
+        .iter()
+        .map(|(k, p, _)| {
+            let s = exam.get(*k)?;
+            let name = crate::append::source_name(&s.name).0;
+            (s.blake3.is_none() && p.as_path() == Path::new(name)).then_some(s.sha384.as_str())
+        })
+        .collect();
+    let mut taken = std::collections::BTreeSet::new();
+    let mut shas = vec![String::new(); broken.len()];
+    // The exam's own pages first: theirs stay theirs.
+    for own in [true, false] {
+        for (i, (_, p, _)) in broken.iter().enumerate() {
+            if held[i].is_some() != own {
+                continue;
+            }
+            let hash = |n: u32| {
+                let given = match n {
+                    1 => format!("unreadable:{}", p.display()),
+                    n => format!("unreadable:{} #{n}", p.display()),
+                };
+                omr_store::jcs::sha384_hex(given.as_bytes())
+            };
+            let mut sha = held[i].map_or_else(|| hash(1), str::to_string);
+            let mut n = 1;
+            while !taken.insert(sha.clone()) {
+                n += 1;
+                sha = hash(n);
+            }
+            shas[i] = sha;
+        }
+    }
+    shas
 }
 
 fn push_batch(list: &mut Vec<Exception>, e: &Exception) {
@@ -1466,7 +1532,7 @@ fn collate(
         let serial = code_serial.unwrap_or(max_code_serial + rank as u32 + 1);
         let bi = booklets.len();
         let mut questions: Vec<Option<QuestionState>> = vec![None; n];
-        let mut exceptions = Vec::new();
+        let mut exceptions: Vec<Exception> = Vec::new();
         let mut id_read = None;
         let (mut sheet_section, mut exam_type) = (String::new(), String::new());
         let (mut declared_form, mut declared_text, mut form_source) =
@@ -1509,8 +1575,10 @@ fn collate(
                     });
                 }
             }
+            // One notice a booklet, however many of its pages are blank: notices of one code
+            // share their stored rows, and a row is decided once.
             for e in &r.exceptions {
-                if e.code == "MRK-015" {
+                if e.code == "MRK-015" && exceptions.iter().all(|x| x.code != "MRK-015") {
                     exceptions.push(e.clone());
                 }
             }
@@ -2076,4 +2144,49 @@ pub fn recognize_only(
     });
     let (a, q) = counts.into_inner().expect("counts");
     Ok((tasks.len(), a, q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A source of an exam that could not be read, as the exam keeps it.
+    fn kept(name: &str, sha384: &str) -> SourceInfo {
+        SourceInfo {
+            name: format!("{name} (unreadable: empty (zero-byte) file)"),
+            sha384: sha384.into(),
+            blake3: None,
+            kind: SourceKind::Image,
+            pages: 1,
+        }
+    }
+
+    /// A scan that could not be read keeps the SHA-384 its exam holds for it, and so its page
+    /// ID, when the exam is graded again, also when the same file is given again by the path it
+    /// was first given, which comes before it by path: that one takes a SHA-384 of its own, as
+    /// the second of a path given twice does. Of two scans an exam holds with one SHA-384 (an
+    /// earlier version gave both pages of a file given twice one ID), the first keeps it and the
+    /// second takes one of its own.
+    #[test]
+    fn a_scan_given_again_never_takes_the_id_of_the_one_the_exam_holds() {
+        let why = || "empty (zero-byte) file".to_string();
+        let given = PathBuf::from("day1").join("scan.png");
+        let stored = PathBuf::from("scan.png");
+        assert!(given < stored, "the file given again comes first");
+        let first = unreadable_shas(&[(0, given.clone(), why()), (1, given.clone(), why())], &[]);
+        assert_ne!(first[0], first[1], "a path given twice");
+        // Graded again: the exam's scan is input 0, under its stored name, and the file given
+        // again input 1.
+        let exam = [kept("scan.png", &first[0])];
+        let again = unreadable_shas(&[(1, given, why()), (0, stored.clone(), why())], &exam);
+        assert_eq!(again[1], first[0], "the exam's scan took another ID");
+        assert_ne!(
+            again[0], first[0],
+            "the file given again took the exam's ID"
+        );
+        let exam = [kept("scan.png", &first[0]), kept("scan.png", &first[0])];
+        let held = unreadable_shas(&[(0, stored.clone(), why()), (1, stored, why())], &exam);
+        assert_eq!(held[0], first[0]);
+        assert_ne!(held[1], first[0]);
+    }
 }

@@ -636,25 +636,79 @@ pub struct Outcomes {
 }
 
 /// The exams dashboard of a workspace folder: every graded exam below `root` (folders holding
-/// `project.omrproj`), newest snapshot first; unreadable projects are skipped.
+/// `project.omrproj`), newest snapshot first; unreadable projects, and folders that cannot be
+/// listed, are skipped (see [`exams_folder`], which names them), and so are the folders a system
+/// keeps for itself (a trash, a hidden folder), unnamed.
 pub fn list_exams(root: &std::path::Path) -> Vec<(std::path::PathBuf, ExamSummary)> {
-    let mut out: Vec<(std::path::PathBuf, String, ExamSummary)> = walkdir::WalkDir::new(root)
+    exams_folder(root).listed
+}
+
+/// What a workspace folder holds ([`exams_folder`]).
+#[derive(Debug, Default)]
+pub struct ExamsFolder {
+    /// Every graded exam read: its `project.omrproj` and its summary, newest snapshot first.
+    pub listed: Vec<(std::path::PathBuf, ExamSummary)>,
+    /// What could not be read, in folder order, and why: a graded exam (damaged, or saved by a
+    /// newer version) as its `project.omrproj`, with the refusal of its read-only open; a folder
+    /// the listing could not enter (the workspace folder itself too) as that folder, with the
+    /// system's reason in words, naming it.
+    pub unreadable: Vec<(std::path::PathBuf, crate::AppError)>,
+}
+
+/// The exams below `root` as [`list_exams`] lists them, and the ones it skips because they
+/// could not be read. A `project.omrproj` with no graded exam in it (a grading run that has not
+/// written one, or never will) is neither: there is nothing to read yet. A folder the listing
+/// cannot enter is named too, as the exams in it would be missing from the list; one that is
+/// not there (no longer) holds none. The folders a system keeps for itself below `root` (a
+/// hidden dot folder, Windows' `$RECYCLE.BIN`, `RECYCLER` and `System Volume Information`) are
+/// left out, whether or not they can be listed, as a folder of scans is walked
+/// ([`crate::ingest::collect_inputs`]): an exam in one is a deleted or a system copy, not one
+/// graded there. `root` itself is listed even when it is one.
+pub fn exams_folder(root: &std::path::Path) -> ExamsFolder {
+    let mut listed: Vec<(std::path::PathBuf, String, ExamSummary)> = Vec::new();
+    let mut unreadable = Vec::new();
+    let mut walk = walkdir::WalkDir::new(root)
         .max_depth(3)
         .sort_by_file_name()
         .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_dir() && e.file_name() == "project.omrproj")
-        .filter_map(|e| {
-            let p = ExamProject::open_read_only(e.path()).ok()?;
-            Some((
+        .filter_entry(|e| e.depth() == 0 || !crate::ingest::is_system_folder(e));
+    while let Some(entry) = walk.next() {
+        let e = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                let at = e.path().unwrap_or(root).to_path_buf();
+                // links are not followed, so every error is the system's; a folder that is not
+                // there (no longer) holds no exam
+                let why = e
+                    .into_io_error()
+                    .filter(|why| why.kind() != std::io::ErrorKind::NotFound);
+                if let Some(why) = why {
+                    let why = crate::export::io_at(&at, why);
+                    unreadable.push((at, why));
+                }
+                continue;
+            }
+        };
+        if !(e.file_type().is_dir() && e.file_name() == "project.omrproj") {
+            continue;
+        }
+        // the package's own folders are the exam's: its open says whether it can be read
+        walk.skip_current_dir();
+        match ExamProject::open_read_only(e.path()) {
+            Ok(p) => listed.push((
                 e.into_path(),
                 p.session.snapshot_utc.clone(),
                 p.summary_vm(),
-            ))
-        })
-        .collect();
-    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    out.into_iter().map(|(p, _, s)| (p, s)).collect()
+            )),
+            Err(crate::AppError::NotFound(_)) => {}
+            Err(why) => unreadable.push((e.into_path(), why)),
+        }
+    }
+    listed.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    ExamsFolder {
+        listed: listed.into_iter().map(|(p, _, s)| (p, s)).collect(),
+        unreadable,
+    }
 }
 
 fn f(x: &omr_scoring::Exact) -> f64 {
@@ -697,6 +751,18 @@ fn key_label(p: &ExamProject) -> String {
         Some(k) if k.inferred => format!("Key v{} · INFERRED", k.version),
         Some(k) if p.session.released() => format!("Key v{} · released", k.version),
         Some(k) => format!("Key v{} · in force", k.version),
+    }
+}
+
+/// Where a page stands, as a notice says it to the reviewer (never the program's name for it).
+fn status_words(status: PageStatus) -> &'static str {
+    match status {
+        PageStatus::Read => "read",
+        PageStatus::Refused => "not graded: the scan could not be used",
+        PageStatus::Unattributed => "not graded: not part of any booklet",
+        PageStatus::Duplicate => "left out: another copy of the same sheet is used",
+        PageStatus::Blank => "left out: a blank page",
+        PageStatus::KeySheet => "the instructor's key sheet",
     }
 }
 
@@ -1066,11 +1132,13 @@ impl ExamProject {
                 it.question.map_or(0, |q| q + 1),
                 b.and_then(|b| b.form)
                     .map_or("?".to_string(), |f| def.forms[f].clone()),
+                // the summary wraps: a no-break space (U+00A0) keeps each letter on the line of
+                // its fill
                 it.fills
                     .iter()
                     .enumerate()
                     .map(|(o, x)| format!(
-                        "{} {:.2}",
+                        "{}\u{a0}{:.2}",
                         labels.get(o).cloned().unwrap_or_default(),
                         x
                     ))
@@ -1099,9 +1167,13 @@ impl ExamProject {
             if let Some(p) = page {
                 lines.push((
                     "Source".into(),
-                    format!("{} p.{}", s.sources[p.source].name, p.index + 1),
+                    format!(
+                        "{} p.{}",
+                        crate::append::shown_source_name(&s.sources[p.source].name),
+                        p.index + 1
+                    ),
                 ));
-                lines.push(("Status".into(), format!("{:?}", p.status)));
+                lines.push(("Status".into(), status_words(p.status).into()));
             }
             if let (ItemKind::Form, Some(b)) = (it.kind, b)
                 && let Some(inf) = &b.inference
@@ -1114,11 +1186,22 @@ impl ExamProject {
                 }
                 lines.push(("Declared".into(), b.declared_text.clone()));
             }
-            let consequence = match (it.kind, it.lane) {
-                (ItemKind::Form, _) => "The booklet is scored under the chosen form".to_string(),
-                (_, Lane::Capture) => "The page leaves the batch (rescan pull list)".to_string(),
-                _ => "Recorded; the engine's handling stands".to_string(),
-            };
+            // what acknowledging does: a page that was not read stays out of grading, and the
+            // code that holds a booklet's score (a blank booklet) releases it
+            let not_graded = page.is_some_and(|p| {
+                matches!(p.status, PageStatus::Refused | PageStatus::Unattributed)
+            });
+            let held = b.is_some_and(|b| b.hold.as_deref() == Some(it.code.as_str()));
+            let consequence = match it.kind {
+                ItemKind::Form => "The booklet is scored under the chosen form",
+                _ if not_graded => {
+                    "The page is left out and not graded; to scan the sheet again instead, \
+                     choose Add to rescan list"
+                }
+                _ if held => "The booklet is scored as marked",
+                _ => "Recorded; nothing else changes",
+            }
+            .to_string();
             NoticeView {
                 headline: it.title.clone(),
                 lines,
@@ -1430,5 +1513,163 @@ impl ExamProject {
             .iter()
             .map(|q| response_text(&q.current, &labels))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A package holding an exam that cannot be read is named with why; a package with no
+    /// graded exam in it yet (a grading run that has not written one) is neither listed nor
+    /// named.
+    #[test]
+    fn an_exam_that_cannot_be_read_is_named_and_an_unfinished_one_is_not() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let damaged = dir.path().join("cs213-quiz-1").join("project.omrproj");
+        std::fs::create_dir_all(&damaged).expect("package");
+        std::fs::write(damaged.join("project.omr"), "{").expect("marker");
+        let unfinished = dir.path().join("cs299-quiz-9").join("project.omrproj");
+        std::fs::create_dir_all(&unfinished).expect("package");
+        let folder = exams_folder(dir.path());
+        assert!(folder.listed.is_empty());
+        assert_eq!(folder.unreadable.len(), 1, "{:?}", folder.unreadable);
+        let (package, why) = &folder.unreadable[0];
+        assert_eq!(package, &damaged);
+        assert!(!matches!(why, crate::AppError::NotFound(_)), "{why}");
+        assert!(list_exams(dir.path()).is_empty());
+    }
+
+    /// An exam a newer version of Mizan saved in a newer format than this version's is named
+    /// with that reason, not listed: the format is checked before anything else is read (here,
+    /// a package that holds its marker alone).
+    #[test]
+    fn an_exam_of_a_newer_format_is_named_not_listed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let package = dir.path().join("cs213-newer").join("project.omrproj");
+        std::fs::create_dir_all(&package).expect("package");
+        let marker = serde_json::json!({
+            "magic": "omr-project",
+            "format_major": omr_store::project::FORMAT_MAJOR + 1,
+            "format_minor": 0,
+            "project_uuid": "01920000-0000-7000-8000-000000000001",
+            "workspace_id": null,
+            "offering_id": null,
+            "assessment_id": null,
+            "label": "restricted",
+        });
+        std::fs::write(package.join("project.omr"), marker.to_string()).expect("marker");
+        let folder = exams_folder(dir.path());
+        assert!(folder.listed.is_empty());
+        match folder.unreadable.as_slice() {
+            [(at, why)] => assert!(
+                at == &package
+                    && why
+                        .message()
+                        .starts_with("SYS-016 this exam was saved by a newer version of Mizan"),
+                "{at:?}: {why}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A folder the listing cannot enter (its permissions, a share's access rights) may hold
+    /// exams: it is named with why (the system's reason in words, naming the folder), never taken
+    /// for an empty one, and so is the exams folder itself. A folder inside an exam's package is
+    /// the exam's own (its open says whether the exam can be read), and a folder that is not
+    /// there holds no exam.
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_named_with_why() {
+        use crate::ingest::tests::Locked;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ws = dir.path().join("exams");
+        let fall = ws.join("fall");
+        std::fs::create_dir_all(fall.join("cs213-quiz-1").join("project.omrproj"))
+            .expect("package");
+        for locked in [&fall, &ws] {
+            let Some(_locked) = Locked::new(locked) else {
+                eprintln!("skipped: this user lists a folder even without the right to (root)");
+                return;
+            };
+            let folder = exams_folder(&ws);
+            assert!(folder.listed.is_empty());
+            match folder.unreadable.as_slice() {
+                [(at, why)] => {
+                    assert_eq!(at, locked);
+                    assert!(
+                        matches!(why, crate::AppError::Io(e)
+                            if e.kind() == std::io::ErrorKind::PermissionDenied),
+                        "{why}"
+                    );
+                    assert_eq!(
+                        why.message(),
+                        format!("{}: Mizan is not allowed to use it", locked.display())
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // a folder inside a package (here, one right in the exams folder, with no graded exam
+        // in it yet) is not named
+        let cache = ws.join("project.omrproj").join("cache");
+        std::fs::create_dir_all(&cache).expect("package");
+        let locked = Locked::new(&cache).expect("locked, as the folders above");
+        let folder = exams_folder(&ws);
+        assert!(
+            folder.listed.is_empty() && folder.unreadable.is_empty(),
+            "{:?}",
+            folder.unreadable
+        );
+        drop(locked);
+        let gone = exams_folder(&dir.path().join("gone"));
+        assert!(
+            gone.listed.is_empty() && gone.unreadable.is_empty(),
+            "{:?}",
+            gone.unreadable
+        );
+    }
+
+    /// The folders a system keeps for itself on a USB stick or a disk (a hidden dot folder,
+    /// Windows' `$RECYCLE.BIN` and `System Volume Information`) are left out, as the scan walk
+    /// leaves them out: one no user may list is not named, and an exam in one (a deleted or a
+    /// system copy) is neither listed nor named. Named as the exams folder, such a folder is
+    /// listed.
+    #[test]
+    fn the_folders_a_system_keeps_for_itself_are_left_out() {
+        use crate::ingest::tests::Locked;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let ws = dir.path().join("exams");
+        let system = ["System Volume Information", "$RECYCLE.BIN", ".Trashes"].map(|f| ws.join(f));
+        let sec2 = ws.join("sec2");
+        // a damaged exam, deleted into the trash
+        let deleted = system[1].join("cs213-quiz-1").join("project.omrproj");
+        std::fs::create_dir_all(&deleted).expect("package");
+        std::fs::write(deleted.join("project.omr"), "{").expect("marker");
+        for f in system.iter().chain([&sec2]) {
+            std::fs::create_dir_all(f).expect("folder");
+        }
+        let folder = exams_folder(&ws);
+        assert!(
+            folder.listed.is_empty() && folder.unreadable.is_empty(),
+            "{:?}",
+            folder.unreadable
+        );
+        let trash = exams_folder(&system[1]);
+        let named: Vec<&std::path::PathBuf> = trash.unreadable.iter().map(|(at, _)| at).collect();
+        assert_eq!(named, [&deleted]);
+        let mut locked = Vec::new();
+        for f in system.iter().chain([&sec2]) {
+            let Some(l) = Locked::new(f) else {
+                eprintln!("skipped: this user lists a folder even without the right to (root)");
+                return;
+            };
+            locked.push(l);
+        }
+        let folder = exams_folder(&ws);
+        let named: Vec<&std::path::PathBuf> = folder.unreadable.iter().map(|(at, _)| at).collect();
+        assert_eq!(named, [&sec2]);
+        let trash = exams_folder(&system[1]);
+        let named: Vec<&std::path::PathBuf> = trash.unreadable.iter().map(|(at, _)| at).collect();
+        assert_eq!(named, [&system[1]]);
     }
 }

@@ -4,6 +4,8 @@
 //! → scoring → exports). Checks the version (form) wiring, the question count, scores against a
 //! hand computation, and the inferred key of a one-form exam whose version bubbles are blank.
 
+mod common;
+
 use image::ImageEncoder;
 use omr_app::model::{FormSource, KeyCell};
 use omr_app::{
@@ -162,6 +164,7 @@ fn definition(forms: &[&str], key: KeySource) -> ExamDefinition {
 }
 
 fn grade(def: &ExamDefinition, input: &Path, out: &Path) -> ExamProject {
+    common::private_key_dir();
     let opts = GradeOptions {
         threads: 3,
         project_dir: Some(out.join("project.omrproj")),

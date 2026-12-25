@@ -1,17 +1,21 @@
 //! G-3 D8: a roster added to an exam graded without one (synthetic IAU sheets and rosters
 //! only). The exam is identified again over its stored originals, exactly as if it had been
-//! graded with the roster from the start; review decisions carry over; a roster that is
-//! refused, or a run that fails, changes nothing; the roster is audited (its snapshot, the
-//! identity run that used it, the release it superseded) and the exam reopens clean; once
-//! released again, the Blackboard upload is written.
+//! graded with the roster from the start; review decisions carry over, also one on a scan that
+//! could not be read when the roster is replaced; a roster that is refused, or a run that fails,
+//! changes nothing; the roster is audited (its snapshot, the identity run that used it, the
+//! release it superseded) and the exam reopens clean; once released again, the Blackboard upload
+//! is written. A roster given as its file holds it names the file's lines in what it is refused
+//! or warned for, its student numbers masked. A roster given while this computer cannot keep the
+//! exam's checkpoint is saved whole, and the exam opens again with it.
 
 mod common;
 
 use common::*;
+use omr_app::exam::RosterFile;
 use omr_app::review::ReviewReason;
 use omr_app::{
-    Action, AppError, Decision, ExamDefinition, ExamProject, FormKey, ItemKind, ItemState,
-    KeySource, RosterStudent,
+    Action, AppError, Decision, ExamDefinition, ExamProject, FormKey, IdSchemeChoice, ItemKind,
+    ItemState, KeySource, RosterStudent,
 };
 use omr_forms::legacy::LegacyField;
 use std::path::{Path, PathBuf};
@@ -360,6 +364,49 @@ fn a_refused_roster_changes_nothing() {
         .unwrap();
 }
 
+/// A roster given while this computer cannot keep the exam's checkpoint outside the exam folder:
+/// the run is saved whole before the checkpoint is kept, and the failure says so. Closed as the
+/// window closes it and opened again, the exam holds the roster, its booklets matched to it, and
+/// shows what its store holds.
+#[test]
+fn a_roster_given_when_the_checkpoint_cannot_be_kept_is_saved_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = sheets(&dir.path().join("scans"), 0..SHEETS);
+    let out = dir.path().join("out");
+    let pkg = out.join("project.omrproj");
+    grade(&definition(), &[scans], &out, 2).close().unwrap();
+    let mut p = ExamProject::open(&pkg, "principal:clerk").unwrap();
+    let blocked = block_checkpoint(&pkg);
+    let everyone: Vec<u16> = (0..SHEETS).collect();
+    let e = p
+        .set_roster(rows(&everyone), &options(&out, 2), &|_| {})
+        .unwrap_err();
+    let _ = p.close();
+    drop(blocked);
+    let mut p = ExamProject::open(&pkg, "principal:clerk").unwrap();
+    assert_as_stored(&p);
+    assert_eq!(
+        p.session.definition.roster.as_ref().map(Vec::len),
+        Some(usize::from(SHEETS))
+    );
+    assert_eq!(
+        identity_roster(&p),
+        Some(events(&p, "RosterSnapshotImported")[0].entity_id.clone())
+    );
+    for (bi, b) in p.session.booklets.iter().enumerate() {
+        assert_eq!(b.identity.student, Some(student(sheet_no(&p, bi))));
+    }
+    assert!(
+        e.to_string().starts_with(
+            "project store: the roster was added and saved, but this computer's copy of the \
+             exam's checkpoint was not kept: cannot keep the checkpoint in "
+        ),
+        "{e}"
+    );
+    p.check_audited().unwrap();
+    p.close().unwrap();
+}
+
 #[test]
 fn the_blackboard_upload_appears_after_the_roster_with_a_provided_key_and_release() {
     let dir = tempfile::tempdir().unwrap();
@@ -447,8 +494,119 @@ fn an_exam_given_a_roster_reopens_clean_and_keeps_it_for_later_runs() {
     assert_eq!(imported[1].payload["parent"], sha1.as_str());
     assert_eq!(identity_roster(&p), Some(imported[1].entity_id.clone()));
     p.close().unwrap();
-    let p = ExamProject::open(&pkg, "principal:test").unwrap();
+    let mut p = ExamProject::open(&pkg, "principal:test").unwrap();
     p.check_audited().unwrap();
     p.store().unwrap().verify().unwrap();
     assert_eq!(p.session.definition.roster.as_ref().map(Vec::len), Some(9));
+}
+
+/// A scan that could not be read (an empty file) has its CAP-001 acknowledged, and nothing else
+/// holds the release. With the roster replaced the exam is graded again over its stored
+/// originals, and the scan keeps its page: the item stays acknowledged and holds no release, and
+/// the run keeps it among its decisions and adds no page.
+#[test]
+fn a_decision_on_a_scan_that_could_not_be_read_is_kept_when_the_roster_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = sheets(&dir.path().join("scans"), 2..4);
+    write(&scans, "sheet-lost.png", b"");
+    let mut with = definition();
+    with.import_roster(rows(&[2, 3])).unwrap();
+    let out = dir.path().join("out");
+    let mut p = grade(&with, &[scans], &out, 2);
+    resolve_all(&mut p);
+    let lost = |p: &ExamProject| -> Vec<(String, ItemState, Option<Decision>)> {
+        p.session
+            .review
+            .items
+            .iter()
+            .filter(|i| i.code == "CAP-001")
+            .map(|i| {
+                let page = &p.session.pages[i.page.expect("a page item")];
+                (page.page_id.clone(), i.state, i.resolution.clone())
+            })
+            .collect()
+    };
+    let acknowledged = lost(&p);
+    assert_eq!(acknowledged.len(), 1, "{acknowledged:?}");
+    assert_eq!(acknowledged[0].2, Some(Decision::Acknowledge));
+    assert_eq!(p.session.release_blocked(), None);
+    let pages = |p: &ExamProject| -> Vec<String> {
+        p.session.pages.iter().map(|g| g.page_id.clone()).collect()
+    };
+    let before = pages(&p);
+    p.close().unwrap();
+    let mut p = ExamProject::open(&out.join("project.omrproj"), "principal:clerk").unwrap();
+    let r = p
+        .set_roster(rows(&[2, 3, 20]), &options(&out, 2), &|_| {})
+        .unwrap();
+    assert_eq!(
+        (r.students, r.matched, r.carried_over, r.conflicts),
+        (3, 2, 1, 0)
+    );
+    assert_eq!(pages(&p), before);
+    assert_eq!(lost(&p), acknowledged);
+    assert_eq!(p.session.release_blocked(), None);
+    p.store().unwrap().verify().unwrap();
+}
+
+#[test]
+fn a_roster_file_given_after_grading_names_its_lines_with_the_numbers_masked() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = sheets(&dir.path().join("scans"), 0..3);
+    let out = dir.path().join("out");
+    // Student numbers of any ten digits: one a spreadsheet cut short gets its zero back.
+    let mut def = definition();
+    def.id_scheme = IdSchemeChoice::Digits(10);
+    let mut p = grade(&def, &[scans], &out, 2);
+    let events_before = p.store().unwrap().event_count();
+    let file = |csv: String| RosterFile::from_csv(csv.as_bytes()).unwrap();
+    // The column titles are line 1; sheet 1's student is on lines 3 and 4.
+    let twice = format!(
+        "student_id,name\n{},Student 0\n{},Student 1\n{},Student 1\n",
+        student(0),
+        student(1),
+        student(1)
+    );
+    let e = p
+        .set_roster_file(file(twice), &options(&out, 1), &|_| {})
+        .unwrap_err()
+        .to_string();
+    let masked = format!("•••••••{}", &student(1)[7..]);
+    assert!(
+        e.contains(&format!(
+            "student number {masked} appears 2 times (lines 3 and 4)"
+        )) && e.ends_with("then add the roster again"),
+        "{e}"
+    );
+    assert!(!e.contains(&student(1)), "{e}");
+    assert!(p.session.definition.roster.is_none());
+    assert_eq!(p.store().unwrap().event_count(), events_before);
+    // The number on line 3 lost its leading zero: the roster is set with the zero restored,
+    // and what it is warned for names that line, the number masked.
+    let lost = format!(
+        "student_id,name\n{},Student 0\n900000017,Student 9\n{},Student 1\n{},Student 2\n",
+        student(0),
+        student(1),
+        student(2)
+    );
+    let r = p
+        .set_roster_file(file(lost), &options(&out, 1), &|_| {})
+        .unwrap();
+    assert_eq!((r.students, r.matched, r.absent), (4, 3, 1));
+    assert!(
+        r.warnings.iter().any(
+            |w| w.starts_with("roster line 3: leading zeros restored (••••••017 → •••••••017)")
+        ),
+        "{:?}",
+        r.warnings
+    );
+    for w in &r.warnings {
+        assert!(
+            w.starts_with("roster line 3: ") && !w.contains("900000017"),
+            "{w}"
+        );
+    }
+    let roster = p.session.definition.roster.as_ref().unwrap();
+    assert_eq!(roster[1].id, "0900000017");
+    assert_eq!(events(&p, "RosterReplaced").len(), 1);
 }

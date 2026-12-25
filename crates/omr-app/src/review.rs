@@ -648,7 +648,10 @@ fn worst(ex: &[Exception]) -> Option<&Exception> {
 pub fn remedy(code: &str) -> Option<&'static str> {
     Some(match code {
         "CAP-001" => crate::ingest::REMEDY_FILE,
-        "CAP-002" => "rescan the sheet at 200–300 dpi and add the new scan",
+        "CAP-002" => {
+            "rescan the sheet at 200 to 300 dpi in greyscale, or 600 dpi in black and white, and \
+             add the new scan"
+        }
         "CAP-004" => "scan the sheets again with JBIG2/MRC (\"compact PDF\") compression off",
         "REG-001" => {
             "check that the page is this exam's answer sheet; rescan it flat and upright, or \
@@ -1230,5 +1233,13 @@ mod tests {
             k1,
             group_key("MRK-001", None, "q3", Some(&Decision::Option(1)), 4)
         );
+    }
+
+    #[test]
+    fn the_low_resolution_remedy_gives_the_scanner_settings() {
+        // the settings the desktop's New-exam card gives where the scans are chosen
+        let r = remedy("CAP-002").expect("a remedy");
+        assert!(r.contains("200 to 300 dpi in greyscale"), "{r}");
+        assert!(r.contains("600 dpi in black and white"), "{r}");
     }
 }

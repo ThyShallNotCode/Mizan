@@ -9,7 +9,7 @@ use omr_app::ExamProject;
 use shell_slint::app_backend::{AppBackend, Spawn};
 use shell_slint::backend::{Backend, ExamId};
 use shell_slint::bind::Shell;
-use shell_slint::host::{Host, Pick, PickRequest, Prefs};
+use shell_slint::host::{DemoStart, Host, Pick, PickRequest, Prefs};
 use shell_slint::ui::{AppWindow, Theme};
 use slint::ComponentHandle;
 use std::cell::{Cell, RefCell};
@@ -39,8 +39,10 @@ pub fn harness_in(app: AppBackend) -> Harness {
 }
 
 /// A harness for any workspace, even one without an exam (`exam` is then a name that matches
-/// none).
+/// none). The exams the window grades keep their keys in the process's own key folder
+/// ([`synth::private_key_dir`]).
 pub fn harness_for(app: AppBackend, exam: ExamId) -> Harness {
+    synth::private_key_dir();
     i_slint_backend_testing::init_no_event_loop();
     let ui = AppWindow::new().expect("window");
     ui.global::<Theme>().set_reduce_motion(true);
@@ -126,6 +128,7 @@ pub fn settle_card(h: &Harness, held: &Held) {
 
 /// Grades the synthetic exam's scans into `project` (as `omr grade` does), and closes it.
 pub fn grade(def: &omr_app::ExamDefinition, scans: &Path, project: &Path) {
+    synth::private_key_dir();
     let opts = omr_app::GradeOptions {
         threads: 2,
         project_dir: Some(project.to_path_buf()),
@@ -147,8 +150,9 @@ type Answer = Option<Vec<PathBuf>>;
 type Done = Box<dyn FnOnce(Answer)>;
 
 /// What the desktop binary supplies from the operating system, faked: every file dialog asked
-/// for is recorded and answered from a queue (nothing picked once it is empty), and every folder
-/// shown in the file manager and every save of the preferences is recorded.
+/// for is recorded and answered from a queue (nothing picked once it is empty), every folder
+/// shown in the file manager and every save of the preferences is recorded (saves fail while
+/// [`FakeHost::fails`] is set), and every start of the demo is counted.
 #[derive(Default)]
 pub struct FakeHost {
     /// The dialogs asked for, in order.
@@ -159,8 +163,12 @@ pub struct FakeHost {
     held: RefCell<Option<Done>>,
     /// The folders shown in the file manager.
     pub revealed: RefCell<Vec<PathBuf>>,
-    /// The preferences as each save gave them.
+    /// The preferences as each save gave them (a save that failed too).
     pub saved: RefCell<Vec<Prefs>>,
+    /// While set, every save fails with this reason.
+    pub fails: RefCell<Option<String>>,
+    /// How often the demo was started.
+    pub demos: Cell<u32>,
 }
 
 impl FakeHost {
@@ -186,11 +194,20 @@ impl FakeHost {
             Ok(())
         });
         let me = self.clone();
-        let save = Rc::new(move |p: &Prefs| me.saved.borrow_mut().push(p.clone()));
+        let save = Rc::new(move |p: &Prefs| {
+            me.saved.borrow_mut().push(p.clone());
+            me.fails.borrow().clone().map_or(Ok(()), Err)
+        });
+        let me = self.clone();
+        let demo = Rc::new(move || {
+            me.demos.set(me.demos.get() + 1);
+            Ok(DemoStart::Opened)
+        });
         Host {
             pick: Some(pick),
             reveal: Some(reveal),
             save_prefs: Some(save),
+            demo: Some(demo),
             prefs,
         }
     }

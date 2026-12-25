@@ -5,10 +5,12 @@
 
 import {
     Theme, Tone, Severity, Card, PrimaryButton, SecondaryButton, GhostButton, StatusPill, Tag,
-    StatTile, SeverityGlyph, TableRow, TableHeaderCell, Chip,
+    StatTile, SeverityGlyph, TableRow, TableHeaderCell, Chip, FloatingSurface,
 } from "../theme.slint";
-import { RemarkVM, RmRow, CmpDiff, CmpLine } from "../state.slint";
-import { Centered, SectionLabel, KVLine, PathField, Segment, SegmentGroup } from "../widgets.slint";
+import { App, RemarkVM, RmRow, CmpDiff, CmpLine } from "../state.slint";
+import {
+    Centered, SectionLabel, KVLine, PathField, Segment, SegmentGroup, ScrollFade,
+} from "../widgets.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 
 // The classification banner of the parallel run (DESIGN §9.6: "Restricted", warning-soft, lock
@@ -126,6 +128,7 @@ export component RemarkRefusal inherits Rectangle {
                     root.suggested-focused = self.has-focus;
                 }
                 text: "Use the suggested points";
+                enabled: !App.busy;
                 accessible-description: "Gives the suggested points as your decision and reads again; every Remark total is still checked";
                 clicked => {
                     root.use-suggested();
@@ -139,6 +142,7 @@ export component RemarkRefusal inherits Rectangle {
                     root.points-focused = self.has-focus;
                 }
                 text: "Use this exam's points";
+                enabled: !App.busy;
                 accessible-description: "Compares with the points this exam is graded with, checked against every Remark total";
                 clicked => {
                     root.use-exam-points();
@@ -148,43 +152,64 @@ export component RemarkRefusal inherits Rectangle {
     }
 }
 
-// The workbook and points fields of an import (the Setup bar and the New-exam panel).
-export component RemarkFields inherits HorizontalLayout {
+// The workbook and points fields of an import (the Setup bar and the New-exam panel), and why
+// the workbooks could not be read, whole, under them (`error-line: false`: the Setup bar says
+// it under its whole row).
+export component RemarkFields inherits VerticalLayout {
+    in property <bool> error-line: true;
     out property <bool> has-focus: books.has-focus || points.has-focus || read.has-focus;
-    spacing: Theme.space-md;
+    spacing: Theme.space-xs;
     forward-focus: books;
     init => {
+        RemarkVM.read-error = "";
         books.focus();
     }
-    books := PathField {
-        horizontal-stretch: 3;
-        label: "Remark workbooks";
-        placeholder: "Remark's graded Excel exports (.xlsx; their .rmx and .aky files are never opened); separate several with ;";
-        text <=> RemarkVM.path;
-        target: "remark-books";
-        accepted(v) => {
-            if (v != "") {
-                RemarkVM.read(RemarkVM.path, RemarkVM.points-path);
+    HorizontalLayout {
+        spacing: Theme.space-md;
+        books := PathField {
+            horizontal-stretch: 3;
+            label: "Remark workbooks";
+            placeholder: "Remark's graded Excel exports (.xlsx; their .rmx and .aky files are never opened); separate several with ;";
+            text <=> RemarkVM.path;
+            target: "remark-books";
+            invalid: RemarkVM.read-error != "";
+            description: RemarkVM.read-error;
+            edited => {
+                RemarkVM.read-error = "";
+            }
+            accepted(v) => {
+                if (v != "" && !App.busy) {
+                    RemarkVM.read(RemarkVM.path, RemarkVM.points-path);
+                }
+            }
+        }
+        points := PathField {
+            horizontal-stretch: 1;
+            label: "Points file (optional)";
+            placeholder: "points.csv (optional)";
+            text <=> RemarkVM.points-path;
+            target: "remark-points";
+            edited => {
+                RemarkVM.read-error = "";
+            }
+        }
+        Centered {
+            read := PrimaryButton {
+                text: "Read export";
+                key-hint: "Enter";
+                enabled: RemarkVM.path != "" && !App.busy;
+                accessible-description: "Reads the workbooks and shows the import for your review; nothing changes until you apply it";
+                clicked => {
+                    RemarkVM.read(RemarkVM.path, RemarkVM.points-path);
+                }
             }
         }
     }
-    points := PathField {
-        horizontal-stretch: 1;
-        label: "Points file (optional)";
-        placeholder: "points.csv (optional)";
-        text <=> RemarkVM.points-path;
-        target: "remark-points";
-    }
-    Centered {
-        read := PrimaryButton {
-            text: "Read export";
-            key-hint: "Enter";
-            enabled: RemarkVM.path != "";
-            accessible-description: "Reads the workbooks and shows the import for your review; nothing changes until you apply it";
-            clicked => {
-                RemarkVM.read(RemarkVM.path, RemarkVM.points-path);
-            }
-        }
+    if root.error-line && RemarkVM.read-error != "": Text {
+        text: RemarkVM.read-error;
+        font-size: Theme.text-xs;
+        color: Theme.error;
+        wrap: word-wrap;
     }
 }
 
@@ -287,7 +312,7 @@ export component RemarkImportCard inherits Card {
                     font-family: Theme.font-mono;
                     font-size: Theme.text-2xs;
                     color: Theme.ink-2;
-                    overflow: elide;
+                    wrap: word-wrap;
                     accessible-role: AccessibleRole.text;
                 }
             }
@@ -324,6 +349,7 @@ export component RemarkImportCard inherits Card {
                 label: f.label;
                 value: f.value;
                 tone: f.tone;
+                wrap-value: true;
             }
             if !root.compact: VerticalLayout {
                 spacing: 2px;
@@ -381,9 +407,14 @@ export component RemarkImportCard inherits Card {
         }
         ListView {
             vertical-stretch: 1;
-            for r[i] in RemarkVM.rows: RemarkRowView {
-                data: r;
-                index: i;
+            // the last row is 16 px taller: the table's end space
+            for r[i] in RemarkVM.rows: Rectangle {
+                height: rm-row.height + (i == RemarkVM.rows.length - 1 ? Theme.space-lg : 0px);
+                rm-row := RemarkRowView {
+                    y: 0;
+                    data: r;
+                    index: i;
+                }
             }
         }
     }
@@ -396,77 +427,93 @@ export component RemarkSideCard inherits Card {
     subtitle: RemarkVM.context == 2 && RemarkVM.objectives.length > 0
         ? "Objectives listed for review: a graded exam's CLO mapping cannot be replaced here yet (create the exam from this import with New exam). Key sheets graded as students are excluded"
         : "Objectives become CLOs with weight-1 mappings, imported, needs review; key sheets graded as students are excluded";
-    ScrollView {
+    // The list's last 16 px fade into the card, so an entry cut off where the card's height runs
+    // out never shows as a stray strip; the padding lets the last entry scroll clear of the fade,
+    // and the entries keep out of the scroll bar's lane. The size constraints sit on the wrapper
+    // and the list fills it.
+    Rectangle {
         vertical-stretch: 1;
         min-height: 48px;
         preferred-height: 48px;
-        content-width: self.visible-width;
-        VerticalLayout {
-            spacing: Theme.space-sm;
-            alignment: start;
-            if RemarkVM.objectives.length == 0: Text {
-                text: "No learning objectives in the export";
-                font-size: Theme.text-xs;
-                color: Theme.ink-2;
-            }
-            for o in RemarkVM.objectives: Rectangle {
-                accessible-role: AccessibleRole.list-item;
-                accessible-label: "Learning objective " + o.label + ": " + o.detail + ", imported, needs review";
-                height: co.preferred-height;
-                co := VerticalLayout {
-                    spacing: 2px;
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        alignment: start;
-                        Centered {
-                            Tag {
-                                text: o.code;
-                                tone: Tone.accent;
-                            }
-                        }
-                        Text {
-                            text: o.label + " · imported, needs review";
-                            font-size: Theme.text-xs;
-                            color: Theme.accent-ink;
-                            vertical-alignment: center;
-                            accessible-role: none;
-                        }
-                    }
-                    Text {
-                        text: o.detail;
-                        font-size: Theme.text-2xs;
-                        color: Theme.ink-2;
-                        wrap: word-wrap;
-                        accessible-role: none;
-                    }
+        side-list := ScrollView {
+            width: 100%;
+            height: 100%;
+            content-width: self.visible-width;
+            VerticalLayout {
+                spacing: Theme.space-sm;
+                padding-right: Theme.scroll-lane;
+                padding-bottom: Theme.space-lg;
+                alignment: start;
+                if RemarkVM.objectives.length == 0: Text {
+                    text: "No learning objectives in the export";
+                    font-size: Theme.text-xs;
+                    color: Theme.ink-2;
                 }
-            }
-            for k in RemarkVM.key-sheets: Rectangle {
-                accessible-role: AccessibleRole.list-item;
-                accessible-label: "Key sheet excluded: " + k.title + ", " + k.detail;
-                height: ck.preferred-height;
-                ck := VerticalLayout {
-                    spacing: 2px;
-                    HorizontalLayout {
-                        spacing: Theme.space-sm;
-                        alignment: start;
-                        Centered {
-                            StatusPill {
-                                text: "key sheet · excluded";
-                                tone: Tone.warning;
+                for o in RemarkVM.objectives: Rectangle {
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: "Learning objective " + o.label + ": " + o.detail + ", imported, needs review";
+                    height: co.preferred-height;
+                    co := VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: start;
+                            Centered {
+                                Tag {
+                                    text: o.code;
+                                    tone: Tone.accent;
+                                }
+                            }
+                            Text {
+                                text: o.label + " · imported, needs review";
+                                font-size: Theme.text-xs;
+                                color: Theme.accent-ink;
+                                vertical-alignment: center;
                                 accessible-role: none;
                             }
                         }
+                        Text {
+                            text: o.detail;
+                            font-size: Theme.text-2xs;
+                            color: Theme.ink-2;
+                            wrap: word-wrap;
+                            accessible-role: none;
+                        }
                     }
-                    Text {
-                        text: k.title + " · " + k.detail;
-                        font-size: Theme.text-2xs;
-                        color: Theme.ink-2;
-                        wrap: word-wrap;
-                        accessible-role: none;
+                }
+                for k in RemarkVM.key-sheets: Rectangle {
+                    accessible-role: AccessibleRole.list-item;
+                    accessible-label: "Key sheet excluded: " + k.title + ", " + k.detail;
+                    height: ck.preferred-height;
+                    ck := VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            alignment: start;
+                            Centered {
+                                StatusPill {
+                                    text: "key sheet · excluded";
+                                    tone: Tone.warning;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+                        Text {
+                            text: k.title + " · " + k.detail;
+                            font-size: Theme.text-2xs;
+                            color: Theme.ink-2;
+                            wrap: word-wrap;
+                            accessible-role: none;
+                        }
                     }
                 }
             }
+        }
+        ScrollFade {
+            x: 0;
+            y: parent.height - self.height;
+            width: side-list.visible-width - Theme.scroll-lane;
+            surface: Theme.surface;
         }
     }
 }
@@ -540,7 +587,7 @@ component CmpDiffRow inherits Rectangle {
     }
     HorizontalLayout {
         padding-left: Theme.space-md;
-        padding-right: Theme.space-md;
+        padding-right: Theme.scroll-lane;
         spacing: Theme.space-md;
         Text {
             width: 40px;
@@ -632,10 +679,13 @@ component CmpDiffRow inherits Rectangle {
                     accessible-role: none;
                 }
             }
-            Text {
+            detail := Text {
                 text: root.data.booklet + " · " + root.data.student + (root.data.findings != "" ? " · " + root.data.findings : "");
                 font-size: Theme.text-2xs;
                 color: Theme.ink-2;
+                // two lines fit the 60 px row under the 22 px pill; a third is elided
+                wrap: word-wrap;
+                max-lines: 2;
                 overflow: elide;
                 accessible-role: none;
             }
@@ -700,6 +750,16 @@ component CmpLines inherits VerticalLayout {
     }
 }
 
+// Writes the parallel run's Restricted report into the folder typed beside it or above it.
+component SaveReportButton inherits PrimaryButton {
+    text: "Save report";
+    enabled: RemarkVM.save-path != "";
+    accessible-description: "Writes the Restricted parallel-run report into the folder (rerun on the exam as it stands)";
+    clicked => {
+        RemarkVM.save(RemarkVM.save-path);
+    }
+}
+
 // The parallel run (§23.7) in place of the results: every difference with its crop, the
 // identity differences, the totals that are not Remark's, the key sheets Remark graded as
 // students, and the Restricted report.
@@ -710,10 +770,14 @@ export component ParallelRunView inherits VerticalLayout {
     padding: Theme.space-xl;
     padding-top: Theme.space-lg;
     spacing: Theme.space-md;
+    // the Compare bar that opened the run went, and the focus with it: Back to results takes it
+    init => {
+        back.focus();
+    }
     RestrictedBanner {
         text: RemarkVM.banner;
         Centered {
-            GhostButton {
+            back := GhostButton {
                 text: "Back to results";
                 accessible-description: "Closes the parallel run; it is not saved until you save the report";
                 clicked => {
@@ -737,14 +801,18 @@ export component ParallelRunView inherits VerticalLayout {
     if RemarkVM.cmp-refused: Rectangle {
         vertical-stretch: 1;
     }
+    // the tiles share the row alike, whatever their captions ask for: a long caption wraps
     if !RemarkVM.cmp-refused: HorizontalLayout {
         spacing: Theme.space-md;
         for t in RemarkVM.cmp-tiles: StatTile {
             horizontal-stretch: 1;
+            min-width: 0px;
+            preferred-width: 0px;
             label: t.label;
             value: t.value;
             caption: t.caption;
             caption-tone: t.tone;
+            wrap-caption: true;
         }
     }
     if !RemarkVM.cmp-refused: HorizontalLayout {
@@ -824,11 +892,30 @@ export component ParallelRunView inherits VerticalLayout {
                 }
                 if RemarkVM.diffs.length > 0: ListView {
                     vertical-stretch: 1;
-                    for d[i] in RemarkVM.diffs: CmpDiffRow {
-                        data: d;
-                        crop: RemarkVM.diff-crops[i];
-                        index: i;
-                        crop-w: root.crop-w;
+                    // PageUp, PageDown, Home and End that no control took
+                    // (`App.scroll-tick`): the differences scroll 0.9 of the list's height up or
+                    // down, or to the first or the last, its end space under it
+                    property <int> scroll-tick: App.scroll-tick;
+                    changed scroll-tick => {
+                        let page = 0.9 * self.visible-height;
+                        if (App.scroll-dir == -2 || (App.scroll-dir == -1 && self.content-y + page >= 0px)) {
+                            self.ensure-row-visible(0, ScrollBehavior.instant);
+                        } else if (App.scroll-dir == 2 || (App.scroll-dir == 1 && self.content-y - page <= self.visible-height - self.content-height)) {
+                            self.ensure-row-visible(RemarkVM.diffs.length - 1, ScrollBehavior.instant);
+                        } else {
+                            self.content-y -= App.scroll-dir * page;
+                        }
+                    }
+                    // the last row is 16 px taller: the table's end space
+                    for d[i] in RemarkVM.diffs: Rectangle {
+                        height: diff-row.height + (i == RemarkVM.diffs.length - 1 ? Theme.space-lg : 0px);
+                        diff-row := CmpDiffRow {
+                            y: 0;
+                            data: d;
+                            crop: RemarkVM.diff-crops[i];
+                            index: i;
+                            crop-w: root.crop-w;
+                        }
                     }
                 }
             }
@@ -838,8 +925,8 @@ export component ParallelRunView inherits VerticalLayout {
             spacing: Theme.space-lg;
             Card {
                 vertical-stretch: 1;
-                title: "Identity, totals and key sheets";
-                subtitle: RemarkVM.identity.length == 0 && RemarkVM.totals.length == 0 && RemarkVM.cmp-key-sheets.length == 0 ? "Every booklet paired by its student number; every total of this exam equals Remark's" : "Pairings to check, this exam's totals not (yet) Remark's, and the key sheets Remark graded as students (student numbers masked)";
+                title: "Identity, totals and workbooks";
+                subtitle: RemarkVM.identity.length == 0 && RemarkVM.totals.length == 0 && RemarkVM.cmp-key-sheets.length == 0 ? "Every booklet paired by its student number; every total of this exam equals Remark's" : "Pairings to check, totals not (yet) Remark's, key sheets Remark graded as students, and the workbooks read (student numbers masked)";
                 // The list ends wherever the card's height runs out, often mid-entry: its last
                 // 16px fade into the card, so a cut-off line never shows as a stray strip and a
                 // partly hidden one reads as more below; the padding lets the last entry scroll
@@ -849,16 +936,25 @@ export component ParallelRunView inherits VerticalLayout {
                     vertical-stretch: 1;
                     min-height: 48px;
                     preferred-height: 48px;
+                    // with no difference listed, PageUp, PageDown, Home and End that no control
+                    // took (`App.scroll-tick`) scroll this list: 0.9 of its height up or down, or
+                    // to its top or its end
+                    property <int> scroll-tick: App.scroll-tick;
+                    changed scroll-tick => {
+                        if (RemarkVM.diffs.length == 0) {
+                            let end = min(0px, id-list.visible-height - id-list.content-height);
+                            id-list.content-y = App.scroll-dir == -2 ? 0px : App.scroll-dir == 2 ? end : max(end, min(0px, id-list.content-y - App.scroll-dir * 0.9 * id-list.visible-height));
+                        }
+                    }
                     id-list := ScrollView {
-                        // the scroll bar's lane at the list's right edge: the entries keep out of
-                        // it, so no cut-off line shows there, beside the fade
-                        property <length> bar-lane: 14px;
                         width: 100%;
                         height: 100%;
                         content-width: self.visible-width;
                         VerticalLayout {
                             spacing: Theme.space-md;
-                            padding-right: id-list.bar-lane;
+                            // the entries keep out of the scroll bar's lane, so no cut-off line
+                            // shows there, beside the fade
+                            padding-right: Theme.scroll-lane;
                             padding-bottom: Theme.space-lg;
                             alignment: start;
                             if RemarkVM.identity.length > 0: SectionLabel {
@@ -882,30 +978,36 @@ export component ParallelRunView inherits VerticalLayout {
                                 lines: RemarkVM.cmp-key-sheets;
                                 prefix: "Key sheets: ";
                             }
+                            // here, not in the card below: however many there are, they scroll
+                            if RemarkVM.cmp-workbooks.length > 0: VerticalLayout {
+                                spacing: Theme.space-md;
+                                SectionLabel {
+                                    text: "WORKBOOKS";
+                                }
+                                CmpLines {
+                                    lines: RemarkVM.cmp-workbooks;
+                                    prefix: "Workbook: ";
+                                }
+                            }
                         }
                     }
                     // the fade stops short of the scroll bar's lane, so its arrows stay visible
-                    Rectangle {
+                    ScrollFade {
                         x: 0;
-                        y: parent.height - Theme.space-lg;
-                        width: id-list.visible-width - id-list.bar-lane;
-                        height: Theme.space-lg;
-                        background: @linear-gradient(180deg, Theme.surface.with-alpha(0) 0%, Theme.surface 75%, Theme.surface 100%);
+                        y: parent.height - self.height;
+                        width: id-list.visible-width - Theme.scroll-lane;
+                        surface: Theme.surface;
                     }
                 }
             }
             Card {
-                title: "Workbooks and report";
+                title: "Report";
                 // owner-only and sync folders refused where the core does both (Unix); elsewhere
                 // the files take the folder's permissions and only some sync folders are known
                 subtitle: "Restricted report: HTML, CSV and JSON with this banner, a signed manifest, " + (RemarkVM.owner-only-files ? "owner-only files (no sync folder)" : "files that take the folder's permissions (keep them out of sync folders)") + ", an audited export";
                 vertical-stretch: 0;
                 VerticalLayout {
                     spacing: Theme.space-sm;
-                    CmpLines {
-                        lines: RemarkVM.cmp-workbooks;
-                        prefix: "Workbook: ";
-                    }
                     HorizontalLayout {
                         spacing: Theme.space-sm;
                         PathField {
@@ -916,16 +1018,15 @@ export component ParallelRunView inherits VerticalLayout {
                             target: "parallel-dir";
                             folder: true;
                         }
-                        Centered {
-                            PrimaryButton {
-                                text: "Save report";
-                                enabled: RemarkVM.save-path != "";
-                                accessible-description: "Writes the Restricted parallel-run report into the folder (rerun on the exam as it stands)";
-                                clicked => {
-                                    RemarkVM.save(RemarkVM.save-path);
-                                }
-                            }
+                        if !root.narrow: Centered {
+                            SaveReportButton { }
                         }
+                    }
+                    // narrow, the button takes a row of its own: the folder's field keeps room
+                    // for its placeholder
+                    if root.narrow: HorizontalLayout {
+                        alignment: end;
+                        SaveReportButton { }
                     }
                 }
             }
@@ -933,16 +1034,11 @@ export component ParallelRunView inherits VerticalLayout {
     }
 }
 
-// The bar that starts the parallel run (floating over Results, as the Exports bar does).
-export component CompareBar inherits Rectangle {
-    background: Theme.surface-raised;
-    border-radius: Theme.radius-lg;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-blur: Theme.shadow-2-blur;
-    drop-shadow-offset-y: Theme.shadow-2-offset;
-    drop-shadow-color: Theme.shadow-2-color;
+// The bar that starts the parallel run (floating over Results, as the Exports bar does). It stays
+// open until the comparison runs: why it could not is said whole under its buttons.
+export component CompareBar inherits FloatingSurface {
     init => {
+        RemarkVM.cmp-error = "";
         field.focus();
     }
     property <bool> focus-inside: field.has-focus || compare.has-focus || cancel.has-focus;
@@ -961,6 +1057,7 @@ export component CompareBar inherits Rectangle {
     FocusScope {
         // the fields inside keep focus when the bar's background is clicked
         focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 RemarkVM.cmp-bar = false;
@@ -986,11 +1083,16 @@ export component CompareBar inherits Rectangle {
                 field := PathField {
                     horizontal-stretch: 1;
                     label: "Remark workbooks to compare";
-                    placeholder: "Remark's graded Excel exports of these sheets (.xlsx), and optionally a .csv of handwritten student numbers (columns file, page, student_id); separate several with ;";
+                    placeholder: "Remark's graded Excel exports (.xlsx)";
                     text <=> RemarkVM.cmp-path;
                     target: "compare-books";
+                    invalid: RemarkVM.cmp-error != "";
+                    description: RemarkVM.cmp-error;
+                    edited => {
+                        RemarkVM.cmp-error = "";
+                    }
                     accepted(v) => {
-                        if (v != "") {
+                        if (v != "" && !App.busy) {
                             RemarkVM.compare(v);
                         }
                     }
@@ -999,7 +1101,7 @@ export component CompareBar inherits Rectangle {
                     compare := PrimaryButton {
                         text: "Compare";
                         key-hint: "Enter";
-                        enabled: RemarkVM.cmp-path != "";
+                        enabled: RemarkVM.cmp-path != "" && !App.busy;
                         accessible-description: "Compares this exam with Remark's graded workbooks of the same sheets; nothing is written";
                         clicked => {
                             RemarkVM.compare(RemarkVM.cmp-path);
@@ -1014,6 +1116,19 @@ export component CompareBar inherits Rectangle {
                         }
                     }
                 }
+            }
+            if RemarkVM.cmp-error != "": Text {
+                text: RemarkVM.cmp-error;
+                font-size: Theme.text-xs;
+                color: Theme.error;
+                wrap: word-wrap;
+            }
+            // what else the field takes, on a line of its own (a placeholder this long is cut off)
+            Text {
+                text: "You can add a .csv of handwritten student numbers (columns: file, page, student_id). Separate several files with ;";
+                font-size: Theme.text-xs;
+                color: Theme.ink-2;
+                wrap: word-wrap;
             }
             Text {
                 text: "Restricted: student numbers and answers; head-to-head figures stay inside the university and leave it only after the licence review";

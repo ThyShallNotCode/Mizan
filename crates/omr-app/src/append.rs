@@ -36,7 +36,8 @@ pub struct AppendReport {
     pub conflicts: usize,
 }
 
-/// What a roster given to a graded exam did ([`crate::ExamProject::set_roster`]).
+/// What a roster given to a graded exam did ([`crate::ExamProject::set_roster`],
+/// [`crate::ExamProject::set_roster_file`]).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct RosterReport {
     /// Students on the roster.
@@ -60,7 +61,10 @@ pub struct RosterReport {
 pub type SourceRead = Result<SourceFile, (PathBuf, String)>;
 
 /// The originals of an exam, read back from the project store (verified), as the sources of
-/// a re-run. Unreadable inputs, which have no stored original, come back as the same refusal.
+/// a re-run, in the exam's order. Unreadable inputs, which have no stored original, come back as
+/// the same refusal, under the stored name and said as a file that cannot be read is said now
+/// ([`source_name`]); by their place and that name the re-run gives their pages the IDs they were
+/// stored with ([`crate::pipeline::grade_into`]).
 pub fn stored_sources(session: &Session, store: &StoreWriter) -> Result<Vec<SourceRead>, AppError> {
     let by_sha: BTreeMap<&str, &str> = session
         .sources
@@ -78,23 +82,61 @@ pub fn stored_sources(session: &Session, store: &StoreWriter) -> Result<Vec<Sour
                 out.push(Ok(f));
             }
             None => {
-                // `name (unreadable: why)`.
-                let (name, why) = s
-                    .name
-                    .split_once(" (unreadable: ")
-                    .map_or((s.name.as_str(), "file could not be read"), |(n, w)| {
-                        (n, w.trim_end_matches(')'))
-                    });
-                out.push(Err((PathBuf::from(name), why.to_string())));
+                let (name, why) = source_name(&s.name);
+                let why = why.unwrap_or_else(|| "file could not be read".into());
+                out.push(Err((PathBuf::from(name), why)));
             }
         }
     }
     Ok(out)
 }
 
+/// The name of an exam's source file as the exam keeps it, read back: the file's name and, for a
+/// file that could not be read (`name (unreadable: why)`), why, said as it is said now
+/// ([`reason_now`]). Only the bracket that closes `(unreadable: …)` is taken off: a reason keeps
+/// its own.
+pub(crate) fn source_name(kept: &str) -> (&str, Option<String>) {
+    match kept.split_once(" (unreadable: ") {
+        Some((name, why)) => (name, Some(reason_now(why.strip_suffix(')').unwrap_or(why)))),
+        None => (kept, None),
+    }
+}
+
+/// The name of an exam's source file as the exam keeps it, shown: as kept, with why a file could
+/// not be read said as it is said now ([`source_name`]).
+pub(crate) fn shown_source_name(kept: &str) -> String {
+    match source_name(kept) {
+        (name, Some(why)) => format!("{name} (unreadable: {why})"),
+        (name, None) => name.to_string(),
+    }
+}
+
+/// Why a file could not be read, as an exam keeps it, said as it is said now. An earlier version
+/// kept a file error in the system's words with the error's number ("Access is denied. (os
+/// error 5)"; once it graded the exam again, with the number's closing bracket cut): that is
+/// said as [`crate::export::io_words`] says the error, when this system says that number in
+/// those words, else in those words without the number and the full stop (an exam graded on
+/// another system, or in another language). Any other reason is said as kept.
+fn reason_now(why: &str) -> String {
+    let Some((words, number)) = why.rsplit_once(" (os error ") else {
+        return why.to_string();
+    };
+    let number = number.strip_suffix(')').unwrap_or(number);
+    let Ok(code) = number.parse::<i32>() else {
+        return why.to_string();
+    };
+    let e = std::io::Error::from_raw_os_error(code);
+    if e.to_string() == format!("{words} (os error {code})") {
+        crate::export::io_words(&e)
+    } else {
+        words.trim_end_matches('.').to_string()
+    }
+}
+
 /// The key of the re-run: a supplied (or corrected) key stays in force with its version; an
-/// inferred key is inferred again over every booklet, as a new version when it changed.
-pub(crate) fn carry_key(prior: &Session, key: &mut Option<EffectiveKey>) {
+/// inferred key is inferred again over every booklet, as a new version when it changed (`next` at
+/// least, the number after those the store holds).
+pub(crate) fn carry_key(prior: &Session, key: &mut Option<EffectiveKey>, next: u32) {
     match (&prior.key, key.as_mut()) {
         (Some(old), _) if !old.inferred => *key = Some(old.clone()),
         (Some(old), Some(new)) if new.inferred => {
@@ -104,7 +146,7 @@ pub(crate) fn carry_key(prior: &Session, key: &mut Option<EffectiveKey>) {
             {
                 old.version
             } else {
-                old.version + 1
+                next.max(old.version + 1)
             };
         }
         _ => {}

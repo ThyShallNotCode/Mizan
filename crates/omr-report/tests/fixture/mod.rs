@@ -161,6 +161,7 @@ pub fn students() -> BTreeMap<StudentKey, StudentInfo> {
             StudentInfo {
                 sis_id: None,
                 name: Some(name.into()),
+                name_ar: None,
                 section: Some(sec.into()),
             },
         )
@@ -307,6 +308,59 @@ pub fn fixture() -> Fixture {
         framework: OutcomeFramework::abet_eac_2026(),
         policy,
     }
+}
+
+/// The item analysis of a second hand-made quiz whose two versions print their own items
+/// (labelled `A-Q1` … `B-Q3`, as omr-app labels them), five students each: two item sets, one
+/// per version.
+pub fn two_versions() -> AnalyticsReport {
+    let items: Vec<MasterItem> = ["A", "B"]
+        .iter()
+        .flat_map(|v| (1..=3).map(move |q| MasterItem::sba(format!("{v}-Q{q}"), 4, pts(1, 1))))
+        .collect();
+    let maps = vec![vec![0, 1, 2, 3]; 3];
+    let fm = FormMap {
+        items,
+        forms: vec![
+            Form::permuted(FormCode(1), &[0, 1, 2], &maps),
+            Form::permuted(FormCode(2), &[3, 4, 5], &maps),
+        ],
+        per_form_normalization: false,
+    };
+    // Every key is A; a student answers a question right (A) or wrong (B).
+    let key = KeyVersion::new((0..6).map(|_| KeyEntry::single(0, 4)).collect());
+    let right = |r: [bool; 3]| {
+        r.iter()
+            .map(|&ok| Single(if ok { 0 } else { 1 }))
+            .collect::<Vec<_>>()
+    };
+    let patterns = [
+        [true, true, true],
+        [true, true, false],
+        [true, false, true],
+        [true, false, false],
+        [false, false, false],
+    ];
+    let booklets = (0..10u32)
+        .map(|k| {
+            let form = FormCode(1 + (k / 5) as u16);
+            let id = format!("2200001{k:02}");
+            BookletL1::present(k + 1, Some(&id), form, right(patterns[(k % 5) as usize]))
+        })
+        .collect();
+    let prep = prepare(&ResponseSnapshot { booklets }, &fm).unwrap();
+    let run = score_prepared(
+        &prep,
+        &fm,
+        &key,
+        &PolicyVersion::default(),
+        &Adjustments::default(),
+    )
+    .unwrap();
+    analyze(
+        &AnalysisData::from_run(&run, &prep.matrix),
+        &AnalyticsConfig::default(),
+    )
 }
 
 /// Reads one entry of a ZIP archive (central directory; stored or deflated).

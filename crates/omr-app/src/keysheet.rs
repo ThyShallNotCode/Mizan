@@ -208,22 +208,23 @@ fn sheet_of(
     {
         Some(format!(
             "{label} could not be registered as this exam's answer sheet, so its marks cannot be \
-             trusted; rescan the key sheet flat (a scanner at 200–300 dpi, or its 600-dpi PDF), \
-             or give the key as a file (omr key replace --key key.csv)"
+             trusted; rescan the key sheet flat (a scanner at 200 to 300 dpi in greyscale, or \
+             600 dpi in black and white), or give the key as a file (omr key replace --key key.csv)"
         ))
     } else if !markers.is_empty() && marker.is_none() {
+        // The marker is named by its digit, never as a run of digits: the run would be masked as
+        // a student number wherever this refusal is shown masked.
         let shown = markers
             .iter()
-            .map(|d| {
-                std::iter::repeat_n(char::from(b'0' + d), id_read.len().max(1)).collect::<String>()
-            })
+            .map(|d| char::from(b'0' + d).to_string())
             .collect::<Vec<_>>()
             .join(" or ");
         Some(format!(
-            "{label}: the student-number grid of a key sheet must be bubbled {shown}, but it reads \
-             {}; the sheet may have been registered one bubble row off, or it is not a key \
-             sheet. Not used as a key: bubble the marker on the key sheet and rescan it flat, or \
-             give the key as a file (omr key replace --key key.csv)",
+            "{label}: the student-number grid of a key sheet must be bubbled with one marker digit \
+             ({shown}) in every column, but it reads {}; the sheet may have been registered one \
+             bubble row off, or it is not a key sheet. Not used as a key: bubble the marker on \
+             the key sheet and rescan it flat, or give the key as a file \
+             (omr key replace --key key.csv)",
             if id_read.is_empty() {
                 "nothing"
             } else {
@@ -734,6 +735,8 @@ pub struct KeySheetInfo {
     pub version_text: String,
     /// Registration summary, e.g. `matched 684/687, rms 0.41 px`.
     pub registration: String,
+    /// The registration in words, for the window.
+    pub lined_up: String,
     /// Why it is not used, if so (R10).
     pub refusal: Option<String>,
 }
@@ -812,6 +815,25 @@ fn registration_text(r: &PageRead) -> String {
     }
 }
 
+/// How the page lined up with the sheet, in words, from the same registration as
+/// [`registration_text`]: on how many of the sheet's printed bubbles (`lined up on 684 of 687
+/// printed bubbles`), or of its corner marks; empty when that is not known, or when a sheet of
+/// the exam's own form did not line up.
+fn lined_up_text(r: &PageRead) -> String {
+    let g = &r.registration;
+    match g["engine"].as_str() {
+        Some("legacy") => format!(
+            "lined up on {} of {} printed bubbles",
+            g["matched"].as_i64().unwrap_or(0),
+            g["template_points"].as_i64().unwrap_or(0)
+        ),
+        Some("own") => g["tags"]
+            .as_i64()
+            .map_or_else(String::new, |n| format!("lined up on {n} corner marks")),
+        _ => String::new(),
+    }
+}
+
 fn sheet_info(s: &Session, k: &KeySheet) -> KeySheetInfo {
     let p = &s.pages[k.pages[0]];
     KeySheetInfo {
@@ -825,6 +847,7 @@ fn sheet_info(s: &Session, k: &KeySheet) -> KeySheetInfo {
         id_read: k.id_read.clone(),
         version_text: k.form_text.clone(),
         registration: p.read.as_ref().map(registration_text).unwrap_or_default(),
+        lined_up: p.read.as_ref().map(lined_up_text).unwrap_or_default(),
         refusal: k.refusal.clone(),
     }
 }
@@ -1174,6 +1197,16 @@ pub(crate) fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// A page label (`key-A.pdf page 1`, as [`page_label`] writes it) as HTML, its file name
+/// isolated: an Arabic name keeps its own direction, its extension last and the brackets and
+/// figures in it in place, and the page after it reads left to right.
+pub(crate) fn page_label_html(label: &str) -> String {
+    match label.rsplit_once(" page ") {
+        Some((file, page)) => format!("<bdi>{}</bdi> page {}", esc(file), esc(page)),
+        None => format!("<bdi>{}</bdi>", esc(label)),
+    }
+}
+
 pub(crate) fn crop_svg(c: &Crop) -> String {
     let png = crate::crops::png(c).unwrap_or_default();
     let data = data_encoding::BASE64.encode(&png);
@@ -1205,10 +1238,11 @@ pub(crate) fn crop_svg(c: &Crop) -> String {
 /// The key summary as a self-contained HTML page (crops embedded as PNG): per version, each
 /// question's read answer beside its rectified bubble-row crop, every row that waits for the
 /// instructor highlighted with what to do. `next` is the command line that confirms (shown in
-/// the page).
+/// the page); empty, the page names none. The page reads left to right, and the exam's title,
+/// the name of whoever confirmed and each key sheet's file name keep their own direction.
 pub fn summary_html(sum: &KeySheetSummary, next: &str) -> String {
     let mut h = String::new();
-    h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+    h.push_str("<!doctype html><html lang=\"en\" dir=\"ltr\"><head><meta charset=\"utf-8\">");
     h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
     h.push_str(&format!("<title>Key summary · {}</title>", esc(&sum.exam)));
     h.push_str(
@@ -1234,8 +1268,8 @@ pub fn summary_html(sum: &KeySheetSummary, next: &str) -> String {
          .wrap{overflow-x:auto}</style></head><body>",
     );
     h.push_str(&format!(
-        "<h1>Answer key from key sheets</h1><p class=\"mut\">{} · exam-confidential: share \
-         only with the exam's instructors</p>",
+        "<h1>Answer key from key sheets</h1><p class=\"mut\"><bdi>{}</bdi> · exam-confidential: \
+         share only with the exam's instructors</p>",
         esc(&sum.exam)
     ));
     let open: usize = sum.versions.iter().map(|v| v.open).sum();
@@ -1247,20 +1281,25 @@ pub fn summary_html(sum: &KeySheetSummary, next: &str) -> String {
     } else if !sum.pending {
         h.push_str("<div class=\"banner ok\"><b>Confirmed.</b> The key below is in force.</div>");
     } else {
+        // How to decide a row and the command that confirms, when there is a command to name.
+        let decide = match (open, next.is_empty()) {
+            (0, _) => String::new(),
+            (n, true) => format!(" {n} highlighted row(s) need your decision."),
+            (n, false) => format!(
+                " {n} highlighted row(s) need your decision (add <code>--answer \
+                 QUESTION=ANSWER</code>, e.g. <code>--answer 7=B</code>, <code>--answer \
+                 7=A|C</code> to accept both, <code>--answer 7=*</code> to void)."
+            ),
+        };
+        let confirm = if next.is_empty() {
+            String::new()
+        } else {
+            format!(" Then confirm: <code>{}</code>", esc(next))
+        };
         h.push_str(&format!(
             "<div class=\"banner\" role=\"alert\"><b>Not confirmed yet: nothing is scored.</b> \
              Key-sheet answers are never accepted automatically. Check every row against the \
-             crop. {}Then confirm: <code>{}</code></div>",
-            if open > 0 {
-                format!(
-                    "{open} highlighted row(s) need your decision (add <code>--answer \
-                     QUESTION=ANSWER</code>, e.g. <code>--answer 7=B</code>, <code>--answer \
-                     7=A|C</code> to accept both, <code>--answer 7=*</code> to void). "
-                )
-            } else {
-                String::new()
-            },
-            esc(next)
+             crop.{decide}{confirm}</div>"
         ));
     }
     for k in &sum.unusable {
@@ -1284,7 +1323,11 @@ pub fn summary_html(sum: &KeySheetSummary, next: &str) -> String {
             esc(&v.version),
             v.rows.len(),
             match (&v.confirmed, v.open) {
-                (Some((by, at)), _) => format!("confirmed by {} at {}", esc(by), esc(at)),
+                (Some((by, at)), _) => format!(
+                    "confirmed by <bdi>{}</bdi> at {}",
+                    esc(by),
+                    esc(&omr_report::text::utc_time(at))
+                ),
                 (None, 0) => "every row read, to confirm".into(),
                 (None, n) => format!("<b>{n} row(s) need your decision</b>"),
             }
@@ -1293,7 +1336,7 @@ pub fn summary_html(sum: &KeySheetSummary, next: &str) -> String {
             h.push_str(&format!(
                 "<div class=\"sheet\">{} · {} · student-number grid <code>{}</code> · \
                  version {} · {} · SHA-384 <code>{}…</code></div>",
-                esc(&k.label),
+                page_label_html(&k.label),
                 if k.declared {
                     "named as a key sheet"
                 } else {
@@ -1461,5 +1504,209 @@ mod tests {
         }
         assert_eq!(c.bubbles[1].state, OverlayState::Filled);
         assert!(c.width as f32 > 100.0 && (c.height as f32) < 25.0);
+    }
+
+    /// A summary of one version read from one key sheet: confirmed by `by`, else waiting with
+    /// `open` rows to decide.
+    fn one_version(by: Option<&str>, open: usize) -> KeySheetSummary {
+        KeySheetSummary {
+            exam: "CS 211 اختبار تجريبي".into(),
+            versions: vec![VersionKeyView {
+                version: "A".into(),
+                sheets: vec![KeySheetInfo {
+                    label: "مفتاح (2).png page 1".into(),
+                    sha384: "ab".repeat(48),
+                    declared: true,
+                    id_read: "0000000000".into(),
+                    version_text: "A".into(),
+                    registration: String::new(),
+                    lined_up: String::new(),
+                    refusal: None,
+                }],
+                rows: Vec::new(),
+                open,
+                confirmed: by.map(|b| (b.to_string(), "2026-10-15T09:20:00.250Z".to_string())),
+                can_confirm: false,
+            }],
+            unusable: Vec::new(),
+            other_versions: Vec::new(),
+            pending: by.is_none(),
+            superseded: false,
+            notes: Vec::new(),
+            key_checks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_key_summary_isolates_its_names_and_writes_the_time_as_the_window_does() {
+        // Isolated, an Arabic title, name or file name keeps its own direction. A file name with
+        // a number in brackets would otherwise split them between the two directions:
+        // 'مفتاح (2).png page 1' would read '2) مفتاح).png page 1'.
+        let h = summary_html(
+            &one_version(Some("principal:مدرس تجريبي"), 0),
+            "omr key confirm --project x",
+        );
+        assert!(
+            h.starts_with("<!doctype html><html lang=\"en\" dir=\"ltr\">"),
+            "{h}"
+        );
+        assert!(
+            h.contains("<bdi>CS 211 اختبار تجريبي</bdi> · exam-confidential"),
+            "{h}"
+        );
+        assert!(
+            h.contains(
+                "confirmed by <bdi>principal:مدرس تجريبي</bdi> at 2026-10-15 09:20 UTC</h2>"
+            ),
+            "{h}"
+        );
+        assert!(
+            h.contains(
+                "<div class=\"sheet\"><bdi>مفتاح (2).png</bdi> page 1 · named as a key sheet"
+            ),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn a_key_summary_given_no_command_shows_none() {
+        let sum = one_version(None, 2);
+        let h = summary_html(&sum, "omr key confirm --project x");
+        assert!(
+            h.contains(
+                "2 highlighted row(s) need your decision (add <code>--answer QUESTION=ANSWER</code>"
+            ) && h.contains("Then confirm: <code>omr key confirm --project x</code></div>"),
+            "{h}"
+        );
+        // Kept in memory only, the exam has no folder a command could name.
+        let h = summary_html(&sum, "");
+        assert!(
+            h.contains(
+                "Check every row against the crop. 2 highlighted row(s) need your decision.</div>"
+            ),
+            "{h}"
+        );
+        assert!(
+            !h.contains("--answer") && !h.contains("Then confirm"),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn a_key_sheet_that_does_not_register_gives_the_scanner_settings() {
+        // the settings the low-resolution remedy and the desktop's New-exam card give
+        let def = ExamDefinition::new(
+            "Quiz",
+            crate::exam::TemplateChoice::Legacy("iau-ccsit-v1".into()),
+            29,
+            5,
+            vec!["A".into()],
+            omr_model::CancelMode::EraseOnly,
+        );
+        // A page named as a key sheet, read but not registered as this exam's sheet.
+        let read = PageRead {
+            registered: false,
+            page_no: 1,
+            questions: Vec::new(),
+            student_id: None,
+            form_choice: None,
+            section: None,
+            exam_type: None,
+            code_form: None,
+            code_serial: None,
+            exceptions: Vec::new(),
+            registration: Value::Null,
+            level: omr_model::Darkness(0),
+            theta_sel: 0,
+            hysteresis: 0,
+            question_geom: Vec::new(),
+            id_geom: Vec::new(),
+            form_geom: None,
+            photo: false,
+        };
+        let page = PageState {
+            page_id: "p1".into(),
+            source: 0,
+            index: 0,
+            status: PageStatus::KeySheet,
+            capture: None,
+            source_dpi: None,
+            working: None,
+            read: Some(read),
+            refusal: None,
+            booklet: None,
+        };
+        let source = SourceInfo {
+            name: "key.png".into(),
+            sha384: "ab".repeat(48),
+            blake3: None,
+            kind: crate::ingest::SourceKind::Image,
+            pages: 1,
+        };
+        let sheets = collect(&def, &[page], &[source], &[true], &[Vec::new()]);
+        // The window gives the command at the end in its own words: it stays as it is.
+        assert_eq!(
+            sheets[0].refusal.as_deref(),
+            Some(
+                "key.png page 1 could not be registered as this exam's answer sheet, so its marks \
+                 cannot be trusted; rescan the key sheet flat (a scanner at 200 to 300 dpi in \
+                 greyscale, or 600 dpi in black and white), or give the key as a file (omr key \
+                 replace --key key.csv)"
+            )
+        );
+    }
+
+    /// The window says how a key sheet lined up in words: on how many of the sheet's printed
+    /// bubbles, or of its corner marks. The figures of the fit stay in the key summary's file.
+    #[test]
+    fn a_key_sheet_says_how_it_lined_up_in_words() {
+        let read = |registration: Value| PageRead {
+            registered: true,
+            page_no: 1,
+            questions: Vec::new(),
+            student_id: None,
+            form_choice: None,
+            section: None,
+            exam_type: None,
+            code_form: None,
+            code_serial: None,
+            exceptions: Vec::new(),
+            registration,
+            level: omr_model::Darkness(0),
+            theta_sel: 0,
+            hysteresis: 0,
+            question_geom: Vec::new(),
+            id_geom: Vec::new(),
+            form_geom: None,
+            photo: false,
+        };
+        let legacy = read(json!({
+            "engine": "legacy",
+            "matched": 182,
+            "template_points": 186,
+            "rms_px_milli": 420,
+            "scale_milli": 1002,
+        }));
+        assert_eq!(
+            lined_up_text(&legacy),
+            "lined up on 182 of 186 printed bubbles"
+        );
+        assert_eq!(
+            registration_text(&legacy),
+            "matched 182/186 bubbles, rms 0.42 px, scale 1.002"
+        );
+        let own = read(json!({
+            "engine": "own",
+            "route": "ThisTemplate",
+            "tags": 4,
+            "rms_um": 120,
+        }));
+        assert_eq!(lined_up_text(&own), "lined up on 4 corner marks");
+        assert_eq!(registration_text(&own), "4 tags, rms 120 µm");
+        // a sheet of the exam's own form that did not line up, and an engine not known here
+        let unregistered = read(json!({"engine": "own", "route": "Unidentified", "tags": null}));
+        assert_eq!(lined_up_text(&unregistered), "");
+        assert_eq!(lined_up_text(&read(json!({"engine": "other"}))), "");
+        assert_eq!(lined_up_text(&read(Value::Null)), "");
     }
 }

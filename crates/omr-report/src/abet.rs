@@ -234,7 +234,7 @@ impl AbetSummary {
             Cell::opt_text(a.map(|a| {
                 let v = if a { "attained" } else { "not attained" };
                 if ind {
-                    format!("{v} (≈ target, 95% CI)")
+                    format!("{v} (≈ target, {} CI)", crate::text::pct(95))
                 } else {
                     v.to_owned()
                 }
@@ -329,6 +329,7 @@ impl AbetSummary {
                 6.0, 40.0, 9.0, 9.0, 7.0, 7.0, 8.0, 34.0, 6.0, 8.0, 9.0, 9.0, 9.0, 16.0, 9.0, 10.0,
                 10.0, 12.0, 30.0,
             ],
+            print_cols: None,
         }
     }
 
@@ -340,5 +341,74 @@ impl AbetSummary {
     /// XLSX.
     pub fn write_xlsx<W: Write>(&self, w: &mut W) -> Result<(), ReportError> {
         write_xlsx(w, &self.meta, &[self.sheet()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omr_scoring::exact;
+
+    #[test]
+    fn a_verdict_near_the_target_writes_its_percent_as_the_window_does() {
+        // The number, a space and the sign, as the report's badge and the window write
+        // "≈ target (95 % CI)".
+        let near = AbetIndicator {
+            course: "CS 101".into(),
+            term: "1448/1".into(),
+            clo: "CLO1".into(),
+            plo: "K1".into(),
+            strength: "M/3".into(),
+            methods: "Quiz 1 Q1–2 (threshold-proportion)".into(),
+            n: 30,
+            target: exact(7, 10),
+            result: Some("76.7".into()),
+            ci: Some((59.1, 88.2)),
+            attained: Some(true),
+            indistinguishable: true,
+            fcar: None,
+        };
+        let below = AbetIndicator {
+            clo: "CLO2".into(),
+            result: Some("63.3".into()),
+            ci: Some((45.5, 78.1)),
+            attained: Some(false),
+            ..near.clone()
+        };
+        let above = AbetIndicator {
+            clo: "CLO3".into(),
+            result: Some("93.3".into()),
+            ci: Some((78.7, 98.2)),
+            indistinguishable: false,
+            ..near.clone()
+        };
+        let summary = AbetSummary {
+            meta: ReportMeta::new("ABET Criterion 3 summary", "2026-10-15T09:20:00Z"),
+            framework: "ABET EAC Criterion 3 (2026–27)".into(),
+            suppress_n: 5,
+            rows: vec![AbetSoRow {
+                code: "SO1".into(),
+                text: "Solve complex engineering problems".into(),
+                indicators: vec![near, below, above],
+                result: Some(exact(3, 4)),
+                target: exact(7, 10),
+                attained: Some(true),
+                actions: String::new(),
+            }],
+        };
+        let sheet = summary.sheet();
+        let col = sheet.headers[0]
+            .iter()
+            .position(|h| h == "Verdict")
+            .unwrap();
+        let verdicts: Vec<&Cell> = sheet.rows.iter().map(|r| &r.cells[col]).collect();
+        assert_eq!(
+            verdicts,
+            [
+                &Cell::text("attained (≈ target, 95 % CI)"),
+                &Cell::text("not attained (≈ target, 95 % CI)"),
+                &Cell::text("attained"),
+            ]
+        );
     }
 }

@@ -1165,8 +1165,9 @@ impl Tx<'_> {
                 }
             };
             self.conn().execute(
-                "UPDATE booklet SET serial = ?2, state = CASE WHEN ?3 THEN 'dissolved' ELSE state \
-                 END, version = version + 1 WHERE booklet_id = ?1",
+                "UPDATE booklet SET serial = ?2, state = CASE WHEN ?3 THEN 'dissolved' \
+                 WHEN state = 'dissolved' THEN 'collated' ELSE state END, version = version + 1 \
+                 WHERE booklet_id = ?1",
                 params![b, serial, gone],
             )?;
             if serial != *old || (gone && state != "dissolved") {
@@ -2038,6 +2039,25 @@ impl<'a> Reader<'a> {
         self.page_rows("WHERE page_id = ?1", [page_id])?
             .pop()
             .ok_or_else(|| StoreError::NotFound(format!("page {page_id}")))
+    }
+
+    /// Every booklet of an exam, dissolved ones too, with the pages (ID, template page) attached
+    /// to it.
+    pub fn booklet_pages(&self, exam: &ExamId) -> Result<BTreeMap<String, Vec<(String, u16)>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT booklet_id, NULL, NULL FROM booklet WHERE exam_id = ?1 \
+             UNION ALL SELECT booklet_id, page_id, page_no FROM page WHERE booklet_id IN \
+             (SELECT booklet_id FROM booklet WHERE exam_id = ?1)",
+        )?;
+        let mut rows = stmt.query([exam.to_string()])?;
+        let mut booklets: BTreeMap<String, Vec<(String, u16)>> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let pages = booklets.entry(r.get(0)?).or_default();
+            if let Some(page) = r.get(1)? {
+                pages.push((page, r.get(2)?));
+            }
+        }
+        Ok(booklets)
     }
 
     /// Page IDs referencing an object.

@@ -11,7 +11,7 @@ import {
 } from "remark.slint";
 import {
     Icons, ThemeToggle, Centered, SectionLabel, StatusText, KVLine, EditCell, StepIndicator,
-    StepButton, EmptyState, NoExamState, MessageText, PathField, Segment, SegmentGroup,
+    StepButton, EmptyState, NoExamState, MessageText, PathField, Segment, SegmentGroup, ScrollFade,
 } from "../widgets.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 
@@ -25,7 +25,8 @@ component KeyCell inherits Rectangle {
     width: 28px;
     height: 24px;
     border-radius: Theme.radius-sm;
-    background: root.letter == "" ? transparent : ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
+    background: ta.pressed ? Theme.surface-pressed : root.letter == "" ? transparent
+        : ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
     border-width: 1px;
     border-color: fs.has-focus ? Theme.primary : Theme.border-strong;
     accessible-role: AccessibleRole.text-input;
@@ -47,12 +48,18 @@ component KeyCell inherits Rectangle {
         // Keyboard only: the TouchArea focuses it; focusing on press would swallow the first click.
         focus-on-click: false;
         key-pressed(event) => {
+            // held, Space, Enter, Delete or Backspace changes the answer once: the system
+            // repeats a key while it stays down, and every change is a new key version
             if (event.text == " " || event.text == Key.Return) {
-                root.cycle();
+                if (!event.repeat) {
+                    root.cycle();
+                }
                 return accept;
             }
             if (event.text == Key.Delete || event.text == Key.Backspace) {
-                root.set("");
+                if (!event.repeat) {
+                    root.set("");
+                }
                 return accept;
             }
             // Shift, the arrows and Escape go on to the screen: Rust tells typed text apart.
@@ -69,7 +76,8 @@ component KeyCell inherits Rectangle {
         font-family: Theme.font-mono;
         font-size: Theme.text-sm;
         font-weight: Theme.weight-semibold;
-        color: root.letter == "" ? Theme.ink-3 : Theme.ink;
+        // the empty mark darkens on the pressed fill, where its light grey would be too faint
+        color: root.letter == "" ? (ta.pressed ? Theme.ink-2 : Theme.ink-3) : Theme.ink;
         horizontal-alignment: center;
         vertical-alignment: center;
         accessible-role: none;
@@ -137,8 +145,7 @@ component MappingRow inherits Rectangle {
                 placeholder: "–";
                 highlighted: c.mapped;
                 align: right;
-                border-width: c.selected ? 1px : 0px;
-                border-color: Theme.primary;
+                selected: c.selected;
                 committed(v) => {
                     SetupVM.set-weight(root.index, ci, v);
                 }
@@ -164,7 +171,7 @@ component MappingRow inherits Rectangle {
             background: Theme.border;
         }
         Text {
-            width: 56px;
+            width: 68px;
             text: root.data.sum;
             font-family: Theme.font-mono;
             font-size: Theme.text-xs;
@@ -198,6 +205,28 @@ component MatrixCard inherits Card {
     // set by the screen from the window width (never from the card's own width: no layout loop)
     in property <length> clo-width: 72px;
     in property <bool> narrow;
+    // The columns' least width: Q, the keys, points, the CLO cells, Weight and 84 px of status, as
+    // the screen counts them for `clo-width`. Wider than the card (ten CLOs at 1280 px, their
+    // cells at the 44 px floor), the table scrolls sideways inside the card, its header rows with
+    // its rows, and never widens the screen; a rounding error never makes it scroll.
+    property <length> columns-w: 56px + SetupVM.versions.length * 52px + 44px + 1px + SetupVM.clos.length * root.clo-width + 1px + 68px + 84px;
+    property <length> table-w: root.columns-w > map-list.visible-width + 0.5px ? root.columns-w : map-list.visible-width;
+    // The selected cell, the one that took the keyboard or a click, comes into view whole and
+    // clear of the scroll bar's lane, at once, whether the selection moved to another CLO or to
+    // another question under the same CLO: the toolkit's own reveal glides, and stops once the
+    // text in the cell reaches the table's edge.
+    property <{row: int, col: int}> sel-cell: { row: SetupVM.sel-row, col: SetupVM.sel-col };
+    changed sel-cell => {
+        if (root.sel-cell.col >= 0 && root.sel-cell.col < SetupVM.clos.length) {
+            let left = 56px + SetupVM.versions.length * 52px + 44px + 1px + root.sel-cell.col * root.clo-width;
+            let right = left + root.clo-width;
+            if (left < -map-list.content-x) {
+                map-list.content-x = -left;
+            } else if (right > map-list.visible-width - Theme.scroll-lane - map-list.content-x) {
+                map-list.content-x = map-list.visible-width - Theme.scroll-lane - right;
+            }
+        }
+    }
     VerticalLayout {
         // title, and the key's other sources: the instructor's filled answer sheets (§10.1)
         HorizontalLayout {
@@ -216,7 +245,7 @@ component MatrixCard inherits Card {
                     overflow: elide;
                 }
                 Text {
-                    text: SetupVM.mapping-mode + " · digits type a weight, empty = no mapping · the gold corner marks a note";
+                    text: SetupVM.mapping-mode + " · digits type a weight, an empty cell maps nothing · the gold corner marks a note";
                     font-size: Theme.text-xs;
                     color: Theme.ink-2;
                     wrap: word-wrap;
@@ -259,99 +288,116 @@ component MatrixCard inherits Card {
                 }
             }
         }
-        // column-group header
+        // the column-group header and the column header, cut at the card's edges: they move
+        // sideways with the rows and stay put while the rows scroll up and down
         Rectangle {
-            height: 24px;
-            background: Theme.surface-sunken;
-            HorizontalLayout {
+            height: heads.preferred-height;
+            clip: true;
+            heads := VerticalLayout {
+                x: map-list.content-x;
+                width: root.table-w;
+                // column-group header
                 Rectangle {
-                    width: 56px;
+                    height: 24px;
+                    background: Theme.surface-sunken;
+                    HorizontalLayout {
+                        Rectangle {
+                            width: 56px;
+                        }
+                        SectionLabel {
+                            width: SetupVM.versions.length * 52px + 44px;
+                            text: "KEY · VERSION";
+                            horizontal-alignment: center;
+                        }
+                        Rectangle {
+                            width: 1px;
+                            background: Theme.border;
+                        }
+                        SectionLabel {
+                            width: SetupVM.clos.length * root.clo-width;
+                            text: "CLO MAPPING · WEIGHTS";
+                            horizontal-alignment: center;
+                        }
+                        Rectangle {
+                            width: 1px;
+                            background: Theme.border;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
                 }
-                SectionLabel {
-                    width: SetupVM.versions.length * 52px + 44px;
-                    text: "KEY · VERSION";
-                    horizontal-alignment: center;
-                }
-                Rectangle {
-                    width: 1px;
-                    background: Theme.border;
-                }
-                SectionLabel {
-                    width: SetupVM.clos.length * root.clo-width;
-                    text: "CLO MAPPING · WEIGHT w";
-                    horizontal-alignment: center;
-                }
-                Rectangle {
-                    width: 1px;
-                    background: Theme.border;
-                }
-                Rectangle {
-                    horizontal-stretch: 1;
+                TableRow {
+                    header: true;
+                    TableHeaderCell {
+                        text: "Q";
+                        width: 56px;
+                        align: center;
+                    }
+                    for v in SetupVM.versions: TableHeaderCell {
+                        text: v;
+                        width: 52px;
+                        align: center;
+                    }
+                    TableHeaderCell {
+                        text: "Pts";
+                        width: 44px;
+                        align: center;
+                    }
+                    Rectangle {
+                        width: 1px;
+                        background: Theme.border;
+                    }
+                    for c in SetupVM.clos: Rectangle {
+                        width: root.clo-width;
+                        height: 32px;
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: c.code;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.text-xs;
+                                font-weight: Theme.weight-medium;
+                                color: Theme.ink;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: c.domain;
+                                font-size: Theme.text-2xs;
+                                color: Theme.ink-2;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                    Rectangle {
+                        width: 1px;
+                        background: Theme.border;
+                    }
+                    TableHeaderCell {
+                        text: "Weight";
+                        width: 68px;
+                        align: center;
+                    }
+                    TableHeaderCell {
+                        text: "Status";
+                        horizontal-stretch: 1;
+                    }
                 }
             }
         }
-        TableRow {
-            header: true;
-            TableHeaderCell {
-                text: "Q";
-                width: 56px;
-                align: center;
-            }
-            for v in SetupVM.versions: TableHeaderCell {
-                text: v;
-                width: 52px;
-                align: center;
-            }
-            TableHeaderCell {
-                text: "Pts";
-                width: 44px;
-                align: center;
-            }
-            Rectangle {
-                width: 1px;
-                background: Theme.border;
-            }
-            for c in SetupVM.clos: Rectangle {
-                width: root.clo-width;
-                height: 32px;
-                VerticalLayout {
-                    alignment: center;
-                    Text {
-                        text: c.code;
-                        font-family: Theme.font-mono;
-                        font-size: Theme.text-xs;
-                        font-weight: Theme.weight-medium;
-                        color: Theme.ink;
-                        horizontal-alignment: center;
-                    }
-                    Text {
-                        text: c.domain;
-                        font-size: Theme.text-2xs;
-                        color: Theme.ink-2;
-                        horizontal-alignment: center;
-                    }
-                }
-            }
-            Rectangle {
-                width: 1px;
-                background: Theme.border;
-            }
-            TableHeaderCell {
-                text: "Σw";
-                width: 56px;
-                align: center;
-            }
-            TableHeaderCell {
-                text: "Status";
-                horizontal-stretch: 1;
-            }
-        }
-        ListView {
+        map-list := ListView {
             vertical-stretch: 1;
-            for r[i] in SetupVM.rows: MappingRow {
-                data: r;
-                index: i;
-                clo-width: root.clo-width;
+            content-width: root.table-w;
+            // the last row is 16 px taller: the table's end space
+            for r[i] in SetupVM.rows: Rectangle {
+                width: root.table-w;
+                height: map-row.height + (i == SetupVM.rows.length - 1 ? Theme.space-lg : 0px);
+                map-row := MappingRow {
+                    y: 0;
+                    data: r;
+                    index: i;
+                    clo-width: root.clo-width;
+                }
             }
         }
     }
@@ -386,7 +432,9 @@ component TemplateCard inherits Card {
         for kv in SetupVM.template: KVLine {
             label: kv.label;
             value: kv.value;
-            wrap-value: true;
+            // the digest is a figure, on one line
+            mono: kv.label == "Digest";
+            wrap-value: kv.label != "Digest";
         }
         Rectangle {
             vertical-stretch: 1;
@@ -396,7 +444,7 @@ component TemplateCard inherits Card {
 
 component LintCard inherits Card {
     title: "Checks";
-    subtitle: SetupVM.lints.length + " findings before the key is published";
+    subtitle: SetupVM.lints.length == 1 ? "1 finding before the key is published" : SetupVM.lints.length + " findings before the key is published";
     vertical-stretch: 1;
     // scrolls when the findings outgrow the column (1280 × 800, DESIGN §9)
     // takes only the height left over (preferred small), so the template card above keeps its
@@ -417,39 +465,68 @@ component LintCard inherits Card {
         }
     }
     // a list view measures each finding at the width it is shown at, so it scrolls to the
-    // last one: a layout in a scroll view counted a wrapped message as one line
-    if SetupVM.lints.length > 0: ListView {
+    // last one: a layout in a scroll view counted a wrapped message as one line. Its last 16 px
+    // fade into the card, so a finding cut off where the card's height runs out never shows as a
+    // stray strip; the last finding's padding lets it scroll clear of the fade, and the findings
+    // keep out of the scroll bar's lane. The size constraints sit on the wrapper and the list
+    // fills it.
+    if SetupVM.lints.length > 0: Rectangle {
         vertical-stretch: 1;
         min-height: 48px;
         preferred-height: 48px;
-        accessible-label: "Findings";
-        for l in SetupVM.lints: HorizontalLayout {
-            padding-bottom: Theme.space-md;
-            spacing: Theme.space-sm;
-            VerticalLayout {
-                padding-top: 3px;
-                SeverityGlyph {
-                    severity: l.severity;
-                    size: 11px;
-                }
+        // PageUp, PageDown, Home and End that no control took (`App.scroll-tick`): the findings
+        // scroll 0.9 of the list's height up or down, or to the first or the last, its padding
+        // under it
+        property <int> scroll-tick: App.scroll-tick;
+        changed scroll-tick => {
+            let page = 0.9 * lint-list.visible-height;
+            if (App.scroll-dir == -2 || (App.scroll-dir == -1 && lint-list.content-y + page >= 0px)) {
+                lint-list.ensure-row-visible(0, ScrollBehavior.instant);
+            } else if (App.scroll-dir == 2 || (App.scroll-dir == 1 && lint-list.content-y - page <= lint-list.visible-height - lint-list.content-height)) {
+                lint-list.ensure-row-visible(SetupVM.lints.length - 1, ScrollBehavior.instant);
+            } else {
+                lint-list.content-y -= App.scroll-dir * page;
             }
-            VerticalLayout {
-                horizontal-stretch: 1;
-                spacing: 2px;
-                HorizontalLayout {
-                    alignment: start;
-                    Tag {
-                        text: l.code;
-                        tone: l.severity == Severity.error ? Tone.error : Tone.warning;
+        }
+        lint-list := ListView {
+            width: 100%;
+            height: 100%;
+            accessible-label: "Findings";
+            for l[i] in SetupVM.lints: HorizontalLayout {
+                padding-right: Theme.scroll-lane;
+                padding-bottom: i == SetupVM.lints.length - 1 ? Theme.space-lg : Theme.space-md;
+                spacing: Theme.space-sm;
+                VerticalLayout {
+                    padding-top: 3px;
+                    SeverityGlyph {
+                        severity: l.severity;
+                        size: 11px;
                     }
                 }
-                Text {
-                    text: l.message;
-                    font-size: Theme.text-xs;
-                    color: Theme.ink;
-                    wrap: word-wrap;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        alignment: start;
+                        Tag {
+                            text: l.code;
+                            tone: l.severity == Severity.error ? Tone.error : Tone.warning;
+                        }
+                    }
+                    Text {
+                        text: l.message;
+                        font-size: Theme.text-xs;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                    }
                 }
             }
+        }
+        ScrollFade {
+            x: 0;
+            y: parent.height - self.height;
+            width: lint-list.visible-width - Theme.scroll-lane;
+            surface: Theme.surface;
         }
     }
 }
@@ -472,10 +549,7 @@ component CellCard inherits Card {
             text: SetupVM.sel-weight;
             placeholder: "no mapping";
             align: left;
-            height: 32px;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            background: Theme.surface-raised;
+            framed: true;
             focused => {
                 root.edit-row = SetupVM.sel-row;
                 root.edit-col = SetupVM.sel-col;
@@ -496,10 +570,7 @@ component CellCard inherits Card {
             mono: false;
             arabic: true;
             align: left;
-            height: 32px;
-            border-width: 1px;
-            border-color: Theme.border-strong;
-            background: Theme.surface-raised;
+            framed: true;
             focused => {
                 root.edit-row = SetupVM.sel-row;
                 root.edit-col = SetupVM.sel-col;
@@ -521,71 +592,92 @@ component CloCard inherits Card {
     title: "Course learning outcomes";
     subtitle: SetupVM.clos.length == 0 ? "No CLOs in this exam: load a CLO file below" : "Share of the exam's evidence per CLO";
     vertical-stretch: 1;
-    ScrollView {
+    // The list ends wherever the card's height runs out: its last 16 px fade into the card, so a
+    // CLO cut off there never shows as a stray strip; the padding lets the last one scroll clear
+    // of the fade, and the CLOs keep out of the scroll bar's lane. The size constraints sit on
+    // the wrapper and the list fills it.
+    Rectangle {
         vertical-stretch: 1;
         min-height: 64px;
         preferred-height: 64px;
-        content-width: self.visible-width;
-        VerticalLayout {
-        spacing: Theme.space-md;
-        alignment: start;
-        for c in SetupVM.clos: VerticalLayout {
-            spacing: 2px;
-            HorizontalLayout {
-                spacing: Theme.space-sm;
-                Text {
-                    text: c.code;
-                    font-family: Theme.font-mono;
-                    font-size: Theme.text-xs;
-                    font-weight: Theme.weight-semibold;
-                    color: Theme.ink;
-                    vertical-alignment: center;
-                }
-                Centered {
-                    Tag {
-                        text: c.domain;
-                        tone: Tone.primary;
+        clo-list := ScrollView {
+            width: 100%;
+            height: 100%;
+            content-width: self.visible-width;
+            VerticalLayout {
+                spacing: Theme.space-md;
+                padding-right: Theme.scroll-lane;
+                padding-bottom: Theme.space-lg;
+                alignment: start;
+                // each CLO measured at the width it is shown at: its titles wrap, whole
+                for c in SetupVM.clos: Rectangle {
+                    height: ce.preferred-height;
+                    ce := VerticalLayout {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            spacing: Theme.space-sm;
+                            Text {
+                                text: c.code;
+                                font-family: Theme.font-mono;
+                                font-size: Theme.text-xs;
+                                font-weight: Theme.weight-semibold;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Centered {
+                                Tag {
+                                    text: c.domain;
+                                    tone: Tone.primary;
+                                }
+                            }
+                            Text {
+                                text: "PLO " + c.plo + " · " + c.items + (c.items == 1 ? " item" : " items");
+                                font-size: Theme.text-2xs;
+                                color: Theme.ink-2;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                horizontal-alignment: right;
+                            }
+                        }
+                        Text {
+                            text: c.title;
+                            font-size: Theme.text-xs;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: c.title-ar;
+                            font-family: Theme.font-arabic;
+                            font-size: Theme.text-xs;
+                            color: Theme.ink-2;
+                            horizontal-alignment: left;
+                            wrap: word-wrap;
+                        }
+                        MeterBar {
+                            value: c.share;
+                            value-text: c.share-text;
+                            fill: Theme.series-1;
+                            thickness: 6px;
+                            animated: false; // it moves with every typed weight
+                            height: 16px;
+                            accessible-label: c.code + " share of the evidence";
+                        }
                     }
                 }
-                Text {
-                    text: "PLO " + c.plo + " · " + c.items + " items";
-                    font-size: Theme.text-2xs;
-                    color: Theme.ink-2;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                    horizontal-alignment: right;
-                }
-            }
-            Text {
-                text: c.title;
-                font-size: Theme.text-xs;
-                color: Theme.ink;
-                overflow: elide;
-            }
-            Text {
-                text: c.title-ar;
-                font-family: Theme.font-arabic;
-                font-size: Theme.text-xs;
-                color: Theme.ink-2;
-                horizontal-alignment: left;
-                overflow: elide;
-            }
-            MeterBar {
-                value: c.share;
-                value-text: c.share-text;
-                fill: Theme.series-1;
-                thickness: 6px;
-                height: 16px;
-                accessible-label: c.code + " share of the evidence";
             }
         }
+        ScrollFade {
+            x: 0;
+            y: parent.height - self.height;
+            width: clo-list.visible-width - Theme.scroll-lane;
+            surface: Theme.surface;
         }
     }
     // imported mappings (§11.2): approved here by an audited act, or replaced from a CLO file
     if SetupVM.mappings-proposed > 0: VerticalLayout {
         spacing: Theme.space-xs;
         Text {
-            text: SetupVM.mappings-proposed + " imported mapping row(s) need review (imported, needs review): the TP-154 tables are a draft until you approve them";
+            text: (SetupVM.mappings-proposed == 1 ? "1 imported mapping row needs" : SetupVM.mappings-proposed + " imported mapping rows need") + " review (imported, needs review): the TP-154 tables are a draft until you approve them";
             font-size: Theme.text-2xs;
             color: Theme.warning;
             wrap: word-wrap;
@@ -602,9 +694,23 @@ component CloCard inherits Card {
     // the card is narrow: the file (and its Browse…) on a row of its own
     PathField {
         label: "CLO file";
-        placeholder: "clo.csv: the CLOs and item mapping (replaces any in force)";
+        placeholder: "clo.csv";
         text <=> SetupVM.clo-path;
         target: "setup-clo";
+        invalid: SetupVM.clo-error != "";
+        description: SetupVM.clo-error != "" ? SetupVM.clo-error : "The CLOs and their item mapping; replaces the CLOs in force";
+        edited => {
+            SetupVM.clo-error = "";
+        }
+    }
+    // what the file does, whole (the field is too narrow for it); a refusal takes its place, at
+    // the card's foot
+    if SetupVM.clo-error == "": Text {
+        text: "The CLOs and their item mapping; replaces the CLOs in force";
+        font-size: Theme.text-xs;
+        color: Theme.ink-2;
+        wrap: word-wrap;
+        accessible-role: none;
     }
     HorizontalLayout {
         alignment: end;
@@ -619,18 +725,41 @@ component CloCard inherits Card {
             }
         }
     }
+    // why the file was refused, whole (the status line cuts it)
+    if SetupVM.clo-error != "": Text {
+        text: SetupVM.clo-error;
+        font-size: Theme.text-xs;
+        color: Theme.error;
+        wrap: word-wrap;
+    }
 }
 
 // Replace the whole key from a key file (the real key after an inferred one, a corrected file):
-// a new key version, the exam rescored, every change audited (§10.1, §10.8).
+// a new key version, the exam rescored, every change audited (§10.1, §10.8). The bar stays open
+// until the key is replaced: why the file was refused is said whole under its buttons.
 component KeyBar inherits Rectangle {
     background: Theme.surface-raised;
     border-width: 1px;
     border-color: Theme.border-strong;
     init => {
+        SetupVM.key-error = "";
         field.focus();
     }
+    property <bool> focus-inside: field.has-focus || replace.has-focus || cancel.has-focus;
+    // A press on its background must not reach the window's key scope, which would take the
+    // keyboard from the bar. A click on it gives the field the keyboard back (for Escape) unless
+    // a control inside has it.
+    TouchArea {
+        clicked => {
+            if (!root.focus-inside) {
+                field.focus();
+            }
+        }
+    }
     FocusScope {
+        // the field inside keeps the keyboard when the bar's background is clicked
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 SetupVM.key-open = false;
@@ -638,48 +767,62 @@ component KeyBar inherits Rectangle {
             }
             return reject;
         }
-        HorizontalLayout {
+        VerticalLayout {
             padding-left: Theme.space-xl;
             padding-right: Theme.space-xl;
             padding-top: Theme.space-sm;
             padding-bottom: Theme.space-sm;
-            spacing: Theme.space-md;
-            Text {
-                text: "Replace key";
-                font-size: Theme.text-md;
-                font-weight: Theme.weight-semibold;
-                color: Theme.ink;
-                vertical-alignment: center;
-            }
-            field := PathField {
-                horizontal-stretch: 1;
-                label: "Key file";
-                placeholder: "Path of the key file, e.g. key.csv (question,A,B or form,Q1,Q2,…)";
-                text <=> SetupVM.key-path;
-                target: "setup-key";
-                accepted(v) => {
-                    if (v != "") {
-                        SetupVM.replace-key(v);
+            spacing: Theme.space-xs;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                Text {
+                    text: "Replace key";
+                    font-size: Theme.text-md;
+                    font-weight: Theme.weight-semibold;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+                field := PathField {
+                    horizontal-stretch: 1;
+                    label: "Key file";
+                    placeholder: "Path of the key file, e.g. key.csv (question,A,B or form,Q1,Q2,…)";
+                    text <=> SetupVM.key-path;
+                    target: "setup-key";
+                    invalid: SetupVM.key-error != "";
+                    description: SetupVM.key-error;
+                    edited => {
+                        SetupVM.key-error = "";
+                    }
+                    accepted(v) => {
+                        if (v != "" && !App.busy) {
+                            SetupVM.replace-key(v);
+                        }
+                    }
+                }
+                Centered {
+                    replace := PrimaryButton {
+                        text: "Replace and rescore";
+                        key-hint: "Enter";
+                        enabled: SetupVM.key-path != "" && !App.busy;
+                        clicked => {
+                            SetupVM.replace-key(SetupVM.key-path);
+                        }
+                    }
+                }
+                Centered {
+                    cancel := GhostButton {
+                        text: "Cancel";
+                        clicked => {
+                            SetupVM.key-open = false;
+                        }
                     }
                 }
             }
-            Centered {
-                PrimaryButton {
-                    text: "Replace and rescore";
-                    key-hint: "Enter";
-                    enabled: SetupVM.key-path != "";
-                    clicked => {
-                        SetupVM.replace-key(SetupVM.key-path);
-                    }
-                }
-            }
-            Centered {
-                GhostButton {
-                    text: "Cancel";
-                    clicked => {
-                        SetupVM.key-open = false;
-                    }
-                }
+            if SetupVM.key-error != "": Text {
+                text: SetupVM.key-error;
+                font-size: Theme.text-xs;
+                color: Theme.error;
+                wrap: word-wrap;
             }
         }
     }
@@ -687,15 +830,31 @@ component KeyBar inherits Rectangle {
 
 
 // A roster for the graded exam (§9.1, §9.6): every booklet's student number is matched again in
-// the background and the review decisions carry over. The Blackboard upload needs one.
+// the background and the review decisions carry over. The Blackboard upload needs one. The bar
+// stays open until the roster is taken: why it was refused is said whole under its buttons.
 component RosterBar inherits Rectangle {
     background: Theme.surface-raised;
     border-width: 1px;
     border-color: Theme.border-strong;
     init => {
+        SetupVM.roster-error = "";
         field.focus();
     }
+    property <bool> focus-inside: field.has-focus || add.has-focus || cancel.has-focus;
+    // A press on its background must not reach the window's key scope, which would take the
+    // keyboard from the bar. A click on it gives the field the keyboard back (for Escape) unless
+    // a control inside has it.
+    TouchArea {
+        clicked => {
+            if (!root.focus-inside) {
+                field.focus();
+            }
+        }
+    }
     FocusScope {
+        // the field inside keeps the keyboard when the bar's background is clicked
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 SetupVM.roster-open = false;
@@ -725,6 +884,11 @@ component RosterBar inherits Rectangle {
                     text <=> SetupVM.roster-path;
                     target: "setup-roster";
                     enabled: SetupVM.can-set-roster;
+                    invalid: SetupVM.roster-error != "";
+                    description: SetupVM.roster-error;
+                    edited => {
+                        SetupVM.roster-error = "";
+                    }
                     accepted(v) => {
                         if (SetupVM.can-set-roster && v != "") {
                             SetupVM.set-roster(v);
@@ -732,7 +896,7 @@ component RosterBar inherits Rectangle {
                     }
                 }
                 Centered {
-                    PrimaryButton {
+                    add := PrimaryButton {
                         text: "Add roster and match students";
                         key-hint: "Enter";
                         enabled: SetupVM.can-set-roster && SetupVM.roster-path != "";
@@ -743,13 +907,19 @@ component RosterBar inherits Rectangle {
                     }
                 }
                 Centered {
-                    GhostButton {
+                    cancel := GhostButton {
                         text: "Cancel";
                         clicked => {
                             SetupVM.roster-open = false;
                         }
                     }
                 }
+            }
+            if SetupVM.roster-error != "": Text {
+                text: SetupVM.roster-error;
+                font-size: Theme.text-xs;
+                color: Theme.error;
+                wrap: word-wrap;
             }
             Text {
                 text: SetupVM.roster-status + ". Every booklet's student number is matched again and your review decisions carry over; it takes about as long as grading.";
@@ -763,14 +933,31 @@ component RosterBar inherits Rectangle {
 
 // Read the key from the instructor's filled answer sheets (§10.1): key-sheet files, read by the
 // same recognizer as the students' sheets and shown for confirmation; nothing changes until then.
+// The bar stays open until the sheets are read: why they could not be is said whole under its
+// buttons.
 component KeySheetBar inherits Rectangle {
     background: Theme.surface-raised;
     border-width: 1px;
     border-color: Theme.border-strong;
     init => {
+        SetupVM.ks-error = "";
         field.focus();
     }
+    property <bool> focus-inside: field.has-focus || read.has-focus || cancel.has-focus;
+    // A press on its background must not reach the window's key scope, which would take the
+    // keyboard from the bar. A click on it gives the field the keyboard back (for Escape) unless
+    // a control inside has it.
+    TouchArea {
+        clicked => {
+            if (!root.focus-inside) {
+                field.focus();
+            }
+        }
+    }
     FocusScope {
+        // the field inside keeps the keyboard when the bar's background is clicked
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 SetupVM.ks-bar-open = false;
@@ -778,61 +965,90 @@ component KeySheetBar inherits Rectangle {
             }
             return reject;
         }
-        HorizontalLayout {
+        VerticalLayout {
             padding-left: Theme.space-xl;
             padding-right: Theme.space-xl;
             padding-top: Theme.space-sm;
             padding-bottom: Theme.space-sm;
-            spacing: Theme.space-md;
-            Text {
-                text: "Key from answer sheets";
-                font-size: Theme.text-md;
-                font-weight: Theme.weight-semibold;
-                color: Theme.ink;
-                vertical-alignment: center;
-            }
-            field := PathField {
-                horizontal-stretch: 1;
-                label: "Key-sheet files";
-                placeholder: "Scans or photos of the filled key sheets (student number all 0 or all 9, version bubbled); separate several with ;";
-                text <=> SetupVM.ks-path;
-                target: "setup-key-sheets";
-                accepted(v) => {
-                    if (v != "") {
-                        SetupVM.ks-read(v);
+            spacing: Theme.space-xs;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                Text {
+                    text: "Key from answer sheets";
+                    font-size: Theme.text-md;
+                    font-weight: Theme.weight-semibold;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+                field := PathField {
+                    horizontal-stretch: 1;
+                    label: "Key-sheet files";
+                    placeholder: "Scans or photos of the filled key sheets (student number all 0 or all 9, version bubbled); separate several with ;";
+                    text <=> SetupVM.ks-path;
+                    target: "setup-key-sheets";
+                    invalid: SetupVM.ks-error != "";
+                    description: SetupVM.ks-error;
+                    edited => {
+                        SetupVM.ks-error = "";
+                    }
+                    accepted(v) => {
+                        if (v != "" && !App.busy) {
+                            SetupVM.ks-read(v);
+                        }
+                    }
+                }
+                Centered {
+                    read := PrimaryButton {
+                        text: "Read key sheets";
+                        key-hint: "Enter";
+                        enabled: SetupVM.ks-path != "" && !App.busy;
+                        accessible-description: "Reads the key from the sheets and shows it for your confirmation; nothing changes until you confirm";
+                        clicked => {
+                            SetupVM.ks-read(SetupVM.ks-path);
+                        }
+                    }
+                }
+                Centered {
+                    cancel := GhostButton {
+                        text: "Cancel";
+                        clicked => {
+                            SetupVM.ks-bar-open = false;
+                        }
                     }
                 }
             }
-            Centered {
-                PrimaryButton {
-                    text: "Read key sheets";
-                    key-hint: "Enter";
-                    enabled: SetupVM.ks-path != "";
-                    accessible-description: "Reads the key from the sheets and shows it for your confirmation; nothing changes until you confirm";
-                    clicked => {
-                        SetupVM.ks-read(SetupVM.ks-path);
-                    }
-                }
-            }
-            Centered {
-                GhostButton {
-                    text: "Cancel";
-                    clicked => {
-                        SetupVM.ks-bar-open = false;
-                    }
-                }
+            if SetupVM.ks-error != "": Text {
+                text: SetupVM.ks-error;
+                font-size: Theme.text-xs;
+                color: Theme.error;
+                wrap: word-wrap;
             }
         }
     }
 }
 
 // Import from Remark export (§3.5, PAR-09): Remark's graded Excel workbooks, read and shown for
-// review; the key and its points per version replace the exam's only when applied.
+// review; the key and its points per version replace the exam's only when applied. The bar stays
+// open until the workbooks are read: why they could not be is said whole under its buttons.
 component RemarkBar inherits Rectangle {
     background: Theme.surface-raised;
     border-width: 1px;
     border-color: Theme.border-strong;
+    property <bool> focus-inside: fields.has-focus || cancel.has-focus;
+    // A press on its background must not reach the window's key scope, which would take the
+    // keyboard from the bar. A click on it gives the fields the keyboard back (for Escape) unless
+    // a control inside has it.
+    TouchArea {
+        clicked => {
+            if (!root.focus-inside) {
+                fields.focus();
+            }
+        }
+    }
     FocusScope {
+        // the fields inside keep the keyboard when the bar's background is clicked
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 RemarkVM.setup-bar = false;
@@ -840,29 +1056,39 @@ component RemarkBar inherits Rectangle {
             }
             return reject;
         }
-        HorizontalLayout {
+        VerticalLayout {
             padding-left: Theme.space-xl;
             padding-right: Theme.space-xl;
             padding-top: Theme.space-sm;
             padding-bottom: Theme.space-sm;
-            spacing: Theme.space-md;
-            Text {
-                text: "Import from Remark";
-                font-size: Theme.text-md;
-                font-weight: Theme.weight-semibold;
-                color: Theme.ink;
-                vertical-alignment: center;
-            }
-            RemarkFields {
-                horizontal-stretch: 1;
-            }
-            Centered {
-                GhostButton {
-                    text: "Cancel";
-                    clicked => {
-                        RemarkVM.setup-bar = false;
+            spacing: Theme.space-xs;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                Text {
+                    text: "Import from Remark";
+                    font-size: Theme.text-md;
+                    font-weight: Theme.weight-semibold;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                }
+                fields := RemarkFields {
+                    horizontal-stretch: 1;
+                    error-line: false;
+                }
+                Centered {
+                    cancel := GhostButton {
+                        text: "Cancel";
+                        clicked => {
+                            RemarkVM.setup-bar = false;
+                        }
                     }
                 }
+            }
+            if RemarkVM.read-error != "": Text {
+                text: RemarkVM.read-error;
+                font-size: Theme.text-xs;
+                color: Theme.error;
+                wrap: word-wrap;
             }
         }
     }
@@ -877,7 +1103,8 @@ component PickChip inherits Rectangle {
     height: 24px;
     width: max(28px, pick-text.preferred-width + 14px);
     border-radius: Theme.radius-sm;
-    background: root.selected ? Theme.primary : ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
+    background: root.selected ? (ta.pressed ? Theme.primary-pressed : Theme.primary)
+        : ta.pressed ? Theme.surface-pressed : ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
     border-width: 1px;
     border-color: root.selected ? Theme.primary : Theme.border-strong;
     accessible-role: AccessibleRole.button;
@@ -898,7 +1125,10 @@ component PickChip inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key chooses once: pressed again, a choice is taken back
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
@@ -929,10 +1159,13 @@ component KeySheetRowView inherits Rectangle {
     in property <int> index;
     in property <length> crop-w;
     in property <length> read-w;
-    height: 58px;
+    // 58 px, the 46 px scan with 6 px above and below; a row whose choices and instruction need
+    // more grows to hold them whole, with the same 6 px
+    height: max(58px, body.preferred-height + 12px);
     background: root.data.highlight ? (root.data.open ? Theme.warning-soft : Theme.accent-soft) : mod(root.index, 2) == 1 ? Theme.surface-sunken.with-alpha(0.45) : transparent;
     accessible-role: AccessibleRole.list-item;
     accessible-label: root.data.label;
+    accessible-description: root.data.detail;
     // the highlight is also a shape: a bar on the inline-start edge (never colour alone)
     if root.data.highlight: Rectangle {
         x: 0;
@@ -942,7 +1175,7 @@ component KeySheetRowView inherits Rectangle {
     }
     HorizontalLayout {
         padding-left: Theme.space-md;
-        padding-right: Theme.space-md;
+        padding-right: Theme.scroll-lane;
         spacing: Theme.space-md;
         Text {
             width: 40px;
@@ -989,36 +1222,53 @@ component KeySheetRowView inherits Rectangle {
             vertical-alignment: center;
             accessible-role: none;
         }
-        VerticalLayout {
+        body := VerticalLayout {
             horizontal-stretch: 1;
             min-width: 0px;
             alignment: center;
             spacing: 3px;
-            if root.data.open: HorizontalLayout {
-                spacing: 4px;
-                alignment: start;
-                for o[oi] in SetupVM.ks-option-labels: PickChip {
-                    text: o;
-                    label: root.data.q + " version " + SetupVM.ks-version-letter + " answer " + o;
-                    selected: root.data.pick == o;
-                    clicked => {
-                        SetupVM.ks-choose(root.index, oi);
+            // the options on a line, then "Accept …" and "Void": on the same line when it has room
+            // for them, else on a line of their own under the options (the core allows ten)
+            if root.data.open: Rectangle {
+                property <bool> one-line: options.preferred-width + Theme.space-sm + others.preferred-width <= self.width;
+                height: self.one-line ? 24px : 2 * 24px + Theme.space-sm;
+                options := HorizontalLayout {
+                    x: 0;
+                    y: 0;
+                    height: 24px;
+                    spacing: Theme.space-sm;
+                    alignment: start;
+                    for o[oi] in SetupVM.ks-option-labels: PickChip {
+                        text: o;
+                        label: root.data.q + " version " + SetupVM.ks-version-letter + " answer " + o;
+                        selected: root.data.pick == o;
+                        clicked => {
+                            SetupVM.ks-choose(root.index, oi);
+                        }
                     }
                 }
-                if root.data.marked != "": PickChip {
-                    text: "Accept " + root.data.marked;
-                    label: root.data.q + " version " + SetupVM.ks-version-letter + " accept " + root.data.marked;
-                    selected: root.data.pick == root.data.marked;
-                    clicked => {
-                        SetupVM.ks-choose(root.index, -2);
+                others := HorizontalLayout {
+                    x: parent.one-line ? options.preferred-width + Theme.space-sm : 0;
+                    y: parent.one-line ? 0 : 24px + Theme.space-sm;
+                    width: parent.width - self.x;
+                    height: 24px;
+                    spacing: Theme.space-sm;
+                    alignment: start;
+                    if root.data.marked != "": PickChip {
+                        text: "Accept " + root.data.marked;
+                        label: root.data.q + " version " + SetupVM.ks-version-letter + " accept " + root.data.marked;
+                        selected: root.data.pick == root.data.marked;
+                        clicked => {
+                            SetupVM.ks-choose(root.index, -2);
+                        }
                     }
-                }
-                PickChip {
-                    text: "Void";
-                    label: root.data.q + " version " + SetupVM.ks-version-letter + " void";
-                    selected: root.data.pick == "*";
-                    clicked => {
-                        SetupVM.ks-choose(root.index, -1);
+                    PickChip {
+                        text: "Void";
+                        label: root.data.q + " version " + SetupVM.ks-version-letter + " void";
+                        selected: root.data.pick == "*";
+                        clicked => {
+                            SetupVM.ks-choose(root.index, -1);
+                        }
                     }
                 }
             }
@@ -1045,18 +1295,19 @@ component KeySheetRowView inherits Rectangle {
                 text: root.data.detail;
                 font-size: Theme.text-2xs;
                 color: Theme.ink-2;
-                overflow: elide;
+                wrap: word-wrap;
                 accessible-role: none;
             }
         }
+        // wide enough for the longest status, "key sheets disagree", whole
         Centered {
-            width: 140px;
+            width: 152px;
             HorizontalLayout {
                 alignment: start;
                 StatusPill {
                     text: root.data.status;
                     tone: root.data.status-tone;
-                    max-pill-width: 140px;
+                    max-pill-width: 152px;
                     accessible-role: none;
                 }
             }
@@ -1074,61 +1325,87 @@ component KeySheetScansCard inherits Card {
     title: "Key sheets";
     subtitle: SetupVM.ks-source;
     vertical-stretch: 1;
-    ScrollView {
+    // The list ends wherever the card's height runs out: its last 16 px fade into the card, so a
+    // scan cut off there never shows as a stray strip; the padding lets the last entry scroll
+    // clear of the fade, and the entries keep out of the scroll bar's lane. The size constraints
+    // sit on the wrapper and the list fills it.
+    Rectangle {
         vertical-stretch: 1;
         min-height: 64px;
         preferred-height: 64px;
-        content-width: self.visible-width;
-        VerticalLayout {
-            spacing: Theme.space-md;
-            alignment: start;
-            for k in SetupVM.ks-scans: VerticalLayout {
-                spacing: 2px;
-                Text {
-                    text: k.label;
-                    font-family: Theme.font-mono;
-                    font-size: Theme.text-xs;
-                    font-weight: Theme.weight-semibold;
-                    color: Theme.ink;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: k.origin + (k.version != "" ? " · version " + k.version : "") + (k.id-read != "" ? " · ID grid " + k.id-read : "");
-                    font-size: Theme.text-2xs;
-                    color: Theme.ink-2;
-                    wrap: word-wrap;
-                }
-                if k.registration != "": Text {
-                    text: k.registration;
-                    font-family: Theme.font-mono;
-                    font-size: Theme.text-2xs;
-                    color: Theme.ink-3;
-                    wrap: word-wrap;
-                }
-                if k.refusal != "": HorizontalLayout {
-                    spacing: Theme.space-xs;
-                    VerticalLayout {
-                        padding-top: 2px;
-                        SeverityGlyph {
-                            severity: Severity.error;
-                            size: 10px;
+        scan-list := ScrollView {
+            width: 100%;
+            height: 100%;
+            content-width: self.visible-width;
+            VerticalLayout {
+                spacing: Theme.space-md;
+                padding-right: Theme.scroll-lane;
+                padding-bottom: Theme.space-lg;
+                alignment: start;
+                // each entry measured at the width it is shown at, so the list scrolls to the end
+                // of the last one: its lines wrap
+                for k in SetupVM.ks-scans: Rectangle {
+                    height: ke.preferred-height;
+                    ke := VerticalLayout {
+                        spacing: 2px;
+                        Text {
+                            text: k.label;
+                            font-family: Theme.font-mono;
+                            font-size: Theme.text-xs;
+                            font-weight: Theme.weight-semibold;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: k.origin + (k.version != "" ? " · version " + k.version : "") + (k.id-read != "" ? " · ID grid " + k.id-read : "");
+                            font-size: Theme.text-2xs;
+                            color: Theme.ink-2;
+                            wrap: word-wrap;
+                        }
+                        if k.registration != "": Text {
+                            text: k.registration;
+                            font-family: Theme.font-mono;
+                            font-size: Theme.text-2xs;
+                            color: Theme.ink-3;
+                            wrap: word-wrap;
+                        }
+                        if k.refusal != "": HorizontalLayout {
+                            spacing: Theme.space-xs;
+                            VerticalLayout {
+                                padding-top: 2px;
+                                SeverityGlyph {
+                                    severity: Severity.error;
+                                    size: 10px;
+                                }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: k.refusal;
+                                font-size: Theme.text-2xs;
+                                color: Theme.error;
+                                wrap: word-wrap;
+                            }
                         }
                     }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: k.refusal;
-                        font-size: Theme.text-2xs;
-                        color: Theme.error;
-                        wrap: word-wrap;
+                }
+                for n in SetupVM.ks-notes: Rectangle {
+                    height: kn.preferred-height;
+                    kn := VerticalLayout {
+                        Text {
+                            text: n;
+                            font-size: Theme.text-2xs;
+                            color: Theme.ink-2;
+                            wrap: word-wrap;
+                        }
                     }
                 }
             }
-            for n in SetupVM.ks-notes: Text {
-                text: n;
-                font-size: Theme.text-2xs;
-                color: Theme.ink-2;
-                wrap: word-wrap;
-            }
+        }
+        ScrollFade {
+            x: 0;
+            y: parent.height - self.height;
+            width: scan-list.visible-width - Theme.scroll-lane;
+            surface: Theme.surface;
         }
     }
 }
@@ -1142,7 +1419,7 @@ component KeySheetConfirmCard inherits Card {
         spacing: Theme.space-sm;
         PrimaryButton {
             text: SetupVM.ks-confirm-label;
-            enabled: SetupVM.ks-can-confirm;
+            enabled: SetupVM.ks-can-confirm && !App.busy;
             accessible-description: SetupVM.ks-can-confirm ? SetupVM.ks-consequence : SetupVM.ks-version-status;
             clicked => {
                 SetupVM.ks-confirm(false);
@@ -1150,7 +1427,7 @@ component KeySheetConfirmCard inherits Card {
         }
         if SetupVM.ks-versions.length > 1: SecondaryButton {
             text: "Confirm every version";
-            enabled: SetupVM.ks-can-confirm-all;
+            enabled: SetupVM.ks-can-confirm-all && !App.busy;
             accessible-description: SetupVM.ks-consequence;
             clicked => {
                 SetupVM.ks-confirm(true);
@@ -1242,17 +1519,22 @@ component KeySheetCard inherits Card {
             }
             TableHeaderCell {
                 text: "Status";
-                width: 140px + Theme.space-md;
+                width: 152px + Theme.scroll-lane;
             }
         }
         ListView {
             vertical-stretch: 1;
-            for r[i] in SetupVM.ks-rows: KeySheetRowView {
-                data: r;
-                crop: SetupVM.ks-crops[i];
-                index: i;
-                crop-w: root.crop-w;
-                read-w: 56px;
+            // the last row is 16 px taller: the table's end space
+            for r[i] in SetupVM.ks-rows: Rectangle {
+                height: ks-row.height + (i == SetupVM.ks-rows.length - 1 ? Theme.space-lg : 0px);
+                ks-row := KeySheetRowView {
+                    y: 0;
+                    data: r;
+                    crop: SetupVM.ks-crops[i];
+                    index: i;
+                    crop-w: root.crop-w;
+                    read-w: 56px;
+                }
             }
         }
     }
@@ -1268,9 +1550,9 @@ export component SetupScreen inherits VerticalLayout {
     property <length> left-w: root.narrow ? 248px : 284px;
     property <length> right-w: root.narrow ? 264px : 296px;
     // matrix width = window − rail − padding − gutters − side columns; CLO cells share what the
-    // fixed columns (Q, keys, points, Σw, status) leave, between 44 and 72 px
+    // fixed columns (Q, keys, points, Weight, status) leave, between 44 and 72 px
     property <length> matrix-w: root.win-w - Theme.nav-rail-width - 2 * Theme.space-xl - 2 * Theme.space-lg - root.left-w - root.right-w;
-    property <length> clo-w: clamp((root.matrix-w - 56px - SetupVM.versions.length * 52px - 44px - 2px - 56px - 84px) / max(1, SetupVM.clos.length), 44px, 72px);
+    property <length> clo-w: clamp((root.matrix-w - 56px - SetupVM.versions.length * 52px - 44px - 2px - 68px - 84px) / max(1, SetupVM.clos.length), 44px, 72px);
     TopBar {
         Breadcrumb {
             parts: [App.course, App.assessment, "Setup"];
@@ -1286,7 +1568,7 @@ export component SetupScreen inherits VerticalLayout {
             }
             StepIndicator {
                 number: 2;
-                text: "Forms and key";
+                text: "Versions and key";
                 compact: root.compact-bar;
                 state: !SetupVM.available ? 0 : SetupVM.key-published ? 1 : 2;
             }

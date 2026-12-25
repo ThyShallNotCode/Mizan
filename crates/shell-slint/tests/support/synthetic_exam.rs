@@ -9,7 +9,9 @@
 //! a probable mis-key on form A Q12 (the key says D, the class learned B). Student numbers start
 //! with 9 (never an IAU number) and names are invented.
 //!
-//! Shared by the real-backend A11 test and the `synthetic_exam` example (screenshots).
+//! Shared by the real-backend A11 test and the `synthetic_exam` example (screenshots). Both keep
+//! the device key and the checkpoints of the exams in a temporary key folder of their own
+//! ([`private_key_dir`]).
 
 #![allow(dead_code)]
 
@@ -218,8 +220,27 @@ fn faint_id_sheet(spec: &Spec) -> usize {
     spec.sheets / 3 + 3
 }
 
+/// Gives this process a key folder of its own, in the system's temporary folder, before it
+/// grades its first exam: the device key and the checkpoints of the synthetic exams never go to
+/// the user's key folder (`OMR_KEY_DIR`, else the user's data folder), which a test cannot
+/// change for its own process. [`definition`], which every exam here is graded from, and the
+/// harness call it. The folder is kept when the process ends: it outlives every test.
+pub fn private_key_dir() {
+    static GIVEN: std::sync::Once = std::sync::Once::new();
+    GIVEN.call_once(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("omr-test-keys-")
+            .tempdir()
+            .expect("temp dir");
+        if omr_app::keys::set_key_dir(dir.path().to_path_buf()).is_ok() {
+            let _ = dir.keep();
+        }
+    });
+}
+
 /// The exam definition (keys, roster, CLOs).
 pub fn definition(spec: &Spec) -> ExamDefinition {
+    private_key_dir();
     let forms = vec!["A".to_string(), "B".to_string()];
     let mut d = ExamDefinition::new(
         spec.title,

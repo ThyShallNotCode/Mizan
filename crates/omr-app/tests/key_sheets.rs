@@ -18,6 +18,7 @@ mod common;
 use common::*;
 use omr_app::keysheet::{RowStatus, read_key_sheets, summary_html};
 use omr_app::model::{KeyRowDecision, PageStatus, ResponseStatus};
+use omr_app::store::StoreWriter;
 use omr_app::{ExamProject, FormKey, ItemKind, KeySource};
 use omr_forms::legacy::LegacyField;
 use omr_imaging::GrayImage;
@@ -459,6 +460,29 @@ fn a_named_key_sheet_without_a_marker_is_refused_never_read() {
             .any(|i| i.kind == ItemKind::Notice && i.code == "SCO-003")
     );
     p.close().unwrap();
+}
+
+/// A confirmation an older build left half saved (recorded, its exam not saved) is given again.
+#[test]
+fn a_confirmation_that_was_not_saved_is_given_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = stack(&tmp.path().join("scans"));
+    s.students.append(&mut s.keys);
+    let def = legacy_def("Final", N, &["A", "B"], KeySource::None);
+    let out = tmp.path().join("exam");
+    let p = grade(&def, &s.students, &out, 2);
+    let held = p.session.key_sheets.hold_rows.clone();
+    assert!(!held.is_empty());
+    p.close().unwrap();
+    let package = out.join("project.omrproj");
+    let mut st = StoreWriter::open(&package, "principal:test").unwrap();
+    let why = omr_store::Reason::code("ADJUDICATION");
+    st.resolve(&held, &why, "key_sheet_confirmed").unwrap();
+    st.keep().unwrap();
+    st.close().unwrap();
+    let mut p = ExamProject::open(&package, "principal:test").unwrap();
+    let r = p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    assert!(!r.held);
 }
 
 #[test]
@@ -993,4 +1017,50 @@ fn key_sheet_rows_beyond_the_question_count_are_named_in_the_summary() {
             .iter()
             .all(|n| !n.contains("question count")),
     );
+}
+
+/// The key summary an export writes names the exam's own folder in its confirming command,
+/// wherever the exports go: an export folder elsewhere (`omr export --out`) holds no project,
+/// and the command run there would fail. An exam kept in memory only has no folder to name, and
+/// its page shows no command.
+#[test]
+fn the_exported_key_summary_names_the_project_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = stack(&tmp.path().join("scans"));
+    let mut inputs = s.students.clone();
+    inputs.extend(s.keys.iter().cloned());
+    let def = legacy_def("Final", N, &["A", "B"], KeySource::None);
+    let exam = tmp.path().join("exam");
+    let mut p = grade(&def, &inputs, &exam, 2);
+    let elsewhere = tmp.path().join("for-the-instructor");
+    p.export(&elsewhere).unwrap();
+    // The commands the page shows, as a browser shows them.
+    let commands = |dir: &Path| -> Vec<String> {
+        std::fs::read_to_string(dir.join(omr_app::keysheet::SUMMARY_FILE))
+            .unwrap()
+            .split("<code>")
+            .skip(1)
+            .filter_map(|c| c.split_once("</code>").map(|(c, _)| c))
+            .filter(|c| c.starts_with("omr "))
+            .map(|c| {
+                c.replace("&quot;", "\"")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+            })
+            .collect()
+    };
+    let confirm = format!(
+        "omr key confirm --project {}",
+        omr_app::export::shell_arg(&exam)
+    );
+    assert_eq!(commands(&exam), vec![confirm.clone()]);
+    assert_eq!(commands(&elsewhere), vec![confirm]);
+    p.close().unwrap();
+    let mut r = read_key_sheets(&def, &s.keys, 1).unwrap();
+    let memory = tmp.path().join("in-memory");
+    r.export(&memory).unwrap();
+    let html = std::fs::read_to_string(memory.join(omr_app::keysheet::SUMMARY_FILE)).unwrap();
+    assert!(html.contains("Not confirmed yet"));
+    assert!(commands(&memory).is_empty() && !html.contains("Then confirm"));
 }

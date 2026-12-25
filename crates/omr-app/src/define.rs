@@ -7,7 +7,7 @@
 use crate::AppError;
 use crate::exam::{
     self, ExamDefinition, FormKey, IdSchemeChoice, KeySheetRule, KeySource, MultiReviewPolicy,
-    RosterStudent, SetupField, TemplateChoice,
+    RosterFile, RosterStudent, SetupField, TemplateChoice,
 };
 use crate::remark::RemarkImport;
 use omr_model::CancelMode;
@@ -160,13 +160,16 @@ pub fn printed(sheet: &Sheet) -> Result<PrintedSheet, AppError> {
             })
         }
         Sheet::Spec(p) => {
-            let v: serde_json::Value =
-                serde_json::from_slice(&read(p, "sheet spec")?).map_err(|e| {
-                    AppError::Definition(format!(
-                        "{}: not JSON ({e}); give the spec file `omr sheet render` printed from",
-                        p.display()
-                    ))
-                })?;
+            // Read as the key and roster files are (`exam::decode_text`): Windows PowerShell 5.1
+            // saves `omr templates --example-spec > spec.json` as UTF-16, and Notepad may put a
+            // byte-order mark before UTF-8.
+            let text = exam::decode_text(&read(p, "sheet spec")?);
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+                AppError::Definition(format!(
+                    "{}: not JSON ({e}); give the spec file `omr sheet render` printed from",
+                    p.display()
+                ))
+            })?;
             let (t, key) = match v.get("template") {
                 Some(t) => (
                     t.clone(),
@@ -206,8 +209,9 @@ pub fn printed(sheet: &Sheet) -> Result<PrintedSheet, AppError> {
 fn read(p: &Path, what: &str) -> Result<Vec<u8>, AppError> {
     std::fs::read(p).map_err(|e| {
         AppError::Input(format!(
-            "{} ({what}): {e}; check the path of the file",
-            p.display()
+            "{} ({what}): {}; check the path of the file",
+            p.display(),
+            crate::export::read_words(p, &e)
         ))
     })
 }
@@ -277,8 +281,7 @@ pub fn define(i: &Inputs) -> Result<(ExamDefinition, Vec<String>), AppError> {
                 return Err(AppError::Definition(format!(
                     "{path}: the sheet spec sets no cancel_mode, so the marking convention \
                      printed on the sheets is unknown (lint L14); set `cancel_mode` in the spec \
-                     to the one the sheets print (erase_only, cross_cancels or \
-                     fill_cancels_check)"
+                     to the one the sheets print (EraseOnly, CrossCancels or FillCancelsCheck)"
                 )));
             }
         },
@@ -403,7 +406,7 @@ pub fn define(i: &Inputs) -> Result<(ExamDefinition, Vec<String>), AppError> {
     }
     if let Some(r) = &i.roster {
         warnings.extend(
-            d.import_roster(read_roster_path(r)?)?
+            d.import_roster_file(read_roster_file(r)?)?
                 .iter()
                 .map(|w| crate::export::mask_numbers(w)),
         );
@@ -417,8 +420,17 @@ pub fn define(i: &Inputs) -> Result<(ExamDefinition, Vec<String>), AppError> {
     Ok((d, warnings))
 }
 
-/// The roster rows of a CSV or `.xlsx` file (before the exam's scheme repairs them).
+/// The roster rows of a CSV or `.xlsx` file (before the exam's scheme repairs them), read as
+/// what the file holds, whatever its name ([`read_roster_file`] without the students' lines).
 pub fn read_roster_path(r: &Path) -> Result<Vec<RosterStudent>, AppError> {
+    read_roster_file(r).map(|f| f.students)
+}
+
+/// The roster of a CSV or `.xlsx` file (before the exam's scheme repairs it), with each
+/// student's line in the file, read as what the file holds, whatever its name: a workbook
+/// saved under another name is read as a workbook, and a PDF or an image is refused for what it
+/// is.
+pub fn read_roster_file(r: &Path) -> Result<RosterFile, AppError> {
     let ext = r
         .extension()
         .and_then(|e| e.to_str())
@@ -431,11 +443,20 @@ pub fn read_roster_path(r: &Path) -> Result<Vec<RosterStudent>, AppError> {
         )));
     }
     let bytes = read(r, "roster")?;
-    if ext == "xlsx" {
-        exam::read_roster_xlsx(&bytes)
-    } else {
-        exam::read_roster_csv(&bytes)
+    if bytes.starts_with(exam::ZIP_START) {
+        return RosterFile::from_xlsx(&bytes);
     }
+    if let Some(kind) = exam::not_text(&bytes) {
+        let name = r.file_name().map_or_else(
+            || r.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        return Err(AppError::Input(format!(
+            "{name} is {kind}: Mizan reads a roster from an Excel workbook (.xlsx) or a CSV \
+             file; save or export the class list as one of those"
+        )));
+    }
+    RosterFile::from_csv(&bytes)
 }
 
 /// A replacement answer key read from `path` for the exam `def` (the same reading as the key
@@ -524,6 +545,36 @@ mod tests {
     }
 
     #[test]
+    fn a_roster_is_read_by_what_the_file_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        // A workbook saved under a CSV name is read as the workbook it is.
+        let mut wb = rust_xlsxwriter::Workbook::new();
+        let ws = wb.add_worksheet();
+        ws.write_string(0, 0, "Student ID").unwrap();
+        ws.write_string(0, 1, "Name").unwrap();
+        ws.write_string(1, 0, "900000001").unwrap();
+        ws.write_string(1, 1, "Test One").unwrap();
+        let named_csv = dir.path().join("class list.csv");
+        std::fs::write(&named_csv, wb.save_to_buffer().unwrap()).unwrap();
+        let rows = read_roster_path(&named_csv).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].id.as_str(), rows[0].name.as_str()),
+            ("900000001", "Test One")
+        );
+        // A class list printed to PDF is refused for what it is, naming the file and what Mizan
+        // reads instead.
+        let pdf = dir.path().join("roster.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").unwrap();
+        let e = read_roster_path(&pdf).unwrap_err().to_string();
+        assert!(
+            e.contains("roster.pdf is a PDF") && e.contains("(.xlsx)") && e.contains("CSV"),
+            "{e}"
+        );
+        assert!(!e.contains("no column titled"), "{e}");
+    }
+
+    #[test]
     fn a_missing_key_file_names_the_file_and_what_to_do() {
         let mut i = Inputs::new(Sheet::Template("iau-ccsit-v1".into()), 20);
         i.key = Some("/nonexistent/key.csv".into());
@@ -532,5 +583,102 @@ mod tests {
             e.contains("answer key") && e.contains("check the path"),
             "{e}"
         );
+        // what went wrong in words, never the system's error number
+        assert!(
+            e.contains("/nonexistent/key.csv (answer key): no such file or folder; "),
+            "{e}"
+        );
+        assert!(!e.contains("(os error"), "{e}");
+    }
+
+    /// An own sheet's spec file as `omr sheet render` keeps it, printing `cancel`.
+    fn spec_json(cancel: Option<CancelMode>) -> String {
+        let mut s = omr_forms::TemplateSpec::standard(
+            omr_model::ExamId(uuid::Uuid::from_u128(
+                0x0190_aaaa_bbbb_7ccc_8ddd_0000_0000_0042,
+            )),
+            20,
+            4,
+            CancelMode::EraseOnly,
+        );
+        s.cancel_mode = cancel;
+        let json = serde_json::json!({"template": s, "exam_key_hex": "6b".repeat(32)});
+        serde_json::to_string_pretty(&json).unwrap()
+    }
+
+    /// A spec file as Windows PowerShell 5.1 writes it (`omr templates --example-spec >
+    /// spec.json`: UTF-16, low byte first, after a byte-order mark, with Windows line ends), or
+    /// as Notepad saves it in UTF-16 high byte first, is read as the same sheet as the file in
+    /// plain UTF-8.
+    #[test]
+    fn a_utf16_spec_with_a_bom_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = spec_json(Some(CancelMode::EraseOnly));
+        let plain = dir.path().join("plain.json");
+        std::fs::write(&plain, &json).unwrap();
+        let want = printed(&Sheet::Spec(plain)).unwrap();
+        for big_endian in [false, true] {
+            let mut bytes = if big_endian {
+                vec![0xFE, 0xFF]
+            } else {
+                vec![0xFF, 0xFE]
+            };
+            for unit in json.replace('\n', "\r\n").encode_utf16() {
+                bytes.extend(if big_endian {
+                    unit.to_be_bytes()
+                } else {
+                    unit.to_le_bytes()
+                });
+            }
+            let p = dir.path().join(format!("spec-{big_endian}.json"));
+            std::fs::write(&p, bytes).unwrap();
+            assert_eq!(printed(&Sheet::Spec(p.clone())).unwrap(), want);
+            let (d, _) = define(&Inputs::new(Sheet::Spec(p), 20)).unwrap();
+            assert_eq!(d.cancel_mode, CancelMode::EraseOnly);
+        }
+    }
+
+    /// A spec file Notepad saved as UTF-8 with a byte-order mark is read as the same sheet as the
+    /// file without one.
+    #[test]
+    fn a_utf8_spec_with_a_bom_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = spec_json(Some(CancelMode::CrossCancels));
+        let plain = dir.path().join("plain.json");
+        std::fs::write(&plain, &json).unwrap();
+        let marked = dir.path().join("marked.json");
+        std::fs::write(
+            &marked,
+            [b"\xEF\xBB\xBF".as_slice(), json.as_bytes()].concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            printed(&Sheet::Spec(marked.clone())).unwrap(),
+            printed(&Sheet::Spec(plain)).unwrap()
+        );
+        let (d, _) = define(&Inputs::new(Sheet::Spec(marked), 20)).unwrap();
+        assert_eq!(d.cancel_mode, CancelMode::CrossCancels);
+    }
+
+    /// A spec that sets no marking convention is refused naming the values its `cancel_mode`
+    /// takes, spelled as a spec file spells them (`"cancel_mode": "EraseOnly"`).
+    #[test]
+    fn a_spec_without_a_cancel_mode_is_refused_naming_the_values_it_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("unset.json");
+        std::fs::write(&p, spec_json(None)).unwrap();
+        let e = define(&Inputs::new(Sheet::Spec(p), 20))
+            .unwrap_err()
+            .to_string();
+        for mode in [
+            CancelMode::EraseOnly,
+            CancelMode::CrossCancels,
+            CancelMode::FillCancelsCheck,
+        ] {
+            let spelled = serde_json::to_value(mode).unwrap();
+            let spelled = spelled.as_str().unwrap();
+            assert!(e.contains(spelled), "{spelled} is not named: {e}");
+        }
+        assert!(!e.contains("erase_only"), "{e}");
     }
 }

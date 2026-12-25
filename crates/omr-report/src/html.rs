@@ -10,10 +10,10 @@
 //! an ink line.
 
 use crate::error::ReportError;
-use crate::items::{band_name, flag_label, flag_order};
+use crate::items::{band_name, flag_label, flag_order, set_version};
 use crate::meta::Language;
-use crate::results::ResultsTable;
-use crate::text::{exact_str, float_str, html_escape, option_code};
+use crate::results::{ResultsTable, status_words};
+use crate::text::{exact_str, float_str, html_escape, option_code, pct, points, utc_time};
 use omr_analytics::{AnalyticsReport, Discrimination, TestStats};
 use omr_outcomes::{AttainmentResult, CloSet};
 use omr_scoring::{Exact, GradeScale};
@@ -91,19 +91,23 @@ struct Text {
     attained: &'static str,
     not_attained: &'static str,
     target: &'static str,
+    booklet: &'static str,
+    not_on_roster: &'static str,
 }
 
+// The tile labels are written in capitals, as the window writes them: a style sheet that
+// upper-cases them would turn α into a capital alpha.
 const EN: Text = Text {
     lang: "en",
     dir: "ltr",
-    students: "Students",
-    mean: "Mean",
-    median: "Median",
+    students: "STUDENTS",
+    mean: "MEAN",
+    median: "MEDIAN",
     sd: "SD",
-    pass_rate: "Pass rate",
-    alpha: "Cronbach α",
+    pass_rate: "PASS RATE",
+    alpha: "CRONBACH α",
     sem: "SEM",
-    open_exceptions: "Open exceptions",
+    open_exceptions: "OPEN EXCEPTIONS",
     distribution: "Grade distribution",
     clo: "CLO attainment",
     items: "Item analysis",
@@ -116,6 +120,8 @@ const EN: Text = Text {
     attained: "Attained",
     not_attained: "Not attained",
     target: "Target",
+    booklet: "booklet",
+    not_on_roster: "not on the roster · the sheet reads",
 };
 
 const AR: Text = Text {
@@ -141,6 +147,8 @@ const AR: Text = Text {
     attained: "متحقق",
     not_attained: "غير متحقق",
     target: "المستهدف",
+    booklet: "الكراسة",
+    not_on_roster: "ليس في قائمة الطلاب · الرقم المقروء من الورقة",
 };
 
 const CSS: &str = r#":root{color-scheme:light dark;
@@ -168,7 +176,7 @@ h2{font-size:16px;font-weight:600;margin:0 0 12px}
 .mono,td.num,.id{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:12px 0}
 .tile{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px}
-.tile .k{font-size:11px;font-weight:600;letter-spacing:.6px;text-transform:uppercase;color:var(--ink-2)}
+.tile .k{font-size:11px;font-weight:600;letter-spacing:.6px;color:var(--ink-2)}
 .tile .v{font-size:24px;font-weight:600}
 .tile .s{font-size:12px;color:var(--ink-3)}
 section.card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px;margin:16px 0}
@@ -178,6 +186,7 @@ table{border-collapse:collapse;width:100%}
 th,td{padding:4px 8px;border-bottom:1px solid var(--border);text-align:start;vertical-align:top}
 th{background:var(--sunken);font-size:12px;font-weight:600;color:var(--ink-2)}
 td.num,th.num{text-align:end}
+td.num,td.q{white-space:nowrap}
 .scroll{overflow-x:auto}
 details summary{cursor:pointer;color:var(--primary);margin-top:8px}
 svg text{fill:var(--ink);font-family:var(--sans)}
@@ -208,7 +217,7 @@ svg .fail-word{fill:var(--error);font-size:10px;font-weight:600}
 footer.prov{margin:24px 0 8px;padding-top:8px;border-top:1px solid var(--border);color:var(--ink-2);font-size:12px}
 footer.prov dl{display:grid;grid-template-columns:max-content 1fr;gap:2px 12px;margin:8px 0}
 footer.prov dt{font-weight:600}
-@media print{body{background:#fff}section.card,.tile{border-color:#999}.classification{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
+@media print{body{background:#fff}section.card,.tile{border-color:#999}.classification{-webkit-print-color-adjust:exact;print-color-adjust:exact}.scroll{overflow:visible}td.flags .pill{white-space:normal;overflow-wrap:anywhere}}
 "#;
 
 const LOCK: &str = r#"<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="7" width="10" height="8" rx="1.5" fill="currentColor"/><path d="M5 7V5a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>"#;
@@ -249,14 +258,20 @@ impl HtmlReport<'_> {
         let t = self.t();
         let mut h = String::with_capacity(32 * 1024);
         let label = esc(&m.classification.label());
+        // the build that wrote it, when the caller names it
+        let generator = m
+            .program
+            .clone()
+            .unwrap_or_else(|| format!("Mizan {}", env!("CARGO_PKG_VERSION")));
         let _ = write!(
             h,
             "<!DOCTYPE html>\n<html lang=\"{}\" dir=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
              <meta name=\"classification\" content=\"{label}\">\n\
-             <meta name=\"generator\" content=\"omr-report\">\n<title>{}</title>\n<style>\n{CSS}</style>\n</head>\n<body>\n",
+             <meta name=\"generator\" content=\"{}\">\n<title>{}</title>\n<style>\n{CSS}</style>\n</head>\n<body>\n",
             t.lang,
             t.dir,
+            esc(&generator),
             esc(&m.title),
         );
         let _ = write!(
@@ -328,8 +343,9 @@ impl HtmlReport<'_> {
             parts.push(format!("<span dir=\"auto\">{}</span>", esc(x)));
         }
         parts.push(format!(
-            "<time class=\"mono\" datetime=\"{0}\">{0}</time>",
-            esc(&m.snapshot_utc)
+            "<time class=\"mono\" datetime=\"{}\">{}</time>",
+            esc(&m.snapshot_utc),
+            esc(&utc_time(&m.snapshot_utc))
         ));
         let _ = write!(
             h,
@@ -351,7 +367,6 @@ impl HtmlReport<'_> {
     fn stats(&self, h: &mut String) {
         let t = self.t();
         let rows = &self.results.rows;
-        let d = self.results.decimals;
         let mut pcts: Vec<Exact> = rows.iter().filter_map(|r| r.percent).collect();
         pcts.sort();
         let graded = pcts.len();
@@ -362,18 +377,21 @@ impl HtmlReport<'_> {
             &graded.to_string(),
             &format!("of {} listed", rows.len()),
         );
+        // The window's decimals: mean 1, median 0, SD 1 (percentage points), pass rate 1.
         if graded > 0 {
             let n = Exact::from_integer(graded as i128);
             let mean: Exact = pcts.iter().copied().sum::<Exact>() / n;
             let mf = to_f(&mean);
             let var = pcts.iter().map(|x| (to_f(x) - mf).powi(2)).sum::<f64>() / graded as f64;
-            Self::tile(h, t.mean, &format!("{}%", exact_str(&mean, d)), "");
-            let med = median(&pcts).map(|x| exact_str(&x, d)).unwrap_or_default();
-            Self::tile(h, t.median, &format!("{med}%"), "");
+            Self::tile(h, t.mean, &pct(exact_str(&mean, 1)), "");
+            let med = median(&pcts)
+                .map(|x| pct(exact_str(&x, 0)))
+                .unwrap_or_default();
+            Self::tile(h, t.median, &med, "");
             Self::tile(
                 h,
                 t.sd,
-                &float_str(var.sqrt(), d as usize).unwrap_or_default(),
+                &float_str(var.sqrt(), 1).unwrap_or_default(),
                 "population SD",
             );
             let pass = rows.iter().filter(|r| r.passing == Some(true)).count();
@@ -381,30 +399,47 @@ impl HtmlReport<'_> {
             Self::tile(
                 h,
                 t.pass_rate,
-                &format!("{}%", exact_str(&rate, 1)),
+                &pct(exact_str(&rate, 1)),
                 &format!("{pass} of {graded}"),
             );
         }
         if let Some(ts) = self.test {
+            // α and SEM are one item set's: when the versions print their own items there is
+            // one set per version, and the captions say whose.
+            let version = self
+                .items
+                .filter(|r| r.tests.len() > 1)
+                .and_then(|r| set_version(r, ts));
+            let caption = |s: String| match &version {
+                Some(v) if s.is_empty() => format!("version {v}"),
+                Some(v) => format!("version {v} · {s}"),
+                None => s,
+            };
             if let Some(a) = ts.alpha {
                 let ci = ts
                     .alpha_ci
                     .and_then(|(l, u)| {
                         Some(format!(
-                            "Feldt 95% CI {}–{}",
+                            "Feldt {} CI {}–{}",
+                            pct(95),
                             float_str(l, 2)?,
                             float_str(u, 2)?
                         ))
                     })
                     .unwrap_or_default();
-                Self::tile(h, t.alpha, &float_str(a, 2).unwrap_or_default(), &ci);
+                Self::tile(
+                    h,
+                    t.alpha,
+                    &float_str(a, 2).unwrap_or_default(),
+                    &caption(ci),
+                );
             }
             if let Some(s) = ts.sem {
                 Self::tile(
                     h,
                     t.sem,
-                    &float_str(s, 2).unwrap_or_default(),
-                    "raw-score points",
+                    &float_str(s, 1).unwrap_or_default(),
+                    &caption("raw-score points".into()),
                 );
             }
         }
@@ -482,7 +517,7 @@ impl HtmlReport<'_> {
         );
         let _ = write!(
             h,
-            "<div class=\"sub\">{} · GPA basis 5.00</div>\n<details><summary>{}</summary>\n\
+            "<div class=\"sub\">{} · GPA out of 5</div>\n<details><summary>{}</summary>\n\
              <table><thead><tr><th>{}</th><th></th><th class=\"num\">{}</th><th class=\"num\">{}</th></tr></thead><tbody>\n",
             esc(&self.scale.name),
             esc(t.table_view),
@@ -498,10 +533,11 @@ impl HtmlReport<'_> {
             };
             let _ = writeln!(
                 h,
-                "<tr><td>{}</td><td lang=\"ar\" dir=\"auto\">{}</td><td class=\"num\">{}</td><td class=\"num\">{p}%</td></tr>",
+                "<tr><td>{}</td><td lang=\"ar\" dir=\"auto\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
                 esc(&b.letter),
                 esc(&b.arabic),
-                b.count
+                b.count,
+                pct(p)
             );
         }
         h.push_str("</tbody></table>\n</details>\n</section>\n");
@@ -533,7 +569,7 @@ impl HtmlReport<'_> {
                         let p = to_f(x) * 100.0;
                         (
                             p.clamp(0.0, 100.0),
-                            format!("{}%", exact_str(&(x * Exact::from_integer(100)), 1)),
+                            pct(exact_str(&(x * Exact::from_integer(100)), 1)),
                         )
                     }
                     None => (0.0, "—".into()),
@@ -542,7 +578,8 @@ impl HtmlReport<'_> {
                 let ci_txt = ci
                     .and_then(|(l, u)| {
                         Some(format!(
-                            " (95% CI {}–{})",
+                            " ({} CI {}–{})",
+                            pct(95),
                             float_str((l * 100.0).clamp(0.0, 100.0), 1)?,
                             float_str((u * 100.0).clamp(0.0, 100.0), 1)?
                         ))
@@ -550,9 +587,10 @@ impl HtmlReport<'_> {
                     .unwrap_or_default();
                 format!(
                     "<div class=\"mlabel\"><span>{name}</span><span class=\"mono\">{txt}{ci_txt}</span></div>\
-                     <div class=\"meter\" role=\"img\" aria-label=\"{name} {txt}, {} {target:.0}%\"><div class=\"fill {cls}\" style=\"width:{w:.1}%\"></div>\
+                     <div class=\"meter\" role=\"img\" aria-label=\"{name} {txt}, {} {}\"><div class=\"fill {cls}\" style=\"width:{w:.1}%\"></div>\
                      <div class=\"target\" style=\"inset-inline-start:{target:.1}%\"></div></div>",
-                    esc(t.target)
+                    esc(t.target),
+                    pct(format_args!("{target:.0}"))
                 )
             };
             let verdict = match r.attained {
@@ -561,9 +599,12 @@ impl HtmlReport<'_> {
                 None => "<span class=\"pill info\">Not assessed</span>".to_string(),
             };
             let badge = if r.indistinguishable {
-                "<br><span class=\"pill warn\">± ≈ target (95% CI)</span>"
+                format!(
+                    "<br><span class=\"pill warn\">± ≈ target ({} CI)</span>",
+                    pct(95)
+                )
             } else {
-                ""
+                String::new()
             };
             let _ = writeln!(
                 h,
@@ -682,8 +723,8 @@ impl HtmlReport<'_> {
                 .collect();
             let _ = writeln!(
                 h,
-                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{rir}</td><td>{band}</td>\
-                 <td title=\"{}\">{spark}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+                "<tr><td class=\"q\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{rir}</td><td>{band}</td>\
+                 <td title=\"{}\">{spark}</td><td class=\"num\">{}</td><td class=\"flags\">{}</td></tr>",
                 esc(&s.label),
                 s.n,
                 s.p.and_then(|p| float_str(p, 2))
@@ -710,23 +751,49 @@ impl HtmlReport<'_> {
              </tr></thead><tbody>\n",
             esc(t.results),
             esc(&hd[0]),
-            esc(&hd[1]),
             esc(&hd[2]),
             esc(&hd[4]),
-            esc(&hd[5]),
             esc(&hd[6]),
+            esc(&hd[7]),
             esc(&hd[8]),
-            esc(&hd[9]),
-            esc(&hd[10])
+            esc(&hd[10]),
+            esc(&hd[11]),
+            esc(&hd[12])
         );
+        // One name cell: the name, then the Arabic name, marked as Arabic.
+        let arabic = |a: &str| format!("<span lang=\"ar\" dir=\"auto\">{}</span>", esc(a));
         for r in &self.results.rows {
+            let name = match (
+                r.name.as_deref().filter(|n| !n.is_empty()),
+                r.name_ar.as_deref().filter(|n| !n.is_empty()),
+            ) {
+                (Some(n), Some(a)) => format!("{} · {}", esc(n), arabic(a)),
+                (Some(n), None) => esc(n),
+                (None, Some(a)) => arabic(a),
+                (None, None) => match &r.id_on_sheet {
+                    // A student the roster does not name: what the sheet reads, left to right
+                    // in either language, a mark among its digits included.
+                    Some(id) => format!(
+                        "{} <bdi dir=\"ltr\">{}</bdi>",
+                        esc(t.not_on_roster),
+                        esc(id)
+                    ),
+                    None => String::new(),
+                },
+            };
+            // A row without a student number is named by its booklet.
+            let (id, id_dir) = match (&r.student_id, r.booklet) {
+                (Some(s), _) => (esc(s), "ltr"),
+                (None, 0) => (String::new(), "ltr"),
+                (None, b) => (format!("{} {b}", esc(t.booklet)), "auto"),
+            };
             let score = match (&r.raw, &r.max) {
-                (Some(a), Some(b)) => format!("{} / {}", exact_str(a, 2), exact_str(b, 2)),
+                (Some(a), Some(b)) => format!("{} / {}", points(a), points(b)),
                 _ => String::new(),
             };
             let status = match r.status.as_str() {
                 "scored" => String::new(),
-                s => format!("<span class=\"pill warn\">{}</span>", esc(s)),
+                s => format!("<span class=\"pill warn\">{}</span>", esc(status_words(s))),
             };
             let letter_cls = if r.passing == Some(false) {
                 " class=\"neg\""
@@ -735,10 +802,8 @@ impl HtmlReport<'_> {
             };
             let _ = writeln!(
                 h,
-                "<tr><td class=\"id\" dir=\"ltr\">{}</td><td dir=\"auto\">{}</td><td dir=\"auto\">{}</td><td>{}</td><td>{status}</td>\
+                "<tr><td class=\"id\" dir=\"{id_dir}\">{id}</td><td dir=\"auto\">{name}</td><td dir=\"auto\">{}</td><td>{}</td><td>{status}</td>\
                  <td class=\"num\">{score}</td><td class=\"num\">{}</td><td{letter_cls}>{}</td><td lang=\"ar\" dir=\"auto\">{}</td></tr>",
-                esc(r.student_id.as_deref().unwrap_or("")),
-                esc(r.name.as_deref().unwrap_or("")),
                 esc(r.section.as_deref().unwrap_or("")),
                 esc(&r.form),
                 r.percent

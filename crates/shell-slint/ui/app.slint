@@ -6,8 +6,8 @@
 // the screens, whose layout depends on the width), which Slint 1.18 deprecates and may panic on.
 
 import {
-    Theme, Tone, NavRail, NavItem, PrimaryButton, SecondaryButton, Button, ButtonKind,
-    IconButton,
+    Theme, Motion, Tone, NavRail, NavItem, PrimaryButton, SecondaryButton, Button, ButtonKind,
+    IconButton, FloatingSurface,
 } from "theme.slint";
 import { App, Shortcuts, ExamsVM, SetupVM, ScanVM, ReviewVM, ResultsVM, OutcomesVM, RemarkVM, Page } from "state.slint";
 import { Icons, Centered } from "widgets.slint";
@@ -21,22 +21,19 @@ import { SettingsScreen } from "screens/settings.slint";
 import { Palette } from "std-widgets.slint";
 
 export { Theme, App, Shortcuts, ExamsVM, SetupVM, ScanVM, ReviewVM, ResultsVM, OutcomesVM, RemarkVM, Page }
+// the toolkit's palette: a test reads the scheme the lists' scrollbars are drawn in
+export { Palette }
 
 // The end of a background run (a new exam graded, scans added, a roster), on every screen: what
 // happened, what waits, and the next steps, the primary first. Dismissed with × or Escape, or by
 // a step that leads to another screen. It sits above the status bar, in room every screen gives
 // up for it (App.notice-room), so it never lies over a control.
-component Notice inherits Rectangle {
+component Notice inherits FloatingSurface {
     // a button of it is pressed: the keyboard goes back to the window before the notice (and the
     // button) may go away
     callback stepping();
-    background: Theme.surface-raised;
-    border-radius: Theme.radius-lg;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-blur: Theme.shadow-2-blur;
-    drop-shadow-offset-y: Theme.shadow-2-offset;
-    drop-shadow-color: Theme.shadow-2-color;
+    // the end of a run raises it, not a click or a key: it fades in
+    fades: true;
     accessible-role: AccessibleRole.groupbox;
     accessible-label: App.notice-title;
     accessible-description: App.notice-text;
@@ -46,6 +43,19 @@ component Notice inherits Rectangle {
     accessible-value: App.notice-title;
     // a press on its background never reaches the screen underneath
     TouchArea { }
+    // Escape from a button of it dismisses it as × does (with Alt or Meta, as in the window, it is
+    // no command)
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape && !event.modifiers.alt && !event.modifiers.meta) {
+                root.stepping();
+                App.notice-action(-1);
+                return accept;
+            }
+            return reject;
+        }
     HorizontalLayout {
         padding-left: Theme.space-lg;
         padding-right: Theme.space-md;
@@ -101,6 +111,7 @@ component Notice inherits Rectangle {
             }
         }
     }
+    }
 }
 
 // Closing the window while a run is in progress asks first: keep it running, or cancel it and
@@ -118,18 +129,13 @@ component CloseConfirm inherits Rectangle {
             return accept;
         }
     }
-    card := Rectangle {
+    // the dialog and its scrim appear at once
+    card := FloatingSurface {
+        fades: false;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 3;
         width: 520px;
         height: self.preferred-height;
-        background: Theme.surface-raised;
-        border-radius: Theme.radius-lg;
-        border-width: 1px;
-        border-color: Theme.border-strong;
-        drop-shadow-blur: Theme.shadow-2-blur;
-        drop-shadow-offset-y: Theme.shadow-2-offset;
-        drop-shadow-color: Theme.shadow-2-color;
         accessible-role: AccessibleRole.groupbox;
         accessible-label: "Close Mizan?";
         accessible-description: App.close-text;
@@ -204,7 +210,7 @@ component CloseConfirm inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "Mizan";
+    title: App.window-title;
     icon: @image-url("assets/icon.svg");
     preferred-width: 1440px;
     preferred-height: 900px;
@@ -221,6 +227,8 @@ export component AppWindow inherits Window {
     init => {
         self.win-w = self.width;
         self.win-h = self.height;
+        // std-widgets in the theme the window starts in; `changed dark` below follows it
+        Palette.color-scheme = self.dark ? ColorScheme.dark : ColorScheme.light;
     }
     changed width => {
         self.win-w = self.width;
@@ -246,7 +254,8 @@ export component AppWindow inherits Window {
     }
 
     // A control that had the keyboard goes away with what holds it (the notice, the close
-    // dialog): the keyboard goes back to the window, and on Review to its canvas.
+    // dialog, a Results bar whose button is off): the keyboard goes back to the window, and on
+    // Review to its canvas.
     function keys-back() {
         root-keys.focus();
         if (App.page == Page.review) {
@@ -276,8 +285,14 @@ export component AppWindow inherits Window {
     }
 
     root-keys := FocusScope {
+        focus-on-tab-navigation: false;
+        // every key, before the control with the focus sees it: nothing a key does animates
+        capture-key-pressed(event) => {
+            Motion.by-pointer = false;
+            return reject;
+        }
         key-pressed(event) => {
-            if (App.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt, event.modifiers.meta)) {
+            if (App.key(event.text, event.modifiers.control, event.modifiers.shift, event.modifiers.alt, event.modifiers.meta, event.repeat)) {
                 return accept;
             }
             return reject;
@@ -365,6 +380,25 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
                 }
+                // a test build, one the university has not signed, is never mistaken for a
+                // release: a mark on every screen, as the demo has (whose own mark stands alone)
+                if App.test-build && !App.demo: Rectangle {
+                    height: 44px;
+                    border-radius: Theme.radius-sm;
+                    border-width: 1px;
+                    border-color: Theme.nav-accent;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Test build: not signed by the university";
+                    Text {
+                        text: "TEST\nBUILD";
+                        color: Theme.nav-accent;
+                        font-size: Theme.text-xs;
+                        font-weight: Theme.weight-semibold;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.none;
+                    }
+                }
                 NavItem {
                     icon: Icons.settings;
                     label: "Settings";
@@ -398,6 +432,9 @@ export component AppWindow inherits Window {
                 horizontal-stretch: 1;
                 win-w: root.win-w;
                 win-h: root.win-h;
+                keys-back => {
+                    root.keys-back();
+                }
             }
             if App.page == Page.outcomes: OutcomesScreen {
                 horizontal-stretch: 1;
@@ -454,7 +491,7 @@ export component AppWindow inherits Window {
 export component ErrorWindow inherits Window {
     in property <string> heading: "Mizan cannot start";
     in property <string> message;
-    callback close();
+    callback close-requested();
     title: "Mizan";
     icon: @image-url("assets/icon.svg");
     preferred-width: 600px;
@@ -484,7 +521,7 @@ export component ErrorWindow inherits Window {
             PrimaryButton {
                 text: "Close";
                 clicked => {
-                    root.close();
+                    root.close-requested();
                 }
             }
         }

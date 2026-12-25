@@ -5,7 +5,7 @@
 use crate::error::ReportError;
 use crate::meta::ReportMeta;
 use crate::table::{Cell, Row, Sheet, write_csv, write_xlsx};
-use crate::text::{float_str, option_code};
+use crate::text::{float_str, option_code, pct};
 use omr_analytics::{
     AlphaBand, AnalyticsReport, Confidence, Discrimination, ItemFlag, ItemStats, Rule, SmallN,
     TestStats,
@@ -68,9 +68,28 @@ pub fn flag_label(f: &ItemFlag) -> String {
     };
     let stability = f
         .stability
-        .map(|s| format!(" [fires in {:.0} % of bootstrap resamples]", s * 100.0))
+        .map(|s| {
+            format!(
+                " [fires in {} of bootstrap resamples]",
+                pct(format_args!("{:.0}", s * 100.0))
+            )
+        })
         .unwrap_or_default();
     format!("{code}{}{conf}{stability}", f.rule.message(f.option))
+}
+
+/// The exam version of an item set: the letter before `-Q` in its items' labels (`A-Q12` →
+/// `A`, as omr-app labels the items of a version with its own key); `None` when they carry no
+/// version (one version, or versions that share their items).
+pub fn set_version(report: &AnalyticsReport, set: &TestStats) -> Option<String> {
+    let version = |i: usize| {
+        let label = &report.items.iter().find(|s| s.item == i)?.label;
+        let (v, q) = label.rsplit_once("-Q")?;
+        (!v.is_empty() && !q.is_empty() && q.bytes().all(|b| b.is_ascii_digit())).then_some(v)
+    };
+    let mut versions = set.items.iter().map(|&i| version(i));
+    let first = versions.next()??;
+    versions.all(|v| v == Some(first)).then(|| first.to_owned())
 }
 
 /// The 1-based place of each item's highest flag of ranks 1–4 in the ranked list (§12.2: by
@@ -201,25 +220,31 @@ impl ItemAnalysis<'_> {
             headers: vec![header],
             rows,
             notes: vec![
-                "p = difficulty; D = upper-lower 27% (hidden below N = 50); r_pb uncorrected \
-                 point-biserial; r_ir corrected item-rest r with Fisher-z 95% CI (§12.1) and, \
-                 below N = 1,000, the percentile 95% CI over 1,000 bootstrap resamples (§12.3; \
-                 blank when r_ir is undefined in more than 10% of them)."
+                format!(
+                    "p = difficulty; D = upper-lower {} (hidden below N = 50); r_pb uncorrected \
+                     point-biserial; r_ir corrected item-rest r with Fisher-z {ci} CI and, below \
+                     N = 1,000, the percentile {ci} CI over 1,000 bootstrap resamples (blank when \
+                     r_ir is undefined in more than {} of them).",
+                    pct(27),
+                    pct(10),
+                    ci = pct(95)
+                ),
+                "Flags: in order of rank, then stability. A probable mis-key must be \
+                 acknowledged before release; one marked (proposed) is a weaker signal and does \
+                 not block."
                     .into(),
-                "Flags: §12.2 messages; flag order = rank, then stability. A probable mis-key \
-                 (SCO-001) must be acknowledged before release; one marked (proposed) is low \
-                 confidence (SCO-002, not blocking)."
-                    .into(),
-                "Advisory statistics: nothing here changes a score (§12).".into(),
+                "Advisory statistics: nothing here changes a score.".into(),
             ],
             rtl: false,
             widths,
+            print_cols: None,
         }
     }
 
-    /// Test-summary sheet (one row per item-set class).
+    /// Test-summary sheet (one row per item-set class, first the version it covers, or `All`).
     pub fn tests_sheet(&self) -> Sheet {
         let header: Vec<String> = [
+            "Version",
             "Items",
             "N",
             "Mean",
@@ -249,6 +274,7 @@ impl ItemAnalysis<'_> {
             .map(|t: &TestStats| {
                 let s = &t.summary;
                 Row::new(vec![
+                    Cell::text(set_version(self.report, t).unwrap_or_else(|| "All".into())),
                     Cell::Int(t.items.len() as i64),
                     Cell::Int(t.n as i64),
                     f3(Some(s.mean)),
@@ -275,11 +301,13 @@ impl ItemAnalysis<'_> {
             title: format!("{} — test summary", self.meta.title),
             headers: vec![header],
             rows,
-            notes: vec![
-                "Population variance (÷N); α with the Feldt 95% CI; SEM = σ·√(1 − α).".into(),
-            ],
+            notes: vec![format!(
+                "Population variance (÷N); α with the Feldt {} CI; SEM = σ·√(1 − α).",
+                pct(95)
+            )],
             rtl: false,
-            widths: vec![7.0; 18],
+            widths: vec![7.0; 19],
+            print_cols: None,
         }
     }
 
@@ -333,6 +361,7 @@ impl ItemAnalysis<'_> {
             notes: vec![],
             rtl: false,
             widths: vec![8.0, 6.0, 9.0, 24.0, 7.0, 16.0, 9.0, 70.0],
+            print_cols: None,
         }
     }
 
@@ -424,5 +453,47 @@ mod tests {
         assert_eq!(o.get(&1), Some(&2));
         assert_eq!(o.get(&7), Some(&3));
         assert_eq!(o.get(&9), None, "rank 5–6 notes are not ordered");
+    }
+
+    #[test]
+    fn notes_write_each_percent_as_the_window_does() {
+        // The number, a space and the sign ("27 %", "95 % CI"), as the HTML report, the flag
+        // labels and the desktop window write a percent.
+        let meta = ReportMeta::new("Quiz 1", "2026-10-15T09:20:00Z");
+        let report = AnalyticsReport {
+            items: vec![],
+            tests: vec![],
+            flags: vec![],
+            exceptions: vec![],
+            stability: None,
+        };
+        let ia = ItemAnalysis {
+            meta: &meta,
+            report: &report,
+            show_key: false,
+        };
+        let notes: Vec<String> = [ia.items_sheet(), ia.tests_sheet(), ia.flags_sheet()]
+            .into_iter()
+            .flat_map(|s| s.notes)
+            .collect();
+        let glued: Vec<&String> = notes
+            .iter()
+            .filter(|n| {
+                n.chars()
+                    .zip(n.chars().skip(1))
+                    .any(|(a, b)| a.is_ascii_digit() && b == '%')
+            })
+            .collect();
+        assert!(glued.is_empty(), "{glued:#?}");
+        let all = notes.join("\n");
+        for p in [
+            "upper-lower 27 %",
+            "Fisher-z 95 % CI",
+            "percentile 95 % CI",
+            "more than 10 % of them",
+            "Feldt 95 % CI",
+        ] {
+            assert!(all.contains(p), "{p:?} not in {all:?}");
+        }
     }
 }

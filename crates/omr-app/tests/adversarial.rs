@@ -1,8 +1,11 @@
 //! Adversarial verification of the whole pipeline (synthetic data only: the committed blank IAU
 //! form with synthetic pencil marks, and `omr-sim` own forms). Every hostile input must give
 //! its Appendix A code, never a panic and never a silent wrong score:
-//! - broken files: zero-byte, truncated, encrypted, mislabelled (CAP-001, each naming its file
-//!   and what to do); a multi-page TIFF gives every sheet, a damaged one the rest as CAP-001;
+//! - broken files: zero-byte, truncated, encrypted, mislabelled, or one this user may not read
+//!   (CAP-001, each naming its file and what to do; why an earlier version could not read one is
+//!   said in words too, also once the exam is graded again; one given twice, in a folder named
+//!   twice, is two pages, each with an ID of its own); a multi-page TIFF gives every sheet, a
+//!   damaged one the rest as CAP-001;
 //! - the `._` companions a Mac writes beside the scans it copies into a folder, and the trash
 //!   and system folders of a USB stick (`.Trashes`, `$RECYCLE.BIN`, `.AppleDouble`), are no
 //!   input: left out unread, nothing held or queued;
@@ -315,6 +318,337 @@ fn broken_files_are_cap001_naming_the_file_and_the_fix() {
     assert_eq!(p.queue(Some(Lane::Capture)).len(), cases.len());
     assert!(p.session.release_blocked().is_some());
     p.store().unwrap().verify().unwrap();
+}
+
+/// A folder named twice gives its files twice: a sheet's second copy adds nothing (CAP-011), and
+/// a scan that could not be read is a page each time, with an ID of its own, so that each is
+/// acknowledged on its own and then nothing holds the release.
+#[test]
+fn a_scan_that_could_not_be_read_given_twice_is_two_pages_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = dir.path().join("scans");
+    write(&scans, "a-s00.png", &png(&page(0)));
+    write(&scans, "lost.png", b"");
+    let mut p = grade(
+        &definition(),
+        &[scans.clone(), scans],
+        &dir.path().join("out"),
+        2,
+    );
+    // The sheet once, graded exactly.
+    assert_eq!(p.session.booklets.len(), 1);
+    check_scores(&p);
+    let lost: Vec<&str> = p
+        .session
+        .pages
+        .iter()
+        .filter(|g| g.status == PageStatus::Refused)
+        .map(|g| g.page_id.as_str())
+        .collect();
+    assert_eq!(lost.len(), 2);
+    assert_ne!(lost[0], lost[1]);
+    for _ in 0..2 {
+        let id = capture_item(&p, "lost.png").id;
+        p.apply(
+            id,
+            Action::Resolve {
+                decision: Decision::Acknowledge,
+                accepted_suggestion: true,
+                note: String::new(),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(p.session.release_blocked(), None);
+    p.store().unwrap().verify().unwrap();
+}
+
+/// Takes away the right to read file `f` until dropped: every permission on Unix, a deny entry
+/// for everyone on Windows. `None` where the file can be read even so (as root).
+struct Locked(PathBuf);
+
+impl Locked {
+    fn new(f: &Path) -> Option<Self> {
+        let locked = Locked(f.to_path_buf());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0)).unwrap();
+        }
+        #[cfg(windows)]
+        icacls(f, &["/deny", "*S-1-1-0:(RD)"]);
+        std::fs::read(f).is_err().then_some(locked)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+        #[cfg(windows)]
+        icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
+    }
+}
+
+/// Changes the access rights of a file with the system's own tool.
+#[cfg(windows)]
+fn icacls(f: &Path, args: &[&str]) {
+    let _ = std::process::Command::new("icacls")
+        .arg(f)
+        .args(args)
+        .output();
+}
+
+/// A scan this user may not read (its permissions, a share's access rights) is CAP-001 naming
+/// the file, why in words and what to do, and the exam's list of its scans says why the same
+/// way, never in the system's words with its error number ("Access is denied. (os error 5)").
+/// Named as a key sheet, it stops the run, said the same way.
+#[test]
+fn a_scan_this_user_may_not_read_is_said_in_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = dir.path().join("scans");
+    write(&scans, "a-s00.png", &png(&page(0)));
+    let refused = write(&scans, "refused.png", &png(&page(1)));
+    let Some(_locked) = Locked::new(&refused) else {
+        eprintln!("skipped: this user reads a file even without the right to (root)");
+        return;
+    };
+    let p = grade(
+        &definition(),
+        std::slice::from_ref(&scans),
+        &dir.path().join("out"),
+        2,
+    );
+    assert_eq!(p.session.booklets.len(), 1);
+    let why = "Mizan is not allowed to use it";
+    assert_eq!(
+        capture_item(&p, "refused.png").detail,
+        format!(
+            "refused.png: {why}; this page is not graded, the rest of the batch is; {}",
+            omr_app::ingest::REMEDY_FILE
+        )
+    );
+    assert_eq!(
+        p.session.sources[page_of(&p, "refused.png").source].name,
+        format!("refused.png (unreadable: {why})")
+    );
+    let e = ExamProject::grade_with_key_sheets(
+        &definition(),
+        &[],
+        std::slice::from_ref(&refused),
+        &options(&dir.path().join("keyed"), 2),
+        &|_| {},
+    )
+    .unwrap_err();
+    assert_eq!(e.exit_code(), 3, "{e}");
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "input: key sheet {}: {why}; check the path or rescan the key sheet",
+            refused.display()
+        )
+    );
+}
+
+/// Why a scan could not be read, as an earlier version kept it beside the file's name: all that
+/// a file error said then, the system's words with the error's number ("Access is denied. (os
+/// error 5)").
+fn older_words(code: i32) -> String {
+    std::io::Error::from_raw_os_error(code).to_string()
+}
+
+/// Scans an earlier version could not read: each file's name, why as that version kept it, and
+/// why as it is said now. A file this user may not read; the same as that version kept it once
+/// it graded the exam again, the closing bracket of the number cut; a file that was not there;
+/// another system's words (an exam graded on another computer), which lose only the number; and
+/// a reason that ends in a bracket of its own, which stays.
+fn older_reasons() -> Vec<(&'static str, String, String)> {
+    let denied = older_words(if cfg!(windows) { 5 } else { 13 });
+    let (other, other_words) = if cfg!(windows) {
+        ("Permission denied (os error 13)", "Permission denied")
+    } else {
+        ("Access is denied. (os error 5)", "Access is denied")
+    };
+    let own = "the scanner's share went away (it was unplugged)";
+    let allowed = "Mizan is not allowed to use it";
+    vec![
+        ("denied.png", denied.clone(), allowed.into()),
+        (
+            "cut.png",
+            denied.strip_suffix(')').unwrap().into(),
+            allowed.into(),
+        ),
+        ("gone.png", older_words(2), "no such file or folder".into()),
+        ("elsewhere.png", other.into(), other_words.into()),
+        ("own.png", own.into(), own.into()),
+    ]
+}
+
+/// An exam of one sheet graded by an earlier version, which could not read the scans of
+/// `reasons` and kept why as it said it ([`older_reasons`]), opened again.
+fn graded_by_an_earlier_version(out: &Path, reasons: &[(&str, String, String)]) -> ExamProject {
+    let sheet = omr_app::ingest::SourceFile::from_bytes(Path::new("a-s00.png"), png(&page(0)));
+    let mut sources = vec![Ok(sheet.unwrap())];
+    for (name, older, _) in reasons {
+        sources.push(Err((PathBuf::from(name), older.clone())));
+    }
+    let pool = omr_app::pipeline::pool(2).unwrap();
+    let t0 = std::time::Instant::now();
+    let g = omr_app::pipeline::grade_sources(
+        &definition(),
+        sources,
+        &options(out, 2),
+        &pool,
+        t0,
+        &|_| {},
+    );
+    let mut p = ExamProject::from_graded(g.unwrap());
+    p.save().unwrap();
+    let root = p.root().unwrap();
+    p.close().unwrap();
+    let p = ExamProject::open(&root, "principal:test").unwrap();
+    for (name, older, _) in reasons {
+        assert_eq!(
+            p.session.sources[page_of(&p, name).source].name,
+            format!("{name} (unreadable: {older})")
+        );
+    }
+    p
+}
+
+/// An exam graded by an earlier version keeps why a scan could not be read as that version said
+/// it ([`older_reasons`]). Graded again, with a scan added or a roster given, the page's note cut
+/// the closing bracket of the error's number ("denied.png: Access is denied. (os error 5; this
+/// page is not graded, …"). It says why in words, as a scan that cannot be read is said now, its
+/// brackets whole, and the exam's list of its scans keeps it so.
+#[test]
+fn a_scan_an_earlier_version_could_not_read_is_said_in_words_when_graded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let reasons = older_reasons();
+    let mut p = graded_by_an_earlier_version(&out, &reasons);
+    let said_in_words = |p: &ExamProject| {
+        for it in p.queue(Some(Lane::Capture)) {
+            let d = &it.detail;
+            assert!(!d.contains("(os error"), "{d}");
+            assert_eq!(d.matches('(').count(), d.matches(')').count(), "{d}");
+        }
+        for (name, _, words) in &reasons {
+            assert_eq!(
+                capture_item(p, name).detail,
+                format!(
+                    "{name}: {words}; this page is not graded, the rest of the batch is; {}",
+                    omr_app::ingest::REMEDY_FILE
+                )
+            );
+            assert_eq!(
+                p.session.sources[page_of(p, name).source].name,
+                format!("{name} (unreadable: {words})")
+            );
+        }
+    };
+    let day2 = dir.path().join("day2");
+    write(&day2, "a-s01.png", &png(&page(1)));
+    p.add_scans(&[day2], &options(&out, 2), &|_| {}).unwrap();
+    said_in_words(&p);
+    let roster: Vec<RosterStudent> = (0..2)
+        .map(|k| RosterStudent {
+            id: student(k),
+            name: format!("Student {k}"),
+            name_ar: String::new(),
+            section: "101".into(),
+            numeric_cell: false,
+        })
+        .collect();
+    p.set_roster(roster, &options(&out, 2), &|_| {}).unwrap();
+    said_in_words(&p);
+}
+
+/// The same exam before it is graded again: where Review names the file of a page (its Source
+/// line) and in the review list, why the scan could not be read is said in words already, as
+/// the exam keeps it once graded again.
+#[test]
+fn a_scan_an_earlier_version_could_not_read_is_named_in_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let reasons = older_reasons();
+    let p = graded_by_an_earlier_version(&dir.path().join("out"), &reasons);
+    let listed = omr_app::export::review_json(&p);
+    let sources: Vec<&str> = listed["lanes"][Lane::Capture.label()]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["source"].as_str())
+        .collect();
+    for (name, _, words) in &reasons {
+        let named = format!("{name} (unreadable: {words})");
+        let notice = p
+            .review_item_vm(capture_item(&p, name).id)
+            .expect("the item")
+            .notice
+            .expect("a notice");
+        assert!(
+            notice
+                .lines
+                .contains(&("Source".into(), format!("{named} p.1"))),
+            "{:?}",
+            notice.lines
+        );
+        assert!(sources.contains(&named.as_str()), "{sources:?}");
+    }
+}
+
+/// A page that was not read, as Review shows it: its status was the program's name for it
+/// ("Refused"), its detail said "page quarantined" and acknowledging it sent it to a "rescan
+/// pull list". The status and the detail say in words that the page is not graded, and what
+/// acknowledging does names the window's own Add to rescan list.
+#[test]
+fn a_page_that_was_not_read_is_said_in_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = dir.path().join("scans");
+    write(&scans, "a-s00.png", &png(&page(0)));
+    write(&scans, "broken.pdf", b"");
+    let p = grade(&definition(), &[scans], &dir.path().join("out"), 2);
+    let it = capture_item(&p, "broken.pdf");
+    let notice = p
+        .review_item_vm(it.id)
+        .expect("the item")
+        .notice
+        .expect("a notice");
+    let line = |k: &str| {
+        notice
+            .lines
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| panic!("no {k} line: {:?}", notice.lines))
+    };
+    let status = line("Status");
+    for st in [
+        PageStatus::Read,
+        PageStatus::Refused,
+        PageStatus::Unattributed,
+        PageStatus::Duplicate,
+        PageStatus::Blank,
+        PageStatus::KeySheet,
+    ] {
+        assert_ne!(status, format!("{st:?}"));
+    }
+    assert!(status.starts_with("not graded"), "{status}");
+    let detail = line("Detail");
+    assert!(detail.contains("zero-byte"), "{detail}");
+    assert!(
+        detail.contains("not graded") && !detail.contains("quarantine"),
+        "{detail}"
+    );
+    assert!(
+        notice.consequence.contains("Add to rescan list")
+            && !notice.consequence.contains("pull list"),
+        "{}",
+        notice.consequence
+    );
 }
 
 /// Scans copied by a Mac to a USB stick or a network share come with a `._` companion beside
@@ -1251,6 +1585,34 @@ fn a_group_decision_refused_part_way_changes_nothing() {
     assert!(p.session.review.history[history..].iter().all(|r| r.undone));
     incremental_equals_rebuild(&p);
     p.store().unwrap().verify().unwrap();
+    // One the store refuses part way (at the second booklet) says the store's reason, and leaves
+    // the exam as it was when it opens again.
+    let package = dir.path().join("out").join("project.omrproj");
+    let sql = |s: &str| {
+        let db = omr_store::db::open_writer(&package.join("project.db")).unwrap();
+        db.execute_batch(s).unwrap();
+    };
+    let first = p.session.review.item(ids[0]).unwrap();
+    let events = p.store().unwrap().events().unwrap();
+    let resolved = events
+        .iter()
+        .filter(|e| e.event_type == "ExceptionResolved");
+    let taken = resolved.count() + first.store_exceptions.len();
+    sql(&format!(
+        "CREATE TRIGGER refused BEFORE INSERT ON events WHEN NEW.type = 'ExceptionResolved' \
+         AND (SELECT count(*) FROM events WHERE type = 'ExceptionResolved') >= {taken} \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+    ));
+    let nobody = Action::ApplyToGroup {
+        decision: Decision::NotOnRoster,
+    };
+    let why = Some(ReviewReason::code("ID_CORRECTION"));
+    let err = p.apply_with_reason(ids[0], nobody, why).unwrap_err();
+    assert!(err.to_string().contains("refused"), "{err}");
+    drop(p);
+    sql("DROP TRIGGER refused;");
+    let mut p = ExamProject::open(&package, "principal:test").unwrap();
+    assert_eq!(p.session.booklets, booklets);
     // One by one, each is accepted.
     for id in ids {
         let bi = p.session.review.item(id).unwrap().booklet.unwrap();

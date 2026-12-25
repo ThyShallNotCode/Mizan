@@ -22,6 +22,18 @@ pub enum StudentMethod {
     Custom(#[serde(with = "pair_keyed_map")] BTreeMap<(String, String), Exact>),
 }
 
+impl StudentMethod {
+    /// Footnote name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            StudentMethod::GradeConsistent => "weighted as in the grade",
+            StudentMethod::PointsPooled => "pooled by points across assessments",
+            StudentMethod::AssessmentEqual => "weighted equally per assessment",
+            StudentMethod::Custom(_) => "weighted as set per assessment",
+        }
+    }
+}
+
 /// Serde for maps keyed by `(String, String)`: a sorted sequence of (key, value) pairs, so
 /// the policy serializes to JSON (and hashes) instead of failing on a non-string key.
 mod pair_keyed_map {

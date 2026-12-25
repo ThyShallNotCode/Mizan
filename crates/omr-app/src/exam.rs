@@ -15,7 +15,7 @@ pub const DEFINITION_SCHEMA: u32 = 1;
 /// The committed legacy templates (§6.10).
 pub const LEGACY_TEMPLATES: &[(&str, &str)] = &[(
     "iau-ccsit-v1",
-    "IAU CCSIT answer sheet (landscape A4, 100 × A–E, 10-digit student number, version A–D; no fiducials)",
+    "IAU CCSIT answer sheet (landscape A4, 100 × A–E, 10-digit student number, version A–D; no corner marks)",
 )];
 
 /// Which answer sheet the exam uses.
@@ -161,11 +161,15 @@ impl KeySheetRule {
             return (ok, notes);
         }
         for &d in &self.markers {
-            let id: String = std::iter::repeat_n(char::from(b'0' + d), digits).collect();
+            let m = char::from(b'0' + d);
+            let id: String = std::iter::repeat_n(m, digits).collect();
+            // The marker is named by its digit, never as a run of digits: the run would be
+            // masked as a student number wherever this note is shown masked.
             if scheme.accepts(&id) {
                 notes.push(format!(
-                    "key-sheet marker {id} is not used in the stack: under the {} student-ID \
-                     scheme it could be a real student number (name key sheets with --key-sheet)",
+                    "key-sheet marker {m} ({m} in every student-number column) is not used in \
+                     the stack: under the {} student-ID scheme it could be a real student number \
+                     (name key sheets with --key-sheet)",
                     scheme.name()
                 ));
             } else if roster.is_some_and(|r| {
@@ -173,8 +177,9 @@ impl KeySheetRule {
                     .any(|s| omr_identity::normalize_id(&s.id) == omr_identity::normalize_id(&id))
             }) {
                 notes.push(format!(
-                    "key-sheet marker {id} is not used in the stack: a roster student has this \
-                     number (name key sheets with --key-sheet)"
+                    "key-sheet marker {m} ({m} in every student-number column) is not used in \
+                     the stack: a roster student has this number (name key sheets with \
+                     --key-sheet)"
                 ));
             } else {
                 ok.push(d);
@@ -801,16 +806,46 @@ impl ExamDefinition {
     /// rows as the snapshot will ([`check_roster`]): duplicate, empty or precision-damaged IDs
     /// and national IDs refuse the roster with what to change. On success the roster is set
     /// and the warnings (repairs, scheme mismatches, converted numeric cells …) are returned
-    /// for display.
-    pub fn import_roster(&mut self, mut rows: Vec<RosterStudent>) -> Result<Vec<String>, AppError> {
+    /// for display. A student is named by its place in the roster (`roster entry 3`): a roster
+    /// read from a file is imported with [`Self::import_roster_file`], which names its lines.
+    pub fn import_roster(&mut self, rows: Vec<RosterStudent>) -> Result<Vec<String>, AppError> {
+        self.import_roster_at(rows, Places::Entries)
+    }
+
+    /// [`Self::import_roster`] for a roster read from a file: each finding names the student's
+    /// line in the file (`roster line 4`, a workbook's `roster row 4`), and a refusal ends with
+    /// what to do once the file is corrected.
+    pub fn import_roster_file(&mut self, file: RosterFile) -> Result<Vec<String>, AppError> {
+        let RosterFile {
+            students,
+            lines,
+            workbook,
+        } = file;
+        let places = if lines.len() == students.len() {
+            Places::File {
+                lines: &lines,
+                workbook,
+            }
+        } else {
+            Places::Entries
+        };
+        self.import_roster_at(students, places)
+    }
+
+    /// [`Self::import_roster`], naming each student by `places`.
+    fn import_roster_at(
+        &mut self,
+        mut rows: Vec<RosterStudent>,
+        places: Places<'_>,
+    ) -> Result<Vec<String>, AppError> {
         let scheme = self.id_scheme.scheme();
         let mut notes = Vec::new();
         for (k, r) in rows.iter_mut().enumerate() {
             if let Some(fixed) = restore_leading_zeros(&r.id, &scheme) {
                 notes.push(format!(
-                    "roster row {}: leading zeros restored ({} → {fixed}) under the {} \
-                     student-ID scheme",
-                    k + 1,
+                    "roster {}: leading zeros restored ({} → {fixed}) under the {} student-ID \
+                     scheme",
+                    places.one(k),
                     r.id,
                     scheme.name()
                 ));
@@ -818,7 +853,7 @@ impl ExamDefinition {
                 r.numeric_cell = true;
             }
         }
-        notes.extend(check_roster(&rows, &self.id_scheme)?);
+        notes.extend(check_roster_at(&rows, &self.id_scheme, places)?);
         self.roster = Some(rows);
         Ok(notes)
     }
@@ -1060,6 +1095,46 @@ pub fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+/// The first bytes of a ZIP archive: an Excel workbook (.xlsx), an OpenDocument spreadsheet
+/// (.ods) or a Word document (.docx).
+pub const ZIP_START: &[u8] = b"PK\x03\x04";
+
+/// What a file is when its first bytes say it is not text (a workbook, a PDF, an image), else
+/// `None`. Any bytes decode as Windows-1256 ([`decode_text`]), so such a file given as a key,
+/// roster, CLO or points file would be read as text and refused by a rule about its layout,
+/// quoting its first bytes; no file of text starts with these.
+pub fn not_text(bytes: &[u8]) -> Option<&'static str> {
+    const STARTS: &[(&[u8], &str)] = &[
+        (ZIP_START, "a workbook or a document (.xlsx, .ods, .docx)"),
+        // also how Excel stores a workbook locked with a password
+        (
+            b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1",
+            "an old Excel or Word file (.xls, .doc) or a file locked with a password",
+        ),
+        (b"%PDF-", "a PDF"),
+        (b"\x89PNG\r\n\x1A\n", "an image"),
+        (b"\xFF\xD8\xFF", "an image"),
+        (b"II*\x00", "an image"),
+        (b"MM\x00*", "an image"),
+    ];
+    STARTS
+        .iter()
+        .find(|(start, _)| bytes.starts_with(start))
+        .map(|&(_, kind)| kind)
+}
+
+/// Refuses `bytes` that are not text ([`not_text`]) for what they are, with how to give the
+/// `what` (`key file`) as a CSV file.
+fn text_only(bytes: &[u8], what: &str) -> Result<(), AppError> {
+    match not_text(bytes) {
+        Some(kind) => Err(AppError::Input(format!(
+            "{what}: {kind}, not a CSV file: save it as CSV UTF-8 (in Excel: File › Save As › \
+             CSV UTF-8) and give that file"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The delimiter of a delimited text file from its first non-empty line, outside quotes: tab
 /// when present (Excel "Unicode text"), else semicolon when it outnumbers commas (Excel in
 /// locales with a decimal comma), else comma.
@@ -1085,8 +1160,10 @@ pub fn sniff_delimiter(text: &str) -> u8 {
 }
 
 /// Non-empty records of a delimited file with their 1-based line numbers; cells cleaned
-/// ([`clean_cell`]) and trailing empty cells dropped (spreadsheets pad rows).
+/// ([`clean_cell`]) and trailing empty cells dropped (spreadsheets pad rows). A file that is
+/// not text is refused first ([`not_text`]).
 fn delimited_rows(bytes: &[u8], what: &str) -> Result<Vec<(u64, Vec<String>)>, AppError> {
+    text_only(bytes, what)?;
     let text = decode_text(bytes);
     let mut r = csv::ReaderBuilder::new()
         .has_headers(false)
@@ -1259,6 +1336,10 @@ pub const MAX_OPTIONS: u8 = 10;
 
 fn key_error(line: u64, what: impl std::fmt::Display) -> AppError {
     AppError::Input(format!("key file line {line}: {what}"))
+}
+
+fn points_error(line: u64, what: impl std::fmt::Display) -> AppError {
+    AppError::Input(format!("points file line {line}: {what}"))
 }
 
 /// The accepted key-file layouts, for remediation messages.
@@ -1766,7 +1847,7 @@ pub fn read_points_file(
         .collect();
     for (line, row) in &rows[1..] {
         let q = parse_question_number(&row[0]).ok_or_else(|| {
-            key_error(
+            points_error(
                 *line,
                 format!("`{}` is not a question number; {fix}", row[0]),
             )
@@ -1778,7 +1859,7 @@ pub fn read_points_file(
             if let Some(v) = row.get(*c).filter(|v| !v.is_empty()) {
                 let v = v.replace(',', ".");
                 omr_scoring::parse_points(&v).map_err(|e| {
-                    key_error(
+                    points_error(
                         *line,
                         format!("points `{v}` of question {q}: {e}; write a number like 0.75"),
                     )
@@ -2258,41 +2339,110 @@ fn order_keys(keys: Vec<FormKey>, forms: &[String]) -> Result<Vec<FormKey>, AppE
     Ok(out)
 }
 
-/// Header aliases of the roster columns (English and Arabic SIS exports).
+/// Header aliases of the roster columns (English and Arabic SIS exports), compared as
+/// [`roster_header`] folds them.
+const ROSTER_HEADERS: &[(&str, &[&str])] = &[
+    (
+        "id",
+        &[
+            "id",
+            "student id",
+            "studentid",
+            "student number",
+            "student no",
+            "student #",
+            "university id",
+            "university number",
+            "id number",
+            "sis id",
+            "الرقم الجامعي",
+            "رقم الطالب",
+            "رقم الطالبة",
+            "الرقم الاكاديمي",
+            "الرقم الأكاديمي",
+            "رقم القيد",
+        ],
+    ),
+    (
+        "name",
+        &[
+            "name",
+            "student name",
+            "full name",
+            "name en",
+            "english name",
+            "name english",
+            "الاسم",
+            "اسم الطالب",
+            "اسم الطالبة",
+            "الاسم الكامل",
+            "الاسم الإنجليزي",
+            "الاسم بالإنجليزي",
+            "الاسم باللغة الإنجليزية",
+        ],
+    ),
+    (
+        "name_ar",
+        &[
+            "name ar",
+            "name arabic",
+            "arabic name",
+            "student name arabic",
+            "الاسم بالعربي",
+            "الاسم العربي",
+            "الاسم باللغة العربية",
+        ],
+    ),
+    (
+        "section",
+        &[
+            "section",
+            "sec",
+            "section number",
+            "crn",
+            "الشعبة",
+            "رقم الشعبة",
+        ],
+    ),
+];
+
+/// A roster header as [`roster_column`] compares it: [`norm_header`] with brackets and slashes
+/// read as spaces, and its letters folded as a name's are for matching
+/// ([`omr_identity::normalize_name`]: hamza forms, ة and ه, ى and ي, tatweel, marks), so
+/// `الإسم` reads as `الاسم` and `Name (English)` as `name english`.
+fn roster_header(h: &str) -> String {
+    omr_identity::normalize_name(&norm_header(h).replace(['(', ')', '[', ']', '/'], " "))
+}
+
+/// The roster column a header names ([`ROSTER_HEADERS`]).
 fn roster_column(h: &str) -> Option<&'static str> {
-    let h = norm_header(h);
-    match h.as_str() {
-        "id"
-        | "student id"
-        | "studentid"
-        | "student number"
-        | "student no"
-        | "student #"
-        | "university id"
-        | "university number"
-        | "id number"
-        | "sis id"
-        | "الرقم الجامعي"
-        | "رقم الطالب"
-        | "الرقم الاكاديمي"
-        | "الرقم الأكاديمي"
-        | "رقم القيد" => Some("id"),
-        "name"
-        | "student name"
-        | "full name"
-        | "name en"
-        | "english name"
-        | "الاسم"
-        | "اسم الطالب"
-        | "الاسم الكامل" => Some("name"),
-        "name ar" | "arabic name" | "الاسم بالعربي" | "الاسم العربي" | "الاسم باللغة العربية" => {
-            Some("name_ar")
+    let h = roster_header(h);
+    ROSTER_HEADERS
+        .iter()
+        .find(|(_, aliases)| aliases.iter().any(|a| roster_header(a) == h))
+        .map(|(column, _)| *column)
+}
+
+/// True for a letter of the Arabic script (its letters' blocks and presentation forms).
+fn is_arabic_letter(c: char) -> bool {
+    c.is_alphabetic()
+        && matches!(c,
+            '\u{0600}'..='\u{06FF}' | '\u{0750}'..='\u{077F}' | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}')
+}
+
+/// True when most of the non-empty `cells` are written in Arabic script (more of a cell's
+/// letters Arabic than not).
+fn mostly_arabic<'a>(cells: impl Iterator<Item = &'a str>) -> bool {
+    let (mut filled, mut arabic) = (0, 0);
+    for cell in cells.filter(|c| !c.trim().is_empty()) {
+        filled += 1;
+        let letters = cell.chars().filter(|c| c.is_alphabetic()).count();
+        if 2 * cell.chars().filter(|c| is_arabic_letter(*c)).count() > letters {
+            arabic += 1;
         }
-        "section" | "sec" | "section number" | "crn" | "الشعبة" | "رقم الشعبة" => {
-            Some("section")
-        }
-        _ => None,
     }
+    2 * arabic > filled
 }
 
 /// Remediation for an ID damaged by a spreadsheet.
@@ -2340,10 +2490,18 @@ pub fn clean_roster_id(raw: &str, numeric_cell: bool) -> Result<(String, bool), 
     Ok((t, numeric_cell))
 }
 
-fn roster_from_rows(
-    rows: Vec<(u64, Vec<(String, bool)>)>,
-    what: &str,
-) -> Result<Vec<RosterStudent>, AppError> {
+/// The non-empty rows of a roster file: each row's line (a workbook's row, as Excel numbers
+/// it) and its cells, each with whether it was a number.
+type RosterRows = Vec<(u64, Vec<(String, bool)>)>;
+
+/// The rows of a roster file read as a roster: the students below the header, each with its
+/// line.
+fn roster_from_rows(rows: RosterRows, workbook: bool) -> Result<RosterFile, AppError> {
+    let (what, place) = if workbook {
+        ("roster XLSX", "row")
+    } else {
+        ("roster CSV", "line")
+    };
     // The header is the first row (among the first ten: SIS exports put titles above it) that
     // names an ID column.
     let Some(h) = rows
@@ -2351,16 +2509,51 @@ fn roster_from_rows(
         .take(10)
         .position(|(_, r)| r.iter().any(|(c, _)| roster_column(c) == Some("id")))
     else {
-        return Err(AppError::Input(format!(
-            "{what}: no student-ID column found; add a header row such as \
-             `student_id,name,section` (Arabic headers like الرقم الجامعي and الاسم work too)"
-        )));
+        // the titles that work, where they are looked for, and a header that has them
+        let titles = "no column titled Student ID (or ID, Student Number, University ID)";
+        let arabic = "(Arabic titles such as الرقم الجامعي and الاسم work too)";
+        return Err(AppError::Input(if workbook {
+            format!(
+                "{what}: {titles} in the first ten rows of the first sheet; give the column of \
+                 student numbers one of these titles in a row above the students, for example \
+                 Student ID, Name and Section {arabic}, then add the roster again"
+            )
+        } else {
+            format!(
+                "{what}: {titles} in the first ten lines; give the column of student numbers \
+                 one of these titles on a line above the students, for example \
+                 student_id,name,section {arabic}, then add the roster again"
+            )
+        }));
     };
-    let cols: Vec<Option<&'static str>> = rows[h].1.iter().map(|(c, _)| roster_column(c)).collect();
+    let mut cols: Vec<Option<&'static str>> =
+        rows[h].1.iter().map(|(c, _)| roster_column(c)).collect();
+    // Two name columns and no Arabic-name column (`الاسم` beside `Name`): the one written in
+    // Arabic script holds the Arabic name, so neither name is lost.
+    let names: Vec<usize> = (0..cols.len())
+        .filter(|&i| cols[i] == Some("name"))
+        .collect();
+    if names.len() == 2 && !cols.contains(&Some("name_ar")) {
+        let arabic: Vec<usize> = names
+            .into_iter()
+            .filter(|&i| {
+                mostly_arabic(
+                    rows[h + 1..]
+                        .iter()
+                        .filter_map(|(_, r)| r.get(i))
+                        .map(|(c, _)| c.as_str()),
+                )
+            })
+            .collect();
+        if let [i] = arabic[..] {
+            cols[i] = Some("name_ar");
+        }
+    }
     let find = |name: &str| cols.iter().position(|c| *c == Some(name));
     let id = find("id").expect("the header names an ID column");
     let (name, name_ar, section) = (find("name"), find("name_ar"), find("section"));
-    let mut out = Vec::new();
+    let mut students = Vec::new();
+    let mut lines = Vec::new();
     let mut errors = Vec::new();
     for (line, row) in rows.into_iter().skip(h + 1) {
         let get = |i: Option<usize>| {
@@ -2372,20 +2565,27 @@ fn roster_from_rows(
         if raw.trim().is_empty() {
             if row.iter().any(|(c, _)| !c.trim().is_empty()) {
                 errors.push(format!(
-                    "line {line}: a row without a student ID; fill it in or delete the row"
+                    "{place} {line}: a row without a student ID; fill it in or delete the row"
                 ));
             }
             continue;
         }
         match clean_roster_id(&raw, numeric) {
-            Ok((idv, numeric)) => out.push(RosterStudent {
-                id: idv,
-                name: get(name),
-                name_ar: get(name_ar),
-                section: get(section),
-                numeric_cell: numeric,
-            }),
-            Err(m) => errors.push(format!("line {line}: student ID {m}")),
+            Ok((idv, numeric)) => {
+                students.push(RosterStudent {
+                    id: idv,
+                    name: get(name),
+                    name_ar: get(name_ar),
+                    section: get(section),
+                    numeric_cell: numeric,
+                });
+                lines.push(line);
+            }
+            // the cell as it was written, its student number masked
+            Err(m) => errors.push(format!(
+                "{place} {line}: student ID {}",
+                crate::export::mask_numbers(&m)
+            )),
         }
     }
     if !errors.is_empty() {
@@ -2395,12 +2595,46 @@ fn roster_from_rows(
             errors.join("; ")
         )));
     }
-    if out.is_empty() {
+    if students.is_empty() {
         return Err(AppError::Input(format!(
             "{what}: the roster has a header but no students"
         )));
     }
-    Ok(out)
+    Ok(RosterFile {
+        students,
+        lines,
+        workbook,
+    })
+}
+
+/// A roster as its file holds it: the students, and the line each is on, so that what the
+/// roster is refused or warned for names the line (a workbook's row) the instructor opens.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RosterFile {
+    /// The students, in the file's order.
+    pub students: Vec<RosterStudent>,
+    /// The line of each student in the file, from 1 at its first line: the column titles and
+    /// any title or empty line above them count (in a workbook, the row as Excel numbers it).
+    pub lines: Vec<u64>,
+    /// The file is a workbook: its students are on rows, not lines.
+    pub workbook: bool,
+}
+
+impl RosterFile {
+    /// Reads a roster from CSV bytes, as [`read_roster_csv`], with the line of each student.
+    pub fn from_csv(bytes: &[u8]) -> Result<Self, AppError> {
+        let rows = delimited_rows(bytes, "roster CSV")?
+            .into_iter()
+            .map(|(l, r)| (l, r.into_iter().map(|c| (c, false)).collect()))
+            .collect();
+        roster_from_rows(rows, false)
+    }
+
+    /// Reads a roster from an XLSX workbook, as [`read_roster_xlsx`], with the row of each
+    /// student.
+    pub fn from_xlsx(bytes: &[u8]) -> Result<Self, AppError> {
+        roster_from_rows(roster_xlsx_rows(bytes)?, true)
+    }
 }
 
 /// Reads a roster from CSV bytes (comma, semicolon or tab separated; UTF-8 with or without a
@@ -2408,16 +2642,17 @@ fn roster_from_rows(
 /// `roster_column`), possibly below title rows. IDs damaged by Excel are repaired when no
 /// digit was lost and refused otherwise ([`clean_roster_id`]).
 pub fn read_roster_csv(bytes: &[u8]) -> Result<Vec<RosterStudent>, AppError> {
-    let rows = delimited_rows(bytes, "roster CSV")?
-        .into_iter()
-        .map(|(l, r)| (l, r.into_iter().map(|c| (c, false)).collect()))
-        .collect();
-    roster_from_rows(rows, "roster CSV")
+    RosterFile::from_csv(bytes).map(|f| f.students)
 }
 
 /// Reads a roster from the first sheet of an XLSX workbook (calamine). Integer-valued numeric
 /// ID cells are written without a decimal part and flagged (§9.2 rule 1).
 pub fn read_roster_xlsx(bytes: &[u8]) -> Result<Vec<RosterStudent>, AppError> {
+    RosterFile::from_xlsx(bytes).map(|f| f.students)
+}
+
+/// The rows of the first sheet of a roster workbook.
+fn roster_xlsx_rows(bytes: &[u8]) -> Result<RosterRows, AppError> {
     use calamine::{Data, Reader};
     let fix = "save the roster again as an Excel workbook (.xlsx) or as CSV UTF-8";
     let mut wb = crate::xlsx::open(bytes)
@@ -2448,7 +2683,7 @@ pub fn read_roster_xlsx(bytes: &[u8]) -> Result<Vec<RosterStudent>, AppError> {
             (u64::from(rn), cells)
         })
         .collect();
-    roster_from_rows(rows, "roster XLSX")
+    Ok(rows)
 }
 
 /// The leading zeros a spreadsheet dropped from an all-digit ID, restored only when exactly
@@ -2469,10 +2704,84 @@ pub fn restore_leading_zeros(id: &str, scheme: &omr_identity::StudentIdScheme) -
 /// Validates roster rows as the snapshot will (§9.2 rule 4): blocking findings (duplicate,
 /// empty or precision-damaged IDs, national IDs) refuse the roster with what to change;
 /// the warnings (scheme mismatches, converted numeric cells, empty names, mixed lengths) are
-/// returned for display.
+/// returned for display. With no file to point to, a student is named by its place in the
+/// roster (`roster entry 3`); [`ExamDefinition::import_roster_file`] names the file's lines.
 pub fn check_roster(
     rows: &[RosterStudent],
     scheme: &IdSchemeChoice,
+) -> Result<Vec<String>, AppError> {
+    check_roster_at(rows, scheme, Places::Entries)
+}
+
+/// Where a roster's students are, as its findings name them.
+#[derive(Clone, Copy)]
+enum Places<'a> {
+    /// The file the roster was read from: the line of each student (a workbook's row).
+    File { lines: &'a [u64], workbook: bool },
+    /// No file: the students' places in the roster, the first one entry 1.
+    Entries,
+}
+
+impl Places<'_> {
+    /// The word for one place and for several.
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Places::File { workbook: true, .. } => ("row", "rows"),
+            Places::File { .. } => ("line", "lines"),
+            Places::Entries => ("entry", "entries"),
+        }
+    }
+
+    /// The number of the student at index `k`.
+    fn number(self, k: usize) -> u64 {
+        match self {
+            Places::File { lines, .. } => lines.get(k).copied().unwrap_or(k as u64 + 1),
+            Places::Entries => k as u64 + 1,
+        }
+    }
+
+    /// The place of the student at index `k`: `line 4`.
+    fn one(self, k: usize) -> String {
+        format!("{} {}", self.words().0, self.number(k))
+    }
+
+    /// The places of the students at `ks`: `lines 2 and 4`, `rows 2, 4 and 7`.
+    fn many(self, ks: &[usize]) -> String {
+        let numbers: Vec<String> = ks.iter().map(|&k| self.number(k).to_string()).collect();
+        match numbers.split_last() {
+            Some((last, [])) => format!("{} {last}", self.words().0),
+            Some((last, rest)) => format!("{} {} and {last}", self.words().1, rest.join(", ")),
+            None => String::new(),
+        }
+    }
+}
+
+/// A roster's student number in a finding: every digit but the last three masked, whatever
+/// stands between them, so that a number written in groups (`930-123-4567` → `•••-•••-•567`)
+/// shows no more of itself than one written whole.
+fn masked_number(key: &str) -> String {
+    let mut hidden = key
+        .chars()
+        .filter(char::is_ascii_digit)
+        .count()
+        .saturating_sub(3);
+    key.chars()
+        .map(|c| {
+            if c.is_ascii_digit() && hidden > 0 {
+                hidden -= 1;
+                '•'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// [`check_roster`], naming each student by `places`.
+fn check_roster_at(
+    rows: &[RosterStudent],
+    scheme: &IdSchemeChoice,
+    places: Places<'_>,
 ) -> Result<Vec<String>, AppError> {
     use omr_identity::{ImportIssue as I, RosterError, RosterRecord, RosterSnapshot};
     let records = rows
@@ -2487,12 +2796,15 @@ pub fn check_roster(
         })
         .collect();
     let s = scheme.scheme();
-    let row = |k: &usize| format!("roster row {}", k + 1);
+    let row = |k: &usize| format!("roster {}", places.one(*k));
     let text = |i: &I| match i {
+        // the student number masked: the refusal reaches the screen, the terminal and logs
         I::DuplicateKey { key, rows } => format!(
-            "student ID {key} appears {} times ({}); remove the extra rows or correct the IDs",
+            "student number {} appears {} times ({}); remove the extra {} or correct the number",
+            masked_number(key),
             rows.len(),
-            rows.iter().map(row).collect::<Vec<_>>().join(", ")
+            places.many(rows),
+            if rows.len() == 2 { "row" } else { "rows" }
         ),
         I::EmptyKey { row: k } => {
             format!("{} has no student ID; fill it in or delete the row", row(k))
@@ -2541,16 +2853,22 @@ pub fn check_roster(
     };
     match RosterSnapshot::build(records, &s, &omr_identity::ImportOptions::default()) {
         Ok((_, report)) => Ok(report.issues.iter().map(text).collect()),
-        Err(RosterError::Blocked(report)) => Err(AppError::Input(format!(
-            "roster refused: {}",
-            report
+        Err(RosterError::Blocked(report)) => {
+            let issues = report
                 .issues
                 .iter()
                 .filter(|i| i.is_blocking())
                 .map(text)
                 .collect::<Vec<_>>()
-                .join("; ")
-        ))),
+                .join("; ");
+            Err(AppError::Input(match places {
+                // a file to correct, then to give again
+                Places::File { .. } => {
+                    format!("roster refused: {issues}, then add the roster again")
+                }
+                Places::Entries => format!("roster refused: {issues}"),
+            }))
+        }
     }
 }
 
@@ -2580,27 +2898,42 @@ pub fn parse_question_list(s: &str, questions: u16) -> Result<Vec<u16>, String> 
 /// `proposed`, `draft`) and `source` (e.g. `Remark import`) mark an imported row, which stays
 /// proposed until the coordinator approves the mapping (§11.2, SCO-032).
 pub fn read_clo_csv(bytes: &[u8], questions: u16) -> Result<OutcomeSetup, AppError> {
+    text_only(bytes, "CLO file")?;
     let text = decode_text(bytes);
     let mut r = csv::ReaderBuilder::new()
         .has_headers(true)
         .flexible(true)
         .delimiter(sniff_delimiter(&text))
         .from_reader(text.as_bytes());
+    let unreadable = |e: csv::Error| {
+        AppError::Input(format!(
+            "CLO file: {e}; save it again as CSV UTF-8 and check that every quote is closed"
+        ))
+    };
+    // the titles that work, with a first line that has them
+    let titles = "the first line names the columns, for example \
+                  clo,domain,title,plo,questions,weight,note";
     let headers: Vec<String> = r
         .headers()
-        .map_err(|e| AppError::Input(format!("CLO CSV: {e}")))?
+        .map_err(unreadable)?
         .iter()
         .map(norm_header)
         .collect();
     let col = |names: &[&str]| headers.iter().position(|h| names.contains(&h.as_str()));
-    let c_clo = col(&["clo", "code", "clo code"])
-        .ok_or_else(|| AppError::Input("CLO CSV: no `clo` column".into()))?;
+    let c_clo = col(&["clo", "code", "clo code"]).ok_or_else(|| {
+        AppError::Input(format!(
+            "CLO file: no column titled clo (or code); {titles}"
+        ))
+    })?;
     let c_dom = col(&["domain", "nqf domain"]);
     let c_title = col(&["title", "text", "clo text", "description"]);
     let c_title_ar = col(&["title ar", "text ar", "arabic"]);
     let c_plo = col(&["plo", "plos"]);
-    let c_q = col(&["questions", "items", "question"])
-        .ok_or_else(|| AppError::Input("CLO CSV: no `questions` column".into()))?;
+    let c_q = col(&["questions", "items", "question"]).ok_or_else(|| {
+        AppError::Input(format!(
+            "CLO file: no column titled questions (or items); {titles}"
+        ))
+    })?;
     let c_w = col(&["weight", "w"]);
     let c_note = col(&["note", "notes"]);
     let c_form = col(&["form", "version", "model"]);
@@ -2608,7 +2941,7 @@ pub fn read_clo_csv(bytes: &[u8], questions: u16) -> Result<OutcomeSetup, AppErr
     let c_source = col(&["source", "mapping source"]);
     let mut setup = OutcomeSetup::default();
     for rec in r.records() {
-        let rec = rec.map_err(|e| AppError::Input(format!("CLO CSV: {e}")))?;
+        let rec = rec.map_err(unreadable)?;
         let get = |c: Option<usize>| {
             c.and_then(|i| rec.get(i))
                 .map(|v| v.trim().to_string())
@@ -2624,7 +2957,7 @@ pub fn read_clo_csv(bytes: &[u8], questions: u16) -> Result<OutcomeSetup, AppErr
                 DomainLetter::K
             } else {
                 DomainLetter::parse(&dom).ok_or_else(|| {
-                    AppError::Input(format!("CLO CSV: domain `{dom}` is not K, S or V"))
+                    AppError::Input(format!("CLO file: domain `{dom}` is not K, S or V"))
                 })?
             };
             setup.clos.push(CloDefinition {
@@ -2636,11 +2969,11 @@ pub fn read_clo_csv(bytes: &[u8], questions: u16) -> Result<OutcomeSetup, AppErr
             });
         }
         let qs = parse_question_list(&get(Some(c_q)), questions)
-            .map_err(|m| AppError::Input(format!("CLO CSV {code}: {m}")))?;
+            .map_err(|m| AppError::Input(format!("CLO file, {code}: {m}")))?;
         let w = get(c_w);
         let weight = if w.is_empty() { "1".to_string() } else { w };
         omr_scoring::parse_points(&weight)
-            .map_err(|e| AppError::Input(format!("CLO CSV {code}: weight `{weight}`: {e}")))?;
+            .map_err(|e| AppError::Input(format!("CLO file, {code}: weight `{weight}`: {e}")))?;
         let form = {
             let f = get(c_form);
             if f.is_empty() { f } else { form_label(&f) }
@@ -2669,7 +3002,7 @@ pub fn read_clo_csv(bytes: &[u8], questions: u16) -> Result<OutcomeSetup, AppErr
             }
             (st, _) => {
                 return Err(AppError::Input(format!(
-                    "CLO CSV {code}: status `{st}`: write `approved`, or `imported, needs \
+                    "CLO file, {code}: status `{st}`: write `approved`, or `imported, needs \
                      review` for a row to approve later"
                 )));
             }
@@ -2687,7 +3020,9 @@ pub fn read_clo_csv(bytes: &[u8], questions: u16) -> Result<OutcomeSetup, AppErr
         }
     }
     if setup.clos.is_empty() {
-        return Err(AppError::Input("CLO CSV: no CLO rows".into()));
+        return Err(AppError::Input(
+            "CLO file: no CLO rows below the titles; add one row per CLO".into(),
+        ));
     }
     Ok(setup)
 }
@@ -2721,6 +3056,33 @@ mod tests {
         assert_eq!(parse_key_entry("AC", 5), Ok(ParsedKey::Options(vec![0, 2])));
         // Not a word that merely contains the letters.
         assert!(parse_key_entry("band", 5).is_err());
+    }
+
+    /// A marker left out of the stack is named by its digit: where the note is shown masked (a
+    /// terminal, the New exam card), a run of ten digits would read `•••••••000`, which names no
+    /// marker.
+    #[test]
+    fn a_marker_left_out_of_the_stack_is_named_by_its_digit() {
+        let rule = KeySheetRule::default();
+        let any_ten = omr_identity::StudentIdScheme::digits(10, None);
+        let (used, notes) = rule.stack_markers(10, &any_ten, None);
+        assert!(used.is_empty());
+        let roster = [RosterStudent {
+            id: "9999999999".into(),
+            name: "Test Student".into(),
+            name_ar: String::new(),
+            section: String::new(),
+            numeric_cell: false,
+        }];
+        let (used, on_roster) =
+            rule.stack_markers(10, &omr_identity::StudentIdScheme::iau(), Some(&roster));
+        assert_eq!(used, vec![0]);
+        let notes: Vec<String> = notes.into_iter().chain(on_roster).collect();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        for (n, d) in notes.iter().zip(['0', '9', '9']) {
+            assert!(n.starts_with(&format!("key-sheet marker {d} (")), "{n}");
+            assert_eq!(crate::export::mask_numbers(n), *n);
+        }
     }
 
     #[test]
@@ -2762,6 +3124,72 @@ mod tests {
         assert_eq!(c.mapping[4].weight, "0.5");
         assert_eq!(parse_question_list("1-3, 7", 10).unwrap(), vec![1, 2, 3, 7]);
         assert!(parse_question_list("9-12", 10).is_err());
+    }
+
+    #[test]
+    fn a_file_that_is_not_text_is_refused_for_what_it_is() {
+        // Any bytes decode as Windows-1256, so a workbook would be read as text and refused by a
+        // layout rule quoting its first bytes.
+        let workbook = b"PK\x03\x04\x14\x00\x06\x00\x08\x00\x00\x00!\x00[Content_Types].xml";
+        let e = read_key_file(workbook, &["A".into()], 10, 5)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("key file") && e.contains("workbook") && e.contains("CSV UTF-8"),
+            "{e}"
+        );
+        assert!(!e.contains("PK"), "{e}");
+        let e = read_clo_csv(workbook, 10).unwrap_err().to_string();
+        assert!(e.contains("workbook") && !e.contains("column"), "{e}");
+        // A class list printed to PDF, a points file that is a picture.
+        let pdf = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n";
+        let e = read_roster_csv(pdf).unwrap_err().to_string();
+        assert!(
+            e.contains("a PDF") && !e.contains("no column titled"),
+            "{e}"
+        );
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10";
+        let e = read_points_file(png, 10).unwrap_err().to_string();
+        assert!(e.contains("an image") && !e.contains("first column"), "{e}");
+        // Text in every encoding the readers take is still read (UTF-16 with its mark).
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain(
+                "question,A\n1,B\n"
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        let (k, _) = read_key_file(&utf16, &["A".into()], 1, 5).unwrap();
+        assert_eq!(k[0].answers, vec!["B"]);
+    }
+
+    #[test]
+    fn clo_file_refusals_name_the_titles_that_work() {
+        let refused = |b: &[u8]| read_clo_csv(b, 10).unwrap_err().to_string();
+        let e = refused(b"objective,items\nLO1,1-3\n");
+        assert!(
+            e.contains("no column titled clo") && e.contains("for example clo,"),
+            "{e}"
+        );
+        let e = refused(b"clo,domain\nCLO1,K\n");
+        assert!(
+            e.contains("no column titled questions") && e.contains("for example clo,"),
+            "{e}"
+        );
+        let e = refused(b"clo,questions\n");
+        assert!(e.contains("add one row per CLO"), "{e}");
+    }
+
+    #[test]
+    fn points_file_errors_name_the_points_file() {
+        for bytes in [&b"question,points\nx,1\n"[..], b"question,points\n1,x\n"] {
+            let e = read_points_file(bytes, 10).unwrap_err().to_string();
+            assert!(
+                e.contains("points file line 2") && !e.contains("key file"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

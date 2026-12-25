@@ -3,8 +3,8 @@
 // node with a unique label; inner texts are hidden (DESIGN §8, §10).
 
 import {
-    Theme, Tone, Severity, MarkState, FocusRing, SeverityGlyph, Keycap, Tag, MarkGlyph, IconButton,
-    BubbleOverlay, StatusPill, TopBar, StatusBar, PrimaryButton, GhostButton, TabStop,
+    Theme, Motion, Tone, Severity, MarkState, FocusRing, SeverityGlyph, Keycap, Tag, MarkGlyph,
+    IconButton, BubbleOverlay, StatusPill, TopBar, StatusBar, PrimaryButton, GhostButton, TabStop,
 } from "theme.slint";
 import { BubbleVM, App, Page } from "state.slint";
 
@@ -57,6 +57,7 @@ export component ThemeToggle inherits IconButton {
     callback toggled();
     icon: Theme.dark ? Icons.sun : Icons.moon;
     label: Theme.dark ? "Light theme" : "Dark theme";
+    hover-fades: false; // its fill switches with the rest of the window
     clicked => {
         // applied and saved by Rust (the next start opens in it)
         App.set-dark(!Theme.dark);
@@ -69,6 +70,29 @@ export component Centered inherits VerticalLayout {
     alignment: center;
 }
 
+// The last 16 px of a scrolling list fade into the surface behind it, so a list never ends in
+// half a line. Place it after the list, inside the list's wrapper.
+export component ScrollFade inherits Rectangle {
+    in property <color> surface: Theme.surface;
+    height: Theme.space-lg;
+    background: @linear-gradient(180deg, root.surface.with-alpha(0) 0%, root.surface 75%, root.surface 100%);
+}
+
+// The value of a key-value line: right-aligned unless it wraps, in the line's font and tone.
+component KVValue inherits Text {
+    in property <bool> mono;
+    in property <Tone> tone;
+    horizontal-stretch: 1;
+    font-family: root.mono ? Theme.font-mono : Theme.font-sans;
+    font-size: root.mono ? Theme.text-xs : Theme.text-sm;
+    font-weight: Theme.weight-medium;
+    color: root.tone == Tone.neutral ? Theme.ink : Theme.tone-fg(root.tone);
+    // a value that wraps (its one line wider than its box) reads as a paragraph, every line from
+    // its left edge; one that fits keeps the right edge
+    horizontal-alignment: root.wrap != TextWrap.no-wrap && self.preferred-width > self.width ? left : right;
+    vertical-alignment: top;
+}
+
 // Key-value line (label left, value right).
 export component KVLine inherits HorizontalLayout {
     in property <string> label;
@@ -76,6 +100,9 @@ export component KVLine inherits HorizontalLayout {
     in property <bool> mono;
     in property <Tone> tone: Tone.neutral;
     in property <bool> wrap-value;
+    // the value is a folder's path: it wraps too, between its words where it can and inside a
+    // name longer than the line (a Windows path with no space has nowhere else to break)
+    in property <bool> path;
     spacing: Theme.space-md;
     Text {
         text: root.label;
@@ -84,18 +111,22 @@ export component KVLine inherits HorizontalLayout {
         vertical-alignment: top;
         min-width: 96px;
     }
-    Text {
+    if !root.path: KVValue {
         text: root.value;
-        horizontal-stretch: 1;
-        font-family: root.mono ? Theme.font-mono : Theme.font-sans;
-        font-size: root.mono ? Theme.text-xs : Theme.text-sm;
-        font-weight: Theme.weight-medium;
-        color: root.tone == Tone.neutral ? Theme.ink : Theme.tone-fg(root.tone);
-        horizontal-alignment: right;
-        vertical-alignment: top;
+        mono: root.mono;
+        tone: root.tone;
         wrap: root.wrap-value ? word-wrap : no-wrap;
         // a wrapping value grows instead (elide would cap it at one line's height)
         overflow: root.wrap-value ? TextOverflow.clip : TextOverflow.elide;
+    }
+    if root.path: KVValue {
+        text: root.value;
+        mono: root.mono;
+        tone: root.tone;
+        wrap: word-wrap;
+        // no least width: a wrapping text is otherwise never narrower than its longest word,
+        // which in a path may be wider than the card; it grows a line for each line it wraps to
+        min-width: 0px;
     }
 }
 
@@ -106,18 +137,24 @@ export component Switch inherits Rectangle {
     in-out property <bool> checked;
     out property <bool> has-focus: fs.has-focus;
     callback toggled(bool);
-    min-height: 40px;
+    // a target 40 px tall, and never shorter than its label and description: a layout short of
+    // room does not close it up over its text
+    min-height: max(40px, row.min-height);
     accessible-role: AccessibleRole.switch;
     accessible-label: root.label;
     accessible-description: root.description;
     accessible-checkable: true;
     accessible-checked: root.checked;
     accessible-action-default => {
+        // a screen reader's action is no pointer: the switch moves at once, as by a key, even
+        // under a resting pointer
+        Motion.by-pointer = false;
         root.checked = !root.checked;
         root.toggled(root.checked);
     }
     ta := TouchArea {
         clicked => {
+            Motion.by-pointer = true;
             fs.focus();
             root.checked = !root.checked;
             root.toggled(root.checked);
@@ -128,14 +165,17 @@ export component Switch inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.checked = !root.checked;
-                root.toggled(root.checked);
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.checked = !root.checked;
+                    root.toggled(root.checked);
+                }
                 return accept;
             }
             return reject;
         }
     }
-    HorizontalLayout {
+    row := HorizontalLayout {
         spacing: Theme.space-md;
         VerticalLayout {
             alignment: center;
@@ -161,18 +201,23 @@ export component Switch inherits Rectangle {
                 width: 36px;
                 height: 20px;
                 border-radius: 10px;
-                background: root.checked ? Theme.primary : Theme.track;
+                background: root.checked ? (ta.pressed ? Theme.primary-pressed : ta.has-hover ? Theme.primary-hover : Theme.primary)
+                    : Theme.track;
                 border-width: root.checked ? 0px : 1px;
                 border-color: Theme.border-strong;
-                animate background { duration: Theme.duration-base; }
+                // moved by the pointer, the switch fades and slides; a press and anything a key
+                // does show at once
+                animate background { duration: Motion.by-pointer && ta.has-hover && !ta.pressed ? Theme.duration-base : 0ms; easing: Motion.ease-move; }
                 Rectangle {
                     x: root.checked ? parent.width - self.width - 3px : 3px;
                     y: 3px;
                     width: 14px;
                     height: 14px;
                     border-radius: 7px;
-                    background: root.checked ? Theme.on-primary : Theme.ink-2;
-                    animate x { duration: Theme.duration-base; }
+                    // off, the knob darkens under the pointer and the press
+                    background: root.checked ? Theme.on-primary : ta.has-hover || ta.pressed ? Theme.ink : Theme.ink-2;
+                    animate x { duration: Motion.by-pointer && ta.has-hover && !ta.pressed ? Theme.duration-base : 0ms; easing: Motion.ease-move; }
+                    animate background { duration: Motion.by-pointer && ta.has-hover && !ta.pressed ? Theme.duration-fast : 0ms; easing: Motion.ease-state; }
                 }
                 FocusRing {
                     active: fs.has-focus;
@@ -193,7 +238,8 @@ export component Segment inherits Rectangle {
     height: 28px;
     min-width: seg-text.preferred-width + 2 * Theme.space-md;
     border-radius: Theme.radius-md;
-    background: root.selected ? Theme.surface-raised : ta.has-hover ? Theme.surface-hover : transparent;
+    background: root.selected ? Theme.surface-raised : ta.pressed ? Theme.surface-pressed
+        : ta.has-hover ? Theme.surface-hover : transparent;
     border-width: root.selected ? 1px : 0px;
     border-color: Theme.border;
     drop-shadow-blur: root.selected ? 3px : 0px;
@@ -217,7 +263,10 @@ export component Segment inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
@@ -238,7 +287,8 @@ export component Segment inherits Rectangle {
 }
 
 export component SegmentGroup inherits Rectangle {
-    height: 34px;
+    // the segments sit 2 px inside the edge above and below, as at the sides
+    height: Theme.control-height;
     border-radius: Theme.radius-lg;
     background: Theme.surface-sunken;
     border-width: 1px;
@@ -297,7 +347,7 @@ export component StepButton inherits Rectangle {
     in property <bool> active;
     callback clicked();
     border-radius: Theme.radius-sm;
-    background: root.active ? Theme.surface-pressed : ta.has-hover ? Theme.surface-hover : transparent;
+    background: root.active || ta.pressed ? Theme.surface-pressed : ta.has-hover ? Theme.surface-hover : transparent;
     accessible-role: AccessibleRole.button;
     accessible-label: root.number + " " + root.text + (root.state == 1 ? ", done" : root.state == 2 ? ", warnings" : ", to do");
     accessible-description: root.description;
@@ -316,7 +366,10 @@ export component StepButton inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
@@ -374,12 +427,17 @@ export component EmptyState inherits Rectangle {
             color: Theme.ink;
             horizontal-alignment: center;
         }
-        if root.text != "": Text {
-            text: root.text;
-            font-size: Theme.text-sm;
-            color: Theme.ink-2;
-            horizontal-alignment: center;
-            wrap: word-wrap;
+        if root.text != "": HorizontalLayout {
+            alignment: center;
+            Text {
+                text: root.text;
+                font-size: Theme.text-sm;
+                color: Theme.ink-2;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+                // lines the eye can follow back to the next one's start, not the page's width
+                max-width: 560px;
+            }
         }
         HorizontalLayout {
             alignment: center;
@@ -402,7 +460,9 @@ export component NoExamState inherits EmptyState {
     }
 }
 
-// Command feedback line in the status bar ("Recorded Q17: B"), polite (WCAG 4.1.3).
+// Command feedback line in the status bar ("Recorded Q17: B"): each message is announced,
+// politely, and a failure at once (WCAG 4.1.3). One line: the bar that ran the command says a
+// failure whole.
 export component MessageText inherits Text {
     in property <Tone> tone;
     font-size: Theme.text-2xs;
@@ -410,6 +470,7 @@ export component MessageText inherits Text {
     color: root.tone == Tone.neutral ? Theme.ink-2 : Theme.tone-fg(root.tone);
     vertical-alignment: center;
     overflow: elide;
+    accessible-live-region: root.tone == Tone.error ? AccessibleLiveness.assertive : AccessibleLiveness.polite;
 }
 
 // Diagonal hatch (F bar, "Fail"): never colour alone (DESIGN §3.4).
@@ -532,38 +593,40 @@ export component SeverityCount inherits HorizontalLayout {
     }
 }
 
-// Circular coverage ring (CLO mapping coverage in the exam drawer).
+// Circular coverage ring (CLO mapping coverage in the exam drawer). 48 px: its widest share,
+// "100 %" (33 px of IBM Plex Mono at 11 px), sits inside the ring's 36 px hole. The viewbox is 4 px
+// smaller than the box, since a path is fitted into its size less its stroke: so 1 unit is 1 px.
 export component CoverageRing inherits Rectangle {
     in property <float> value;
     in property <string> text;
-    width: 44px;
-    height: 44px;
+    width: 48px;
+    height: 48px;
     property <angle> end: 360deg * clamp(root.value, 0, 0.9999) - 90deg;
     Path {
-        width: 44px;
-        height: 44px;
+        width: 48px;
+        height: 48px;
         viewbox-width: 44;
         viewbox-height: 44;
         stroke: Theme.track;
         stroke-width: 4px;
-        MoveTo { x: 22; y: 4; }
-        ArcTo { x: 22; y: 40; radius-x: 18; radius-y: 18; sweep: true; large-arc: true; }
-        ArcTo { x: 22; y: 4; radius-x: 18; radius-y: 18; sweep: true; large-arc: true; }
+        MoveTo { x: 22; y: 2; }
+        ArcTo { x: 22; y: 42; radius-x: 20; radius-y: 20; sweep: true; large-arc: true; }
+        ArcTo { x: 22; y: 2; radius-x: 20; radius-y: 20; sweep: true; large-arc: true; }
     }
     if root.value > 0.001: Path {
-        width: 44px;
-        height: 44px;
+        width: 48px;
+        height: 48px;
         viewbox-width: 44;
         viewbox-height: 44;
         stroke: Theme.primary;
         stroke-width: 4px;
         stroke-line-cap: round;
-        MoveTo { x: 22; y: 4; }
+        MoveTo { x: 22; y: 2; }
         ArcTo {
-            x: 22 + 18 * cos(root.end);
-            y: 22 + 18 * sin(root.end);
-            radius-x: 18;
-            radius-y: 18;
+            x: 22 + 20 * cos(root.end);
+            y: 22 + 20 * sin(root.end);
+            radius-x: 20;
+            radius-y: 20;
             sweep: true;
             large-arc: root.value > 0.5;
         }
@@ -579,17 +642,22 @@ export component CoverageRing inherits Rectangle {
     }
 }
 
-// Keyboard legend line.
+// Keyboard legend line. A keycap is hidden from assistive technology (on a control, the control
+// says the key): here, where no control does, the line is one text that says its keys and its
+// action.
 export component ShortcutRow inherits HorizontalLayout {
     in property <string> keys;
     in property <string> action;
     spacing: Theme.space-sm;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.keys + ", " + root.action;
     Text {
         text: root.action;
         font-size: Theme.text-xs;
         color: Theme.ink-2;
         vertical-alignment: center;
         horizontal-stretch: 1;
+        accessible-role: none;
     }
     Keycap {
         text: root.keys;
@@ -628,6 +696,10 @@ export component EditCell inherits Rectangle {
     // A click on the cell selects its value, so what is typed replaces it, as in a spreadsheet
     // (weights). Off for free text (a note), where a click puts the caret where it lands.
     in property <bool> select-on-click: true;
+    // a field of its own (the Setup weight and note): a text field's look, edge and focus ring
+    in property <bool> framed: false;
+    // the selected cell of a table: a 1 px primary edge while it is not being edited
+    in property <bool> selected;
     callback committed(string);
     callback focused();
     property <bool> editing: input.has-focus;
@@ -659,11 +731,12 @@ export component EditCell inherits Rectangle {
             }
         }
     }
-    height: 26px;
-    border-radius: Theme.radius-sm;
-    background: root.invalid ? Theme.error-soft : root.highlighted ? Theme.primary-soft : root.editing ? Theme.surface-raised : transparent;
-    border-width: root.editing ? 1px : 0px;
-    border-color: Theme.primary;
+    height: root.framed ? Theme.control-height : 26px;
+    border-radius: root.framed ? Theme.radius-md : Theme.radius-sm;
+    background: root.framed ? Theme.surface-raised : root.invalid ? Theme.error-soft : root.highlighted ? Theme.primary-soft : root.editing ? Theme.surface-raised : transparent;
+    // a cell in a table has no room for a ring outside it: its edge while edited is inside
+    border-width: root.framed ? 1px : root.editing ? Theme.focus-width : root.selected ? 1px : 0px;
+    border-color: root.framed ? (root.editing ? Theme.primary : root.invalid ? Theme.error : Theme.border-strong) : root.editing ? Theme.focus : Theme.primary;
     forward-focus: input;
     accessible-role: AccessibleRole.text-input;
     accessible-label: root.label;
@@ -765,6 +838,10 @@ export component EditCell inherits Rectangle {
             input.select-all();
         }
     }
+    if root.framed: FocusRing {
+        active: root.editing;
+        corner: Theme.radius-md;
+    }
 }
 
 // A bordered single-line text field whose text is two-way: what is typed is in the view-model at
@@ -784,11 +861,15 @@ export component TextField inherits Rectangle {
     callback accepted(string);
     // the user changed the text (typed, pasted, deleted), never a change made by the app
     callback edited(string);
+    // a key pressed in the field, before the field takes it: `accept` keeps it from the field
+    // (which takes Enter with any key held for its own Enter)
+    callback key-pressed(KeyEvent) -> EventResult;
     height: Theme.control-height;
     border-radius: Theme.radius-md;
     background: root.enabled ? Theme.surface-raised : Theme.surface-sunken;
-    border-width: root.invalid && !input.has-focus ? 2px : 1px;
-    border-color: input.has-focus ? Theme.primary : root.invalid ? Theme.error : Theme.border-strong;
+    // a disabled field shows no question on its value: it takes nothing typed
+    border-width: root.enabled && root.invalid && !input.has-focus ? 2px : 1px;
+    border-color: !root.enabled ? Theme.border : input.has-focus ? Theme.primary : root.invalid ? Theme.error : Theme.border-strong;
     forward-focus: input;
     accessible-role: AccessibleRole.text-input;
     accessible-label: root.label;
@@ -842,10 +923,13 @@ export component TextField inherits Rectangle {
         single-line: true;
         font-family: root.arabic ? Theme.font-arabic : root.mono ? Theme.font-mono : Theme.font-sans;
         font-size: root.mono ? Theme.text-xs : Theme.text-sm;
-        color: Theme.ink;
+        color: root.enabled ? Theme.ink : Theme.ink-2;
         vertical-alignment: center;
         selection-background-color: Theme.primary-soft;
         accessible-role: none;
+        key-pressed(event) => {
+            return root.key-pressed(event);
+        }
         accepted => {
             root.accepted(self.text);
         }
@@ -973,6 +1057,11 @@ export component ScanPaper inherits Rectangle {
         height: root.crop-h * root.scale * 1px;
         source: root.source;
         image-fit: fill;
+        // the scan's own pixels while each covers a device pixel or more (`1px / 1phx` device
+        // pixels to a logical pixel), as the screenshots draw them; a crop shrunk below the
+        // screen's pixels is smoothed
+        image-rendering: root.scale * (1px / 1phx) >= 1 ? ImageRendering.pixelated
+            : ImageRendering.smooth;
         accessible-role: AccessibleRole.image;
         accessible-label: root.image-label;
     }
@@ -1006,27 +1095,45 @@ export component ScanPaper inherits Rectangle {
     }
 }
 
-// One bar of the "Fill by bubble" chart (fill as height, mono value above, letter below).
+// One bar of the "Fill by bubble" chart (fill as height, mono value above on a plate, letter
+// below). Narrower than 32 px, where many options share the chart, it shows no value: the item's
+// summary still gives every one.
 export component FillBar inherits Rectangle {
     in property <string> letter;
     in property <float> fill;
     in property <string> fill-text;
     in property <MarkState> mark: MarkState.blank;
     in property <length> plot: 96px;
+    // the colour under the value: the card's
+    in property <color> plate: Theme.surface;
+    // an Arabic label set: the letter in the Arabic face
+    in property <bool> arabic;
     width: 44px;
     height: root.plot + 40px;
     property <length> top: 18px;
     Rectangle {
-        x: 12px;
+        x: (root.width - self.width) / 2;
         y: root.top + root.plot * (1 - clamp(root.fill, 0, 1));
-        width: 20px;
+        width: min(20px, root.width - Theme.space-sm);
         height: max(2px, root.plot * clamp(root.fill, 0, 1));
         border-radius: 3px;
         background: root.mark == MarkState.blank ? Theme.ink-3 : Theme.mark-color(root.mark);
     }
-    Text {
+    // the value's plate: drawn after the chart's threshold line and hysteresis band, it keeps them
+    // from striking through the value, which stays over its own bar
+    Rectangle {
+        visible: root.width >= 32px;
+        x: value.x - 3px;
+        y: value.y + (value.height - self.height) / 2;
+        width: value.width + 6px;
+        height: 14px;
+        border-radius: Theme.radius-xs;
+        background: root.plate;
+    }
+    // as wide as its text, centred over the bar
+    value := Text {
+        visible: root.width >= 32px;
         y: root.top + root.plot * (1 - clamp(root.fill, 0, 1)) - 16px;
-        width: parent.width;
         accessible-role: none;
         text: root.fill-text;
         font-family: Theme.font-mono;
@@ -1034,11 +1141,12 @@ export component FillBar inherits Rectangle {
         color: Theme.ink;
         horizontal-alignment: center;
     }
-    Text {
+    letter := Text {
         y: root.top + root.plot + 6px;
         width: parent.width;
         accessible-role: none;
         text: root.letter;
+        font-family: root.arabic ? Theme.font-arabic : Theme.font-sans;
         font-size: Theme.text-xs;
         font-weight: Theme.weight-semibold;
         color: Theme.ink-2;
@@ -1059,7 +1167,7 @@ export component QueueRow inherits Rectangle {
     in property <string> a11y;
     callback clicked();
     height: 62px;
-    background: root.selected ? Theme.primary-soft : ta.has-hover ? Theme.surface-hover : transparent;
+    background: root.selected || ta.pressed ? Theme.primary-soft : ta.has-hover ? Theme.surface-hover : transparent;
     accessible-role: AccessibleRole.list-item;
     accessible-label: root.a11y;
     accessible-item-selectable: true;
@@ -1079,7 +1187,7 @@ export component QueueRow inherits Rectangle {
     }
     VerticalLayout {
         padding-left: Theme.space-lg;
-        padding-right: Theme.space-md;
+        padding-right: Theme.scroll-lane;
         padding-top: Theme.space-sm + 2px;
         padding-bottom: Theme.space-sm + 2px;
         spacing: Theme.space-xs;
@@ -1163,6 +1271,9 @@ export component Avatar inherits Rectangle {
     border-color: Theme.primary;
     Text {
         text: root.initials;
+        // the bundled Arabic face, which has the Latin letters too: an Arabic name's initials are
+        // never left to whichever system font has them
+        font-family: Theme.font-arabic;
         font-size: Theme.text-xs;
         font-weight: Theme.weight-semibold;
         color: Theme.primary;

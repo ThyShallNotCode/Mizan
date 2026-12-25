@@ -1,5 +1,6 @@
 //! What the desktop binary hands the shell from the operating system: native file dialogs,
-//! showing a folder in the file manager, and the desktop preferences with a way to save them.
+//! showing a folder in the file manager, starting the demo in a window of its own, and the
+//! desktop preferences with a way to save them.
 //! Plain data and callbacks only: the library opens no dialog and starts no program itself
 //! (`main.rs` supplies them through [`crate::bind::Shell::set_host`], tests a fake). Without a
 //! host the window has no Browse buttons and every path field takes typed paths alone.
@@ -245,11 +246,25 @@ pub struct PickRequest {
 /// come during the call or later; a dialog is never modal to the event loop.
 pub type Pick = Rc<dyn Fn(PickRequest, Box<dyn FnOnce(Option<Vec<PathBuf>>)>)>;
 
-/// Shows an existing folder in the system's file manager.
+/// Shows an existing folder in the system's file manager: why not, in words that leave the
+/// folder out (the window names it).
 pub type Reveal = Rc<dyn Fn(&Path) -> Result<(), String>>;
 
-/// Saves the preferences (best effort).
-pub type SavePrefs = Rc<dyn Fn(&Prefs)>;
+/// Saves the preferences: why not, in words, when they could not be saved.
+pub type SavePrefs = Rc<dyn Fn(&Prefs) -> Result<(), String>>;
+
+/// What a start of the demo did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemoStart {
+    /// It opened in a window of its own.
+    Opened,
+    /// The demo started from this window before is still open: nothing more was started.
+    AlreadyOpen,
+}
+
+/// Starts the demo (invented exams) in a window of its own, one at a time: what it did, or why
+/// not, in words, when it could not start.
+pub type Demo = Rc<dyn Fn() -> Result<DemoStart, String>>;
 
 /// What the binary supplies; every part is optional.
 #[derive(Clone, Default)]
@@ -257,6 +272,8 @@ pub struct Host {
     pub pick: Option<Pick>,
     pub reveal: Option<Reveal>,
     pub save_prefs: Option<SavePrefs>,
+    /// An empty exams folder offers the demo with it (the demo itself never does).
+    pub demo: Option<Demo>,
     /// The preferences read at start.
     pub prefs: Prefs,
 }

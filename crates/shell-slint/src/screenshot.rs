@@ -4,10 +4,10 @@
 //! (DESIGN §6). Any [`Backend`] can be captured: the demo ([`SHOTS`]) or the real core
 //! ([`real_shots`]).
 
-use crate::backend::{Backend, Decision, ExamId, Lane};
+use crate::backend::{Backend, Decision, ExamId, ExamStatus, ExamSummary, Lane};
 use crate::bind::{Shell, home_path};
 use crate::demo::{CS211, DemoBackend, MATH101};
-use crate::host::{Host, Prefs};
+use crate::host::{DemoStart, Host, Prefs};
 use crate::ui::{self as s, AppWindow};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -62,6 +62,15 @@ pub struct Shot {
     pub card: u8,
     /// The completion notice of the run that ended (a `--grade` run), over the screen.
     pub notice: bool,
+    /// Results as no other shot shows it: 0 as it opens, 1 its grade table in place of the
+    /// chart, 2 its Release bar, on the first exam whose results can be released now
+    /// ([`releasable_exam`]), 3 its Compare bar (the parallel run with Remark) as it first
+    /// opens, its field empty.
+    pub results: u8,
+    /// Show an exam of the dashboard with nothing to show on the shot's page, Results or
+    /// Outcomes, one that can be opened where there is one ([`empty_exam`]): the screen's empty
+    /// state.
+    pub empty: bool,
 }
 
 /// Every screen, plus the identity and blind-verify review frames.
@@ -78,6 +87,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "setup",
@@ -92,6 +103,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "scan",
@@ -105,6 +118,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "review",
@@ -118,6 +133,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "review-identity",
@@ -131,6 +148,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "review-blind",
@@ -144,6 +163,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "results",
@@ -157,6 +178,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "outcomes",
@@ -170,6 +193,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     Shot {
         name: "settings",
@@ -183,6 +208,8 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     },
     // the New-exam card with an invented proposal: a question open, Grade exam waiting
     Shot {
@@ -197,6 +224,56 @@ pub const SHOTS: &[Shot] = &[
         remark: 0,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
+    },
+    // the grades as a table; the demo releases nothing and compares with no Remark export, so
+    // it has no Release or Compare bar to show
+    Shot {
+        name: "results-table",
+        page: s::Page::Results,
+        exam: Some(CS211),
+        review: None,
+        cell: None,
+        override_choice: false,
+        bar: false,
+        keysheet: false,
+        remark: 0,
+        card: 0,
+        notice: false,
+        results: 1,
+        empty: false,
+    },
+    // an exam still scanning: nothing graded yet
+    Shot {
+        name: "results-empty",
+        page: s::Page::Results,
+        exam: Some(MATH101),
+        review: None,
+        cell: None,
+        override_choice: false,
+        bar: false,
+        keysheet: false,
+        remark: 0,
+        card: 0,
+        notice: false,
+        results: 0,
+        empty: false,
+    },
+    Shot {
+        name: "outcomes-empty",
+        page: s::Page::Outcomes,
+        exam: Some(MATH101),
+        review: None,
+        cell: None,
+        override_choice: false,
+        bar: false,
+        keysheet: false,
+        remark: 0,
+        card: 0,
+        notice: false,
+        results: 0,
+        empty: false,
     },
 ];
 
@@ -218,6 +295,8 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
             remark: 0,
             card: 0,
             notice: false,
+            results: 0,
+            empty: false,
         }];
     }
     let mut shots = vec![
@@ -233,6 +312,8 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
             remark: 0,
             card: 0,
             notice: false,
+            results: 0,
+            empty: false,
         },
         Shot {
             name: "setup",
@@ -246,6 +327,8 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
             remark: 0,
             card: 0,
             notice: false,
+            results: 0,
+            empty: false,
         },
         Shot {
             name: "scan",
@@ -259,6 +342,8 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
             remark: 0,
             card: 0,
             notice: false,
+            results: 0,
+            empty: false,
         },
     ];
     let exam = backend.default_exam();
@@ -290,6 +375,8 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
                 remark: 0,
                 card: 0,
                 notice: false,
+                results: 0,
+                empty: false,
             });
         }
     }
@@ -306,6 +393,8 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
             remark: 0,
             card: 0,
             notice: false,
+            results: 0,
+            empty: false,
         });
     }
     for (name, page, bar) in [
@@ -328,6 +417,8 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
             remark: 0,
             card: 0,
             notice: false,
+            results: 0,
+            empty: false,
         });
     }
     // an exam graded with its key sheets: the key summary to confirm, and its batch
@@ -348,10 +439,109 @@ pub fn real_shots(backend: &dyn Backend) -> Vec<Shot> {
                 remark: 0,
                 card: 0,
                 notice: false,
+                results: 0,
+                empty: false,
+            });
+        }
+    }
+    // Results as no shot above shows it, where the exams have it: the default exam's grades as
+    // a table and its Compare bar when it has results, the Release bar of an exam that can be
+    // released now, and the empty states of an exam with nothing to show
+    let has_results = exam.as_ref().is_some_and(|d| {
+        backend
+            .dashboard()
+            .exams
+            .iter()
+            .find(|e| &e.id == d)
+            .is_some_and(|e| !shows_nothing(backend, e, s::Page::Results))
+    });
+    for (name, page, results, empty, reached) in [
+        ("results-table", s::Page::Results, 1, false, has_results),
+        (
+            "results-release",
+            s::Page::Results,
+            2,
+            false,
+            releasable_exam(backend).is_some(),
+        ),
+        (
+            "results-compare-bar",
+            s::Page::Results,
+            3,
+            false,
+            has_results,
+        ),
+        (
+            "results-empty",
+            s::Page::Results,
+            0,
+            true,
+            empty_exam(backend, s::Page::Results).is_some(),
+        ),
+        (
+            "outcomes-empty",
+            s::Page::Outcomes,
+            0,
+            true,
+            empty_exam(backend, s::Page::Outcomes).is_some(),
+        ),
+    ] {
+        if reached {
+            shots.push(Shot {
+                name,
+                page,
+                exam: None,
+                review: None,
+                cell: None,
+                override_choice: false,
+                bar: false,
+                keysheet: false,
+                remark: 0,
+                card: 0,
+                notice: false,
+                results,
+                empty,
             });
         }
     }
     shots
+}
+
+/// Whether `exam`, a row of the dashboard, has nothing to show on `page`, Results or Outcomes:
+/// it has no sheets yet, it is being graded or cannot be opened, or its key waits for its
+/// confirmation (nothing is scored until then); on Outcomes also when it maps no question to a
+/// learning outcome, so it has no outcome report. Neither its results nor its outcome report is
+/// asked for, which would start the analysis of an exam no shot shows.
+fn shows_nothing<B: Backend + ?Sized>(backend: &B, exam: &ExamSummary, page: s::Page) -> bool {
+    exam.status == ExamStatus::Setup
+        || (page == s::Page::Outcomes && exam.mapped_items == 0)
+        || backend.closed(&exam.id).is_some()
+        || backend.hold(&exam.id).is_some()
+}
+
+/// The first exam of the dashboard with nothing to show on `page` ([`shows_nothing`]) that can
+/// be opened; the first that cannot be opened only when no exam that can has nothing to show.
+fn empty_exam<B: Backend + ?Sized>(backend: &B, page: s::Page) -> Option<ExamId> {
+    let mut unopened = None;
+    for e in backend.dashboard().exams {
+        if backend.closed(&e.id).is_some() {
+            unopened.get_or_insert(e.id);
+        } else if shows_nothing(backend, &e, page) {
+            return Some(e.id);
+        }
+    }
+    unopened
+}
+
+/// The first exam of the dashboard whose results can be released now: Ready, nothing blocks
+/// its release and it is not released yet.
+fn releasable_exam<B: Backend + ?Sized>(backend: &B) -> Option<ExamId> {
+    backend
+        .dashboard()
+        .exams
+        .into_iter()
+        .find(|e| e.status == ExamStatus::Ready)
+        .map(|e| e.id)
 }
 
 /// The Remark migration's screens (§3.5, §23.7), taken with the workbooks given to
@@ -375,6 +565,8 @@ pub fn remark_shots() -> Vec<Shot> {
         remark,
         card: 0,
         notice: false,
+        results: 0,
+        empty: false,
     })
     .collect()
 }
@@ -398,6 +590,8 @@ pub fn card_shots() -> Vec<Shot> {
             remark: 0,
             card,
             notice: false,
+            results: 0,
+            empty: false,
         })
         .collect()
 }
@@ -417,6 +611,8 @@ pub fn notice_shot() -> Shot {
         remark: 0,
         card: 0,
         notice: true,
+        results: 0,
+        empty: false,
     }
 }
 
@@ -608,6 +804,10 @@ fn stage_screen<B: Backend + ?Sized>(
             .into_iter()
             .map(|e| e.id)
             .find(|id| b.key_sheets(id).is_some())
+    } else if shot.empty {
+        empty_exam(&*backend.borrow(), shot.page)
+    } else if shot.results == 2 {
+        releasable_exam(&*backend.borrow())
     } else {
         None
     };
@@ -618,6 +818,9 @@ fn stage_screen<B: Backend + ?Sized>(
             shot.bar && shot.page == s::Page::Exams,
         )
     };
+    // once the screen shows the exam: the Release and Compare bars open where their buttons do
+    let results_view =
+        || shell.set_results_view(shot.results == 1, shot.results == 2, shot.results == 3);
     let Some(exam) = wanted
         .or_else(|| shot.exam.map(|e| ExamId(e.into())))
         .or_else(|| backend.borrow().default_exam())
@@ -625,6 +828,7 @@ fn stage_screen<B: Backend + ?Sized>(
         // an exams folder with no exam: the New-exam card still opens
         bars();
         shell.navigate(shot.page);
+        results_view();
         return;
     };
     shell.select_exam(&exam);
@@ -666,16 +870,18 @@ fn stage_screen<B: Backend + ?Sized>(
         shell.select_cell(row, col);
     }
     shell.navigate(shot.page);
+    results_view();
 }
 
-/// The window as the desktop app has it, with file dialogs and the file manager, so the shots
-/// show the Browse buttons and Open folder: neither is ever opened here, and no preference is
-/// read or saved.
+/// The window as the desktop app has it, with file dialogs, the file manager and the demo, so
+/// the shots show the Browse buttons, Open folder and See a demo: none is ever opened here, and
+/// no preference is read or saved.
 pub fn display_host() -> Host {
     Host {
         pick: Some(Rc::new(|_, _| {})),
         reveal: Some(Rc::new(|_| Ok(()))),
         save_prefs: None,
+        demo: Some(Rc::new(|| Ok(DemoStart::Opened))),
         prefs: Prefs::default(),
     }
 }
@@ -743,6 +949,7 @@ pub fn render_shots_with(
     shell.set_host(display_host());
     ui.show().map_err(|e| e.to_string())?;
     let mut written = Vec::new();
+    let mut laid_out = vec![Rgb8Pixel::default(); (width * height) as usize];
     let wanted = |name: &str| only.is_none_or(|o| o.iter().any(|n| n == name));
     for &dark in themes {
         ui.global::<s::Theme>().set_dark(dark);
@@ -752,6 +959,14 @@ pub fn render_shots_with(
             // never catches "computing…"
             if backend.borrow_mut().settle() {
                 shell.refresh_all();
+            }
+            // Review's queue needs its lane's rows laid out to find the item on show among them.
+            // Only there: a form drawn before the change handlers run loses its field's focus
+            if shot.review.is_some() {
+                window.request_redraw();
+                window.draw_if_needed(|renderer| {
+                    renderer.render(&mut laid_out, width as usize);
+                });
             }
             let pixels = capture(&window);
             let path = dir.join(format!(
@@ -765,4 +980,424 @@ pub fn render_shots_with(
     }
     ui.hide().map_err(|e| e.to_string())?;
     Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{
+        ApplyOutcome, BackendError, BatchProgress, Dashboard, DecisionRecord, ExamSetup, ItemId,
+        Outcomes, Results, ReviewAction, ReviewItem, ReviewQueue,
+    };
+
+    /// A shot is the same alone and after another. Review's queue stayed at its top when the
+    /// shot before had shown another lane: the item on show, deep in its lane, was out of view.
+    #[test]
+    fn a_shot_does_not_depend_on_the_one_before() {
+        // a thread each: Slint keeps one platform per thread
+        let blind = |shots: &'static [&'static str]| {
+            std::thread::spawn(move || {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let only: Vec<String> = shots.iter().map(|s| s.to_string()).collect();
+                let demo = Rc::new(RefCell::new(DemoBackend::new()));
+                let size = (WIDTH, HEIGHT);
+                render_shots(dir.path(), &[false], size, demo, SHOTS, Some(&only)).expect("shots");
+                std::fs::read(dir.path().join("review-blind-light.png")).expect("the shot")
+            })
+            .join()
+            .expect("the shots' thread")
+        };
+        assert!(
+            blind(&["review-blind"]) == blind(&["review-identity", "review-blind"]),
+            "the blind item's shot changes after another lane's"
+        );
+    }
+
+    /// The New exam form opens with the keyboard in its first field, and its shot shows the ring.
+    #[test]
+    fn the_new_exam_form_is_shot_with_its_first_field_focused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let demo = Rc::new(RefCell::new(DemoBackend::new()));
+        let only = ["exams-new".to_string()];
+        let size = (WIDTH, HEIGHT);
+        render_shots(dir.path(), &[false], size, demo, SHOTS, Some(&only)).expect("shots");
+        let png = std::fs::read(dir.path().join("exams-new-light.png")).expect("the shot");
+        let shot = tiny_skia::Pixmap::decode_png(&png).expect("a PNG");
+        let gold = |p: &&tiny_skia::PremultipliedColorU8| {
+            (p.red(), p.green(), p.blue()) == (0x8A, 0x64, 0x14)
+        };
+        let ring = shot.pixels().iter().filter(gold).count();
+        assert!(ring > 1000, "{ring} px of Theme.focus");
+    }
+
+    /// The demo's exams as an exams folder could hold them: not the demo, so Results compares
+    /// with Remark, and the default exam Ready on the dashboard. Its results can be released
+    /// when `.1`, else they say what blocks them, as the demo's do.
+    struct Releasable(DemoBackend, bool);
+
+    impl Backend for Releasable {
+        fn dashboard(&self) -> Dashboard {
+            let mut d = self.0.dashboard();
+            let default = self.0.default_exam();
+            for e in &mut d.exams {
+                if Some(&e.id) == default.as_ref() {
+                    e.status = ExamStatus::Ready;
+                }
+            }
+            d
+        }
+        fn default_exam(&self) -> Option<ExamId> {
+            self.0.default_exam()
+        }
+        fn exam_setup(&self, exam: &ExamId) -> Option<ExamSetup> {
+            self.0.exam_setup(exam)
+        }
+        fn set_key(
+            &mut self,
+            exam: &ExamId,
+            version: usize,
+            question: u32,
+            answer: &str,
+        ) -> Result<(), BackendError> {
+            self.0.set_key(exam, version, question, answer)
+        }
+        fn set_mapping_weight(
+            &mut self,
+            exam: &ExamId,
+            question: u32,
+            clo: usize,
+            weight: Option<f64>,
+        ) -> Result<(), BackendError> {
+            self.0.set_mapping_weight(exam, question, clo, weight)
+        }
+        fn set_mapping_note(
+            &mut self,
+            exam: &ExamId,
+            question: u32,
+            clo: usize,
+            note: &str,
+        ) -> Result<(), BackendError> {
+            self.0.set_mapping_note(exam, question, clo, note)
+        }
+        fn batch_progress(&self, exam: &ExamId) -> Option<BatchProgress> {
+            self.0.batch_progress(exam)
+        }
+        fn review_queue(&self, exam: &ExamId, lane: Lane) -> ReviewQueue {
+            self.0.review_queue(exam, lane)
+        }
+        fn review_item(&self, exam: &ExamId, item: ItemId) -> Option<ReviewItem> {
+            self.0.review_item(exam, item)
+        }
+        fn apply(
+            &mut self,
+            exam: &ExamId,
+            item: ItemId,
+            action: ReviewAction,
+        ) -> Result<ApplyOutcome, BackendError> {
+            self.0.apply(exam, item, action)
+        }
+        fn undo(&mut self, exam: &ExamId) -> Result<Option<ItemId>, BackendError> {
+            self.0.undo(exam)
+        }
+        fn review_history(&self, exam: &ExamId) -> Vec<DecisionRecord> {
+            self.0.review_history(exam)
+        }
+        fn results(&self, exam: &ExamId) -> Option<Results> {
+            let mut r = self.0.results(exam)?;
+            if self.1 {
+                r.release_blocked = None;
+            }
+            Some(r)
+        }
+        fn outcomes(&self, exam: &ExamId) -> Option<Outcomes> {
+            self.0.outcomes(exam)
+        }
+        fn closed(&self, exam: &ExamId) -> Option<String> {
+            self.0.closed(exam)
+        }
+    }
+
+    /// Stages `shots` of `backend` twice, as the two themes do, and checks that each shows the
+    /// state of Results or Outcomes its name says, and no other shot shows the grade table, the
+    /// Release bar or the Compare bar.
+    fn shows_its_state(shots: &[Shot], backend: Rc<RefCell<dyn Backend>>) {
+        let ui = AppWindow::new().expect("window");
+        ui.global::<s::Theme>().set_reduce_motion(true);
+        let shell = Shell::bind(&ui, backend.clone());
+        ui.show().expect("show");
+        let (rs, rm, ov) = (
+            ui.global::<s::ResultsVM>(),
+            ui.global::<s::RemarkVM>(),
+            ui.global::<s::OutcomesVM>(),
+        );
+        for _ in 0..2 {
+            for shot in shots {
+                stage(&shell, &*backend, shot);
+                assert_eq!(ui.global::<s::App>().get_page(), shot.page, "{}", shot.name);
+                let (table, release, compare) = (
+                    rs.get_grade_table(),
+                    rs.get_release_open(),
+                    rm.get_cmp_bar(),
+                );
+                let shown = match shot.name {
+                    "results-table" => table && rs.get_available(),
+                    "results-release" => release && rs.get_available() && !rs.get_release_blocked(),
+                    "results-compare-bar" => compare && rs.get_available() && rm.get_can_compare(),
+                    "results-empty" => !rs.get_available(),
+                    "outcomes-empty" => !ov.get_available(),
+                    _ => true,
+                };
+                assert!(shown, "{}", shot.name);
+                assert_eq!(
+                    (table, release, compare),
+                    (
+                        shot.name == "results-table",
+                        shot.name == "results-release",
+                        shot.name == "results-compare-bar"
+                    ),
+                    "{}: grade table, Release bar, Compare bar",
+                    shot.name
+                );
+            }
+        }
+        ui.hide().expect("hide");
+    }
+
+    /// Results and Outcomes as no shot showed them: the grade table, the Release bar, the
+    /// Compare bar and the screens of an exam with nothing to show. The demo has those it can
+    /// reach (it releases nothing and compares with no Remark export); the real list has each
+    /// where its exams reach it.
+    #[test]
+    fn the_shots_show_results_and_outcomes_in_every_state() {
+        let names = |shots: &[Shot]| shots.iter().map(|s| s.name).collect::<Vec<_>>();
+        let demo = names(SHOTS);
+        for name in ["results-table", "results-empty", "outcomes-empty"] {
+            assert!(demo.contains(&name), "{name}: {demo:?}");
+        }
+        for name in ["results-release", "results-compare-bar"] {
+            assert!(!demo.contains(&name), "{name}: {demo:?}");
+        }
+        let releasable: Rc<RefCell<dyn Backend>> =
+            Rc::new(RefCell::new(Releasable(DemoBackend::new(), true)));
+        let real = real_shots(&*releasable.borrow());
+        let real_names = names(&real);
+        for name in [
+            "results-table",
+            "results-release",
+            "results-compare-bar",
+            "results-empty",
+            "outcomes-empty",
+        ] {
+            assert!(real_names.contains(&name), "{name}: {real_names:?}");
+        }
+        i_slint_backend_testing::init_no_event_loop();
+        shows_its_state(SHOTS, Rc::new(RefCell::new(DemoBackend::new())));
+        shows_its_state(&real, releasable);
+    }
+
+    /// A shot opens no bar its button would not: not the Release bar of an exam whose results
+    /// say what blocks their release (though the dashboard, read earlier, said Ready), nor the
+    /// Compare bar of the demo, which compares with no Remark export.
+    #[test]
+    fn a_shot_opens_no_bar_its_button_would_not() {
+        i_slint_backend_testing::init_no_event_loop();
+        let base = *SHOTS
+            .iter()
+            .find(|s| s.name == "results")
+            .expect("the results shot");
+        let blocked: Rc<RefCell<dyn Backend>> =
+            Rc::new(RefCell::new(Releasable(DemoBackend::new(), false)));
+        let demo: Rc<RefCell<dyn Backend>> = Rc::new(RefCell::new(DemoBackend::new()));
+        for (backend, name, results) in [
+            (blocked, "results-release", 2),
+            (demo, "results-compare-bar", 3),
+        ] {
+            let ui = AppWindow::new().expect("window");
+            let shell = Shell::bind(&ui, backend.clone());
+            ui.show().expect("show");
+            stage(
+                &shell,
+                &*backend,
+                &Shot {
+                    name,
+                    results,
+                    ..base
+                },
+            );
+            assert_eq!(ui.global::<s::App>().get_page(), s::Page::Results);
+            assert!(ui.global::<s::ResultsVM>().get_available(), "{name}");
+            assert!(!ui.global::<s::ResultsVM>().get_release_open(), "{name}");
+            assert!(!ui.global::<s::RemarkVM>().get_cmp_bar(), "{name}");
+            ui.hide().expect("hide");
+        }
+    }
+
+    /// The demo's exams as an exams folder could hold them, the first the demo cannot open put
+    /// first on the dashboard and MATH 101's row as `math` makes it: says which exams were
+    /// asked for their outcome report (`asked`).
+    struct Asked {
+        demo: DemoBackend,
+        math: fn(&mut ExamSummary),
+        asked: RefCell<Vec<ExamId>>,
+    }
+
+    impl Backend for Asked {
+        fn dashboard(&self) -> Dashboard {
+            let mut d = self.demo.dashboard();
+            if let Some(i) = d
+                .exams
+                .iter()
+                .position(|e| self.demo.closed(&e.id).is_some())
+            {
+                let unopened = d.exams.remove(i);
+                d.exams.insert(0, unopened);
+            }
+            for e in d.exams.iter_mut().filter(|e| e.id.0 == MATH101) {
+                (self.math)(e);
+            }
+            d
+        }
+        fn default_exam(&self) -> Option<ExamId> {
+            self.demo.default_exam()
+        }
+        fn exam_setup(&self, exam: &ExamId) -> Option<ExamSetup> {
+            self.demo.exam_setup(exam)
+        }
+        fn set_key(
+            &mut self,
+            exam: &ExamId,
+            version: usize,
+            question: u32,
+            answer: &str,
+        ) -> Result<(), BackendError> {
+            self.demo.set_key(exam, version, question, answer)
+        }
+        fn set_mapping_weight(
+            &mut self,
+            exam: &ExamId,
+            question: u32,
+            clo: usize,
+            weight: Option<f64>,
+        ) -> Result<(), BackendError> {
+            self.demo.set_mapping_weight(exam, question, clo, weight)
+        }
+        fn set_mapping_note(
+            &mut self,
+            exam: &ExamId,
+            question: u32,
+            clo: usize,
+            note: &str,
+        ) -> Result<(), BackendError> {
+            self.demo.set_mapping_note(exam, question, clo, note)
+        }
+        fn batch_progress(&self, exam: &ExamId) -> Option<BatchProgress> {
+            self.demo.batch_progress(exam)
+        }
+        fn review_queue(&self, exam: &ExamId, lane: Lane) -> ReviewQueue {
+            self.demo.review_queue(exam, lane)
+        }
+        fn review_item(&self, exam: &ExamId, item: ItemId) -> Option<ReviewItem> {
+            self.demo.review_item(exam, item)
+        }
+        fn apply(
+            &mut self,
+            exam: &ExamId,
+            item: ItemId,
+            action: ReviewAction,
+        ) -> Result<ApplyOutcome, BackendError> {
+            self.demo.apply(exam, item, action)
+        }
+        fn undo(&mut self, exam: &ExamId) -> Result<Option<ItemId>, BackendError> {
+            self.demo.undo(exam)
+        }
+        fn review_history(&self, exam: &ExamId) -> Vec<DecisionRecord> {
+            self.demo.review_history(exam)
+        }
+        fn results(&self, exam: &ExamId) -> Option<Results> {
+            self.demo.results(exam)
+        }
+        fn outcomes(&self, exam: &ExamId) -> Option<Outcomes> {
+            self.asked.borrow_mut().push(exam.clone());
+            self.demo.outcomes(exam)
+        }
+        fn closed(&self, exam: &ExamId) -> Option<String> {
+            self.demo.closed(exam)
+        }
+    }
+
+    /// The empty shots choose their exam from what the dashboard's rows say, with whether an
+    /// exam can be opened and whether its key waits: no exam is asked for its outcome report
+    /// (which would start the analysis of an exam no shot shows) but the one outcomes-empty
+    /// shows, as its screen asks. Each shows an exam that opens, though one that cannot be
+    /// opened comes first: MATH 101, with no sheets yet or no question mapped to a learning
+    /// outcome; the one that cannot be opened only where no exam that opens has nothing to show.
+    #[test]
+    fn the_empty_shots_show_an_exam_that_opens_and_ask_no_other_for_its_outcomes() {
+        i_slint_backend_testing::init_no_event_loop();
+        let unmapped: fn(&mut ExamSummary) = |e| e.mapped_items = 0;
+        let unscanned: fn(&mut ExamSummary) = |e| e.status = ExamStatus::Setup;
+        for (made, results_on_math) in [(unmapped, false), (unscanned, true)] {
+            let counting = Rc::new(RefCell::new(Asked {
+                demo: DemoBackend::new(),
+                math: made,
+                asked: RefCell::default(),
+            }));
+            let asked = || counting.borrow().asked.borrow().clone();
+            let backend: Rc<RefCell<dyn Backend>> = counting.clone();
+            let shots = real_shots(&*backend.borrow());
+            assert!(
+                asked().is_empty(),
+                "no outcome report asked for: {:?}",
+                asked()
+            );
+            let rows = backend.borrow().dashboard().exams;
+            let unopened = rows[0].clone();
+            assert!(
+                backend.borrow().closed(&unopened.id).is_some(),
+                "{}",
+                unopened.id
+            );
+            let math = rows
+                .iter()
+                .find(|e| e.id.0 == MATH101)
+                .expect("MATH 101")
+                .clone();
+            let ui = AppWindow::new().expect("window");
+            let shell = Shell::bind(&ui, backend.clone());
+            ui.show().expect("show");
+            for (name, shown) in [
+                (
+                    "results-empty",
+                    if results_on_math { &math } else { &unopened },
+                ),
+                ("outcomes-empty", &math),
+            ] {
+                let shot = shots
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap_or_else(|| panic!("{name}"));
+                counting.borrow().asked.borrow_mut().clear();
+                stage(&shell, &*backend, shot);
+                let app = ui.global::<s::App>();
+                assert_eq!(app.get_page(), shot.page, "{name}");
+                assert!(
+                    app.get_course().starts_with(shown.course_code.as_str()),
+                    "{name}: {}",
+                    app.get_course()
+                );
+                if shot.page == s::Page::Outcomes {
+                    assert!(
+                        !asked().is_empty() && asked().iter().all(|e| *e == shown.id),
+                        "{name}: {:?}",
+                        asked()
+                    );
+                    assert!(!ui.global::<s::OutcomesVM>().get_available(), "{name}");
+                } else {
+                    assert!(asked().is_empty(), "{name}: {:?}", asked());
+                    assert!(!ui.global::<s::ResultsVM>().get_available(), "{name}");
+                }
+            }
+            ui.hide().expect("hide");
+        }
+    }
 }

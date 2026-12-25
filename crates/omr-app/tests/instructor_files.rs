@@ -431,19 +431,30 @@ fn c6_roster_csv_with_bom_arabic_names_and_excel_damage() {
 
 #[test]
 fn c6_duplicate_and_damaged_roster_ids_are_refused_with_the_fix() {
-    let mut d = roster_def();
-    let rows =
-        read_roster_csv(b"student_id,name\n2210345601,A\n2210345602,B\n 2210345601 ,C\n").unwrap();
-    let m = err(d.import_roster(rows.clone()));
+    use omr_app::define::{Inputs, Sheet, define};
+    // The file's own lines (its titles are line 1), the student number masked, and what to do.
+    let csv = b"student_id,name\n2210345601,A\n2210345602,B\n 2210345601 ,C\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("roster.csv");
+    std::fs::write(&path, csv).unwrap();
+    let mut i = Inputs::new(Sheet::Template("iau-ccsit-v1".into()), 5);
+    i.id_scheme = Some("iau".into());
+    i.roster = Some(path);
+    let m = err(define(&i));
     assert!(
-        m.contains("2210345601 appears 2 times")
-            && m.contains("roster row 1")
-            && m.contains("roster row 3"),
+        m.contains("student number •••••••601 appears 2 times (lines 2 and 4)")
+            && m.contains("remove the extra row or correct the number")
+            && m.ends_with("then add the roster again"),
         "{m}"
     );
-    // A definition carrying such a roster is refused before any grading.
-    d.roster = Some(rows);
-    assert!(d.validate().is_err());
+    assert!(!m.contains("2210345601"), "{m}");
+    // A definition carrying such a roster is refused before any grading; with no file to point
+    // to, the students are named by their places in the roster.
+    let mut d = roster_def();
+    d.roster = Some(read_roster_csv(csv).unwrap());
+    let m = d.validate().unwrap_err().to_string();
+    assert!(m.contains("appears 2 times (entries 1 and 3)"), "{m}");
+    assert!(!m.contains("2210345601"), "{m}");
 }
 
 #[test]
@@ -498,4 +509,254 @@ fn c6_roster_xlsx_with_numeric_id_cells_and_arabic_names() {
     let m = err(read_roster_xlsx(&wb.save_to_buffer().unwrap()));
     assert!(m.contains("scientific notation"), "{m}");
     assert!(err(read_roster_xlsx(b"not a workbook")).contains(".xlsx"));
+}
+
+/// The first student of a roster file: (ID, name, Arabic name).
+fn first_student(csv: &str) -> (String, String, String) {
+    let rows = read_roster_csv(csv.as_bytes()).unwrap_or_else(|e| panic!("{csv}: {e}"));
+    (
+        rows[0].id.clone(),
+        rows[0].name.clone(),
+        rows[0].name_ar.clone(),
+    )
+}
+
+#[test]
+fn roster_headers_are_read_in_their_other_spellings() {
+    let s = String::from;
+    // الإسم and إسم الطالب, written with a hamza.
+    assert_eq!(
+        first_student("الرقم الجامعي,الإسم\n9300000001,سلمى التجربة\n"),
+        (s("9300000001"), s("سلمى التجربة"), s(""))
+    );
+    assert_eq!(
+        first_student("الرقم الجامعي,إسم الطالب\n9300000001,سلمى التجربة\n"),
+        (s("9300000001"), s("سلمى التجربة"), s(""))
+    );
+    // A women's section: رقم الطالبة and اسم الطالبة.
+    assert_eq!(
+        first_student("رقم الطالبة,اسم الطالبة\n9300000002,ريم المثال\n"),
+        (s("9300000002"), s("ريم المثال"), s(""))
+    );
+    // The English name, headed in Arabic, beside the Arabic name.
+    for english in ["الاسم الإنجليزي", "الاسم بالإنجليزي", "الاسم باللغة الإنجليزية"]
+    {
+        assert_eq!(
+            first_student(&format!(
+                "الرقم الجامعي,الاسم العربي,{english}\n9300000003,هند النموذج,Hind Model\n"
+            )),
+            (s("9300000003"), s("Hind Model"), s("هند النموذج")),
+            "{english}"
+        );
+    }
+    // The language in brackets.
+    assert_eq!(
+        first_student(
+            "Student ID,Name (English),Student Name (Arabic)\n9300000004,Dana Sample,دانة العينة\n"
+        ),
+        (s("9300000004"), s("Dana Sample"), s("دانة العينة"))
+    );
+}
+
+#[test]
+fn a_roster_with_two_name_columns_keeps_the_arabic_one_as_the_arabic_name() {
+    let both = (
+        String::from("9300000005"),
+        String::from("Hind Model"),
+        String::from("هند النموذج"),
+    );
+    assert_eq!(
+        first_student("student_id,الاسم,Name\n9300000005,هند النموذج,Hind Model\n"),
+        both
+    );
+    assert_eq!(
+        first_student("student_id,Name,اسم الطالب\n9300000005,Hind Model,هند النموذج\n"),
+        both
+    );
+    // Two name columns in one script: the first is the name, as with one.
+    assert_eq!(
+        first_student("student_id,Name,Full Name\n9300000005,Hind Model,Hind M. Model\n"),
+        (
+            String::from("9300000005"),
+            String::from("Hind Model"),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn a_roster_naming_its_students_in_arabic_alone_notes_only_a_row_without_a_name() {
+    let file = exam::RosterFile::from_csv(
+        "student_id,الاسم العربي\n9300000006,لمى الاختبار\n9300000007\n".as_bytes(),
+    )
+    .unwrap();
+    let rows = &file.students;
+    assert_eq!(
+        (rows[0].name.as_str(), rows[0].name_ar.as_str()),
+        ("", "لمى الاختبار")
+    );
+    let mut d = roster_def();
+    d.id_scheme = IdSchemeChoice::Digits(10);
+    // the student without a name is on the file's third line
+    assert_eq!(
+        d.import_roster_file(file).unwrap(),
+        ["roster line 3: no name"]
+    );
+}
+
+#[test]
+fn roster_findings_name_the_files_own_lines_and_rows() {
+    use omr_app::define::{Inputs, Sheet, define};
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let mut i = Inputs::new(Sheet::Template("iau-ccsit-v1".into()), 5);
+        i.id_scheme = Some("digits:10".into());
+        i.roster = Some(path);
+        i
+    };
+    // A title and an empty line above the header: the two students are on lines 4 and 5.
+    let csv =
+        b"Course: CS 522 Final\n\nstudent_id,name\n9301234567,Test One\n9301234567,Test Two\n";
+    let m = err(define(&inputs("titled.csv", csv)));
+    assert!(m.contains("appears 2 times (lines 4 and 5)"), "{m}");
+    // The same in a workbook saved under a CSV name: its rows 4 and 5, as Excel numbers them.
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.write_string(0, 0, "Course: CS 522 Final").unwrap();
+    ws.write_string(2, 0, "Student ID").unwrap();
+    ws.write_string(2, 1, "Name").unwrap();
+    for r in [3, 4] {
+        ws.write_string(r, 0, "9301234567").unwrap();
+        ws.write_string(r, 1, "Test").unwrap();
+    }
+    let m = err(define(&inputs(
+        "class list.csv",
+        &wb.save_to_buffer().unwrap(),
+    )));
+    assert!(m.contains("appears 2 times (rows 4 and 5)"), "{m}");
+    // A workbook's damaged number is named by its row too, masked.
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.write_string(0, 0, "Student ID").unwrap();
+    ws.write_string(1, 0, "9301234567").unwrap();
+    ws.write_string(2, 0, "9301234568.5").unwrap();
+    let m = err(define(&inputs(
+        "roster.xlsx",
+        &wb.save_to_buffer().unwrap(),
+    )));
+    assert!(
+        m.contains("row 3: student ID `•••••••568.5` is a decimal number"),
+        "{m}"
+    );
+    assert!(!m.contains("line 3") && !m.contains("9301234568"), "{m}");
+    // A warning names the line as well: the student with no name.
+    let csv = b"Course: CS 522 Final\n\nstudent_id,name\n9301234567,Test One\n9301234568\n";
+    let (_, warnings) = define(&inputs("unnamed.csv", csv)).unwrap();
+    assert_eq!(warnings, ["roster line 5: no name"]);
+}
+
+#[test]
+fn a_roster_without_a_student_number_column_names_the_titles_that_work() {
+    // A text file: where Mizan looks, the titles it reads, and a first line that has them.
+    let m = err(read_roster_csv(b"name,section\nA,1\n"));
+    assert!(
+        m.contains("no column titled Student ID (or ID, Student Number, University ID)")
+            && m.contains("in the first ten lines")
+            && m.contains("for example student_id,name,section")
+            && m.contains("الرقم الجامعي")
+            && m.ends_with("then add the roster again"),
+        "{m}"
+    );
+    // A workbook whose number column has a title Mizan does not read: the titles of its first
+    // row, never a line of comma-separated text.
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.write_string(0, 0, "Student ID Number").unwrap();
+    ws.write_string(1, 0, "9301234567").unwrap();
+    let m = err(read_roster_xlsx(&wb.save_to_buffer().unwrap()));
+    assert!(
+        m.contains("no column titled Student ID")
+            && m.contains("in the first ten rows of the first sheet")
+            && m.contains("for example Student ID, Name and Section"),
+        "{m}"
+    );
+    assert!(!m.contains("student_id,name") && !m.contains("line"), "{m}");
+}
+
+#[test]
+fn a_results_file_read_back_as_a_roster_keeps_the_arabic_names() {
+    use omr_report::{Language, ReportMeta, ResultRow, ResultsTable};
+    let row = |id: &str, name: &str, name_ar: &str| ResultRow {
+        student_id: Some(id.into()),
+        id_on_sheet: None,
+        name: Some(name.into()),
+        name_ar: Some(name_ar.into()),
+        section: Some("101".into()),
+        booklet: 1,
+        form: "A".into(),
+        status: "scored".into(),
+        raw: None,
+        max: None,
+        percent: None,
+        letter: None,
+        letter_ar: None,
+        gpa5: None,
+        gpa4: None,
+        passing: None,
+        responses: Vec::new(),
+    };
+    for language in [Language::En, Language::Ar] {
+        let mut meta = ReportMeta::new("Quiz", "2026-10-15T09:00:00Z");
+        meta.language = language;
+        let results = ResultsTable {
+            meta,
+            items: Vec::new(),
+            decimals: 2,
+            scale: String::new(),
+            rows: vec![
+                row("9300000008", "Hind Model", "هند النموذج"),
+                row("9300000009", "Dana Sample", "دانة العينة"),
+            ],
+        };
+        let mut csv = Vec::new();
+        results.write_csv(&mut csv).unwrap();
+        let rows = read_roster_csv(&csv).unwrap();
+        let first = &rows[0];
+        assert_eq!(
+            (
+                first.id.as_str(),
+                first.name.as_str(),
+                first.name_ar.as_str(),
+                first.section.as_str()
+            ),
+            ("9300000008", "Hind Model", "هند النموذج", "101"),
+            "{language:?}"
+        );
+        assert_eq!(rows[1].name_ar, "دانة العينة", "{language:?}");
+    }
+}
+
+#[test]
+fn a_student_number_written_in_groups_is_masked_in_a_roster_refusal() {
+    use omr_app::define::{Inputs, Sheet, define};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("roster.csv");
+    // Each number twice, its digits in groups: no seven of them stand together.
+    let csv = "student_id,name\n93012 34567,Test One\n93012 34567,Test Two\n\
+               930-123-4568,Test Three\n930-123-4568,Test Four\n";
+    std::fs::write(&path, csv).unwrap();
+    let mut i = Inputs::new(Sheet::Template("iau-ccsit-v1".into()), 5);
+    i.id_scheme = Some("digits:10".into());
+    i.roster = Some(path);
+    let m = err(define(&i));
+    assert!(
+        m.contains("student number ••••• ••567 appears 2 times (lines 2 and 3)")
+            && m.contains("student number •••-•••-•568 appears 2 times (lines 4 and 5)"),
+        "{m}"
+    );
+    for digits in ["93012", "34567", "930-", "123-", "4568"] {
+        assert!(!m.contains(digits), "{m}");
+    }
 }

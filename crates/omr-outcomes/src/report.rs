@@ -252,10 +252,10 @@ pub fn tp154_b1(
         });
     }
     let footnote = format!(
-        "* Deciding method: {} (student method {:?}); student threshold τ = {}, target T = {}; \
-         policy {} v{}.",
+        "* Deciding method: {} (student results {}); student threshold τ = {}, target T = {}; \
+         rules: {}, version {}.",
         policy.class_method.name(),
-        policy.student_method,
+        policy.student_method.name(),
         pct(&policy.tau),
         pct(&policy.target),
         policy.name,

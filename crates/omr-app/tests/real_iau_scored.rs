@@ -18,6 +18,8 @@
 //!   gives byte-identical decision files; a key sheet that is not read correctly is refused,
 //!   never a wrong key.
 
+mod common;
+
 use omr_app::keysheet::RowStatus;
 use omr_app::model::ResponseStatus;
 use omr_app::{ExamDefinition, ExamProject, FormKey, GradeOptions, KeySource, TemplateChoice};
@@ -79,6 +81,7 @@ fn definition(questions: u16, key: KeySource) -> ExamDefinition {
 }
 
 fn options(out: &Path) -> GradeOptions {
+    common::private_key_dir();
     GradeOptions {
         threads: 4,
         project_dir: Some(out.join("project.omrproj")),

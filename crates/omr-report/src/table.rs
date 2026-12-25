@@ -9,7 +9,8 @@ use crate::error::ReportError;
 use crate::meta::ReportMeta;
 use crate::text::{guard_text, is_canonical_number, strip_bidi};
 use rust_xlsxwriter::{
-    DocProperties, ExcelDateTime, Format, FormatAlign, FormatBorder, Workbook, Worksheet,
+    DocProperties, ExcelDateTime, Format, FormatAlign, FormatBorder, IgnoreError, Workbook,
+    Worksheet,
 };
 use std::io::Write;
 
@@ -126,6 +127,9 @@ pub struct Sheet {
     pub rtl: bool,
     /// Column widths (characters); missing columns use 12.
     pub widths: Vec<f64>,
+    /// XLSX: the columns printed, counted from the first (`None`: every column), e.g. the
+    /// results without the answer to each question beside them.
+    pub print_cols: Option<u16>,
 }
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -310,6 +314,14 @@ fn write_sheet(
     let room = 255usize.saturating_sub(label.chars().count() + 4);
     let prov = hf_truncate(&hf(&meta.compact_footer()), room);
     ws.set_footer(format!("&L{label}&R{prov}"));
+    // Printed in landscape, one page wide and as many pages down as the rows need; the paper
+    // is the printer's.
+    ws.set_landscape();
+    ws.set_print_fit_to_pages(1, 0);
+    if let Some(n) = sheet.print_cols.filter(|&n| n > 0) {
+        // Every row of the first n columns.
+        ws.set_print_area(0, 0, 1_048_575, n - 1)?;
+    }
     let ncols = sheet
         .headers
         .iter()
@@ -326,6 +338,7 @@ fn write_sheet(
     r += 1;
     ws.write_string_with_format(r, 0, strip_bidi(&sheet.title), &f.title)?;
     r += 2;
+    let first_header = r;
     for h in &sheet.headers {
         for (c, s) in h.iter().enumerate() {
             ws.write_string_with_format(r, c as u16, strip_bidi(s), &f.header)?;
@@ -334,7 +347,10 @@ fn write_sheet(
     }
     if !sheet.headers.is_empty() {
         ws.set_freeze_panes(r, 0)?;
+        // The header rows on every printed page.
+        ws.set_repeat_rows(first_header, r - 1)?;
     }
+    let first_row = r;
     let mut num_formats: Vec<(u32, bool, Format)> = Vec::new();
     for row in &sheet.rows {
         let base = match row.style {
@@ -387,6 +403,33 @@ fn write_sheet(
             }
         }
         r += 1;
+    }
+    if r > first_row {
+        // Identifiers and codes are text on purpose (a student number keeps its leading
+        // zeros): Excel neither flags them as numbers stored as text nor offers to convert
+        // them. Ranges of adjacent text columns, over the data rows.
+        let text: Vec<bool> = (0..ncols)
+            .map(|c| {
+                sheet
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row.cells.get(c), Some(Cell::Text(_) | Cell::Id(_))))
+            })
+            .collect();
+        let mut c: u16 = 0;
+        for run in text.chunk_by(|a, b| a == b) {
+            let n = run.len() as u16;
+            if run[0] {
+                ws.ignore_error_range(
+                    first_row,
+                    c,
+                    r - 1,
+                    c + n - 1,
+                    IgnoreError::NumberStoredAsText,
+                )?;
+            }
+            c += n;
+        }
     }
     if !sheet.notes.is_empty() {
         r += 1;

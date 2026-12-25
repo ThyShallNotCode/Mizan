@@ -6188,6 +6188,7 @@ dependencies = [
  "omr-recog",
  "omr-scoring",
  "omr-sim",
+ "omr-store",
  "omr-winres",
  "rand 0.10.3",
  "rand_chacha 0.10.0",
