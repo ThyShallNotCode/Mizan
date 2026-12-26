@@ -565,31 +565,9 @@ fn keeping_a_probable_mis_key_asks_for_a_reason_and_a_note() {
     let built = synth::build(&MIDTERM, dir.path());
     // version A's key is made wrong on the question where a distractor most tells the weaker
     // half of the class from the stronger: a probable mis-key (SCO-001)
-    let (q, d) = miskeyed(&MIDTERM);
-    let mut key = "question,A,B\n".to_string();
-    for k in 0..synth::QUESTIONS {
-        let a = if k == q {
-            d
-        } else {
-            synth::key(&MIDTERM, 0, k)
-        };
-        key.push_str(&format!(
-            "{},{},{}\n",
-            k + 1,
-            char::from(b'A' + a),
-            char::from(b'A' + synth::key(&MIDTERM, 1, k))
-        ));
-    }
-    let key_file = dir.path().join("miskey.csv");
-    std::fs::write(&key_file, key).expect("write");
-    {
-        let mut p = ExamProject::open(&built.project, "principal:words").expect("open");
-        let kf = omr_app::define::read_key_path_full(&key_file, &p.session.definition)
-            .expect("key file");
-        p.replace_key_points(kf.forms, None, None)
-            .expect("key replaced");
-        p.judge_flags().expect("flags judged");
-    }
+    let mut p = ExamProject::open(&built.project, "principal:words").expect("open");
+    give_key(&mut p, Some(miskeyed(&MIDTERM)));
+    p.close().expect("close");
     let app = AppBackend::project(&built.project, "principal:words").expect("open");
     let exam = app.default_exam().expect("exam");
     let flagged: Vec<u64> = app
@@ -681,6 +659,64 @@ fn keeping_a_probable_mis_key_asks_for_a_reason_and_a_note() {
         .expect("recorded");
     assert!(last.reason.is_some(), "{last:?}");
     assert_plain(ui, "Review after keeping the key");
+}
+
+/// The decision to keep a key is undone after a key file has corrected that entry: the question
+/// does not come back, and the window says so. It said that the item was open again.
+#[test]
+fn undoing_a_decision_about_a_key_that_has_changed_says_so() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let built = synth::build(&MIDTERM, dir.path());
+    let mut p = ExamProject::open(&built.project, "principal:words").expect("open");
+    let wrong = miskeyed(&MIDTERM);
+    give_key(&mut p, Some(wrong));
+    let flagged = |i: &&omr_app::ReviewItem| i.flag.is_some() && i.question == Some(wrong.0);
+    let id = p
+        .session
+        .review
+        .items
+        .iter()
+        .find(flagged)
+        .expect("item")
+        .id;
+    let keep = omr_app::Action::Resolve {
+        decision: omr_app::Decision::Acknowledge,
+        accepted_suggestion: false,
+        note: String::new(),
+    };
+    let why = omr_app::review::ReviewReason::with_note("ADJUDICATION", "checked");
+    p.apply_with_reason(id, keep, Some(why)).expect("kept");
+    give_key(&mut p, None);
+    p.close().expect("close");
+    let h = harness(AppBackend::project(&built.project, "principal:words").expect("open"));
+    open(&h.ui, Page::Review, "Review");
+    click(&h.ui, &one(&h.ui, &undo_label()));
+    let said = message(&h.ui);
+    assert!(said.contains("so the question is not open now"), "{said}");
+    assert_plain(&h.ui, "Review after the undo");
+}
+
+/// Gives the midterm its key as a file and judges the flags. `wrong`: the question of version A
+/// (0-based) that is keyed wrong, and with what.
+fn give_key(p: &mut ExamProject, wrong: Option<(u16, u8)>) {
+    let mut key = "question,A,B\n".to_string();
+    for k in 0..synth::QUESTIONS {
+        let a = wrong.filter(|w| w.0 == k);
+        let a = a.map_or_else(|| synth::key(&MIDTERM, 0, k), |w| w.1);
+        key.push_str(&format!(
+            "{},{},{}\n",
+            k + 1,
+            char::from(b'A' + a),
+            char::from(b'A' + synth::key(&MIDTERM, 1, k))
+        ));
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("key.csv");
+    std::fs::write(&file, key).expect("write");
+    let kf = omr_app::define::read_key_path_full(&file, &p.session.definition).expect("key file");
+    p.replace_key_points(kf.forms, None, None)
+        .expect("key replaced");
+    p.judge_flags().expect("flags judged");
 }
 
 /// The question of version A (0-based, not the planted one) and the distractor whose choosers

@@ -214,33 +214,10 @@ fn a_rescanned_sheet_is_col003_when_marks_agree_and_col004_when_they_differ() {
     );
 
     // The same serial with other marks (a different sheet printed with that serial).
-    let t = Template::build(spec(1)).unwrap();
-    let key = ExamKey::from_bytes(KEY);
-    let sim = omr_sim::Simulator::new(&t, &key, 200);
-    let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(7);
     let serial = s.booklets[0].serial;
     let form = s.booklets[0].form.unwrap() as u16 + 1;
-    let answers: Vec<omr_model::Response> = (0..QUESTIONS)
-        .map(|q| omr_model::Response::Single((q % u16::from(OPTIONS)) as u8))
-        .collect();
-    let script = omr_sim::SheetScript::from_responses(
-        &t,
-        form,
-        serial,
-        Some(roster_ids()[0].clone()),
-        &answers,
-        &omr_sim::MarkRates::clean(),
-        &mut rng,
-    );
-    let page = sim
-        .simulate(&script, omr_sim::Profile::Standard, &mut rng)
-        .unwrap()
-        .remove(0);
     let other = dir.path().join("other");
-    std::fs::create_dir_all(&other).unwrap();
-    page.image
-        .save(other.join("same-serial-other-marks.png"))
-        .unwrap();
+    printed(&other.join("same-serial-other-marks.png"), form, serial);
     let p = grade(&def, &[images, other], &dir.path().join("out2"));
     let s = &p.session;
     assert_eq!(s.booklets.len(), 3);
@@ -257,6 +234,65 @@ fn a_rescanned_sheet_is_col003_when_marks_agree_and_col004_when_they_differ() {
         .filter(|pg| pg.status == PageStatus::Unattributed)
         .count();
     assert_eq!(held, 1);
+}
+
+/// Scans the sheet printed for version `form` (1 = A) with number `serial`, filled in.
+fn printed(path: &Path, form: u16, serial: u32) {
+    let t = Template::build(spec(1)).unwrap();
+    let key = ExamKey::from_bytes(KEY);
+    let sim = omr_sim::Simulator::new(&t, &key, 200);
+    let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(7);
+    let answers: Vec<omr_model::Response> = (0..QUESTIONS)
+        .map(|q| omr_model::Response::Single((q % u16::from(OPTIONS)) as u8))
+        .collect();
+    let script = omr_sim::SheetScript::from_responses(
+        &t,
+        form,
+        serial,
+        Some(roster_ids()[0].clone()),
+        &answers,
+        &omr_sim::MarkRates::clean(),
+        &mut rng,
+    );
+    let page = sim
+        .simulate(&script, omr_sim::Profile::Standard, &mut rng)
+        .unwrap()
+        .remove(0);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    page.image.save(path).unwrap();
+}
+
+/// Older builds printed the sheets of two versions with the same numbers. Two such sheets are two
+/// students' and never copies of one sheet, also when every mark agrees: the one held out says so
+/// and what to do, which is not to acknowledge it. Without a number they are two sheets as well.
+#[test]
+fn sheets_of_two_versions_with_one_number_are_never_copies_of_one_sheet() {
+    let dir = tempfile::tempdir().unwrap();
+    let scans = dir.path().join("scans");
+    printed(&scans.join("a.png"), 1, 3);
+    printed(&scans.join("b.png"), 2, 3);
+    let p = grade(&definition(&["A", "B"]), &[scans], &dir.path().join("out"));
+    assert_eq!(p.session.booklets.len(), 1);
+    let queue = p.queue(None);
+    let held = queue.iter().find(|i| i.code == "COL-004").expect("asked");
+    for said in [
+        "sheet 3 of version A",
+        "sheet 3 of version B",
+        "grade the scans again, those of each version as an exam of its own",
+    ] {
+        assert!(held.detail.contains(said), "{}", held.detail);
+    }
+    assert!(!held.detail.contains("cknowledge"), "{}", held.detail);
+    let reason = held.sub_reason.as_deref();
+    assert_eq!(
+        (reason, &held.suggestion),
+        (Some("tracker_collision"), &None)
+    );
+    let scans = dir.path().join("no-number");
+    printed(&scans.join("a.png"), 1, 0);
+    printed(&scans.join("b.png"), 2, 0);
+    let p = grade(&definition(&["A", "B"]), &[scans], &dir.path().join("out2"));
+    assert_eq!(p.session.booklets.len(), 2);
 }
 
 #[test]
@@ -333,16 +369,8 @@ fn a_blank_booklet_is_never_scored_zero_before_review() {
 #[test]
 fn a_booklet_blank_on_both_pages_is_one_notice() {
     let dir = tempfile::tempdir().unwrap();
-    let mut two_pages = spec(1);
-    two_pages.questions = 150;
-    let (images, _) = corpus_of(two_pages.clone(), &dir.path().join("corpus"), 2, 21, true);
-    let files = files_of(&images);
+    let (def, files) = two_blank_sheets(dir.path());
     let (first, late) = files.split_at(2);
-    let mut def = definition(&["A", "B"]);
-    def.questions = two_pages.questions;
-    def.template = TemplateChoice::Generated(Box::new(two_pages));
-    def.key = KeySource::None;
-    def.exam_id = def.derived_exam_id();
     let out = dir.path().join("out");
     let mut p = grade(&def, first, &out);
     assert_eq!(p.session.booklets[0].pages.len(), 2);
@@ -362,20 +390,7 @@ fn a_booklet_blank_on_both_pages_is_one_notice() {
     let [(id, ItemState::Open)] = notices(&p)[0][..] else {
         panic!("one notice, not {:?}", notices(&p));
     };
-    let acknowledge = |p: &mut ExamProject| {
-        let decision = Decision::Acknowledge;
-        let (accepted_suggestion, note) = (true, String::new());
-        p.apply(
-            id,
-            Action::Resolve {
-                decision,
-                accepted_suggestion,
-                note,
-            },
-        )
-        .unwrap();
-    };
-    acknowledge(&mut p);
+    acknowledge(&mut p, id);
     p.close().unwrap();
     let mut p = ExamProject::open(&out.join("project.omrproj"), "principal:test").unwrap();
     let log = p.store().unwrap().events().unwrap();
@@ -384,11 +399,63 @@ fn a_booklet_blank_on_both_pages_is_one_notice() {
         "nothing to take back"
     );
     p.undo().unwrap();
-    acknowledge(&mut p);
+    acknowledge(&mut p, id);
     p.add_scans(late, &common::options(&out, 2), &|_| {})
         .unwrap();
     let states = notices(&p).map(|n| n.into_iter().map(|(_, s)| s).collect::<Vec<_>>());
     assert_eq!(states, [[ItemState::Resolved], [ItemState::Open]]);
+}
+
+/// An exam of 150 questions on two pages, without a key, and the four scans of two blank sheets.
+fn two_blank_sheets(dir: &Path) -> (ExamDefinition, Vec<PathBuf>) {
+    let mut two_pages = spec(1);
+    two_pages.questions = 150;
+    let (images, _) = corpus_of(two_pages.clone(), &dir.join("corpus"), 2, 21, true);
+    let mut def = definition(&["A", "B"]);
+    def.questions = two_pages.questions;
+    def.template = TemplateChoice::Generated(Box::new(two_pages));
+    def.key = KeySource::None;
+    def.exam_id = def.derived_exam_id();
+    (def, files_of(&images))
+}
+
+fn acknowledge(p: &mut ExamProject, id: u64) {
+    let action = Action::Resolve {
+        decision: Decision::Acknowledge,
+        accepted_suggestion: true,
+        note: String::new(),
+    };
+    p.apply(id, action).unwrap();
+}
+
+/// Accepting that one page of a sheet is blank says nothing about its other page. Regression: when
+/// that page came later and was blank too, the student got 0 and nobody was asked.
+#[test]
+fn a_page_that_comes_later_blank_is_asked_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let (def, files) = two_blank_sheets(dir.path());
+    let out = dir.path().join("out");
+    let notice = |p: &ExamProject| {
+        let [b] = &p.session.booklets[..] else {
+            panic!("one sheet");
+        };
+        let mut items = p.session.review.items.iter();
+        let i = items.find(|i| i.code == "MRK-015").unwrap();
+        (i.id, i.state, b.hold.is_some())
+    };
+    let mut p = grade(&def, &files[..1], &out);
+    let id = notice(&p).0;
+    acknowledge(&mut p, id);
+    // The same pages again are no new question; the other page is.
+    for (scans, want) in [
+        (&files[..1], (ItemState::Resolved, false)),
+        (&files[1..2], (ItemState::Open, true)),
+    ] {
+        p.add_scans(scans, &common::options(&out, 2), &|_| {})
+            .unwrap();
+        let (_, state, held) = notice(&p);
+        assert_eq!((state, held), want);
+    }
 }
 
 /// §8.9 CAP-002: a page scanned at too low a resolution gives the scanner settings that read

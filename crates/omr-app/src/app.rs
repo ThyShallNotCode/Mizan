@@ -6,7 +6,7 @@ use crate::engine::Recognizer;
 use crate::exam::{ExamDefinition, parse_key_entry};
 use crate::export::io_at;
 use crate::ingest::{self, SourceFile};
-use crate::model::{FormSource, KeyCell, ResponseStatus, Session};
+use crate::model::{EffectiveKey, FormSource, KeyCell, KeyRowDecision, ResponseStatus, Session};
 use crate::outcomes::OutcomeReport;
 use crate::pipeline::{GradeOptions, Graded, Progress};
 use crate::review::{
@@ -25,31 +25,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Takes back what the store holds and the exam `s` does not. An older build recorded a decision
-/// before it saved the exam with it, so a save that stopped left the decision there: the next
-/// save would pass it by, and the exam be refused for good ([`crate::audit::against_store`], which
-/// has just checked the decisions recorded before the last save, `saved`). Compensated as an undo
-/// is, and kept at once.
+/// Takes back the answers, students and review items that the store holds and the exam `s` does
+/// not (a key or a release stays in the log; the exam's own state counts). An older build
+/// recorded a decision before it saved the exam with it, so a save that stopped left the decision
+/// there: the next save would pass it by, and the exam be refused for good
+/// ([`crate::audit::against_store`], which has just checked the decisions recorded before the last
+/// save, `saved`). Compensated as an undo is, and kept at once.
 fn take_back(s: &Session, st: &mut StoreWriter, saved: Option<i64>) -> Result<(), AppError> {
     let failed = crate::store::store_error;
     let booklets: BTreeMap<&str, &crate::model::Booklet> =
         (s.booklets.iter().map(|b| (b.booklet_id.as_str(), b))).collect();
     let why = store_reason("CLERICAL_CORRECTION", "");
-    let (mut n_answers, mut n_students) = (0, 0);
+    let n_answers = st.log_answers(s, &why)?;
+    let mut n_students = 0;
     // The latest of each, in event order.
-    let mut answers = BTreeMap::new();
-    for c in st.reader().all_corrections().map_err(failed)? {
-        answers.insert((c.booklet_id, c.position), c.new);
-    }
-    for ((booklet, q), now) in &answers {
-        let b = booklets.get(booklet.as_str());
-        if let Some(qs) = b.and_then(|b| b.questions.get(usize::from(*q)))
-            && *now != qs.current
-        {
-            st.correction(booklet, *q, now, &qs.current, &why, &[])?;
-            n_answers += 1;
-        }
-    }
     let mut students = BTreeMap::new();
     for (booklet, _, student) in st.reader().identity_log().map_err(failed)? {
         students.insert(booklet, student);
@@ -98,7 +87,7 @@ fn take_back(s: &Session, st: &mut StoreWriter, saved: Option<i64>) -> Result<()
 
 /// Re-infers the form of booklets whose form came from inference (SCO-005 `inferred`) under
 /// `key` (§10.3) and refreshes the proposal of their open form items.
-fn refresh_inferred_forms(session: &mut Session, key: &crate::model::EffectiveKey) {
+fn refresh_inferred_forms(session: &mut Session, key: &EffectiveKey) {
     let def = &session.definition;
     if def.forms.len() < 2 {
         return;
@@ -171,6 +160,12 @@ pub struct ExamProject {
 /// Booklets per snapshot chunk file (`booklets-NNNNN.json`): a review action rewrites the
 /// session header and one chunk, not the whole exam (CR-14).
 pub const BOOKLET_CHUNK: usize = 64;
+
+/// Why a key that tells the versions apart does not fit an exam graded with one key for all.
+const ONE_ITEM_SET: &str = "the new key gives the forms different answers or points, but the \
+                            exam was graded with one item set shared by every form; give a \
+                            change for every form in a key file (omr key replace), or grade the \
+                            exam again with this key (omr grade --key)";
 
 /// The chunk index (`booklets.json`): the SHA-384 of every chunk file, in order.
 pub const BOOKLET_INDEX_FILE: &str = "booklets.json";
@@ -508,6 +503,7 @@ impl ExamProject {
                 Some(String::from_utf8_lossy(&key).trim().to_string());
         }
         crate::audit::validate(&session)?;
+        crate::review::propose_decided(&mut session);
         Ok((session, bound))
     }
 
@@ -921,8 +917,8 @@ impl ExamProject {
                 .expect("checked by overrides_engine");
             let def = &self.session.definition;
             let codes = crate::review::reasons_for(it.kind, it.lane);
-            return Err(AppError::Review(format!(
-                "{} overrides the engine's proposal ({}): give a reason code (§13.4), e.g. {} \
+            return Err(AppError::Review(crate::export::mask_numbers(&format!(
+                "{} overrides the proposal ({}): give a reason code (§13.4), e.g. {} \
                  (CLI: --reason CODE [--note TEXT])",
                 d.text(&def.option_labels(), &def.forms),
                 it.suggestion
@@ -930,7 +926,7 @@ impl ExamProject {
                     .map(|s| s.text(&def.option_labels(), &def.forms))
                     .unwrap_or_default(),
                 codes.join(", ")
-            )));
+            ))));
         }
         let item = self
             .session
@@ -1053,6 +1049,7 @@ impl ExamProject {
                     identity_before: None,
                     form_before: None,
                     hold_before: None,
+                    key_change: None,
                     resolved_rows: Vec::new(),
                 });
                 let (state, ty) = match action {
@@ -1148,6 +1145,7 @@ impl ExamProject {
             identity_before: None,
             form_before: None,
             hold_before: None,
+            key_change: None,
             resolved_rows: Vec::new(),
         };
         let decision = match decision {
@@ -1168,24 +1166,21 @@ impl ExamProject {
                     Decision::Multi(v) if v.len() >= 2 && v.iter().all(|&o| o < def.options) => {
                         Response::Multi(v.clone())
                     }
-                    // "Multi" without options (the shell's key `M`): the proposal's marks, or
-                    // every option whose fill reaches the review band.
+                    // "Multi" without options (the shell's key `M`): the marks that were read, or
+                    // decided before, else every option whose fill reaches the review band.
                     Decision::Multi(v) if v.is_empty() => {
-                        let bi = item.booklet.unwrap_or(0);
-                        let q = usize::from(item.question.unwrap_or(0));
-                        let marked: Vec<u8> =
-                            match &self.session.booklets[bi].questions[q].recognized.response {
-                                Response::Multi(m) => m.clone(),
-                                _ => {
-                                    let lo = item.crop.as_ref().map_or(0.08, |c| c.band.0);
-                                    item.fills
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, f)| **f >= lo)
-                                        .map(|(o, _)| o as u8)
-                                        .collect()
-                                }
-                            };
+                        let marked = match &self.session.booklets[bi].questions[q].current {
+                            Response::Multi(m) => m.clone(),
+                            _ => {
+                                let lo = item.crop.as_ref().map_or(0.08, |c| c.band.0);
+                                item.fills
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, f)| **f >= lo)
+                                    .map(|(o, _)| o as u8)
+                                    .collect()
+                            }
+                        };
                         if marked.len() < 2 {
                             return Err(AppError::Review(
                                 "fewer than two marked options: choose the options of the multi"
@@ -1274,6 +1269,11 @@ impl ExamProject {
                     .ok_or_else(|| AppError::Internal("identity item without booklet".into()))?;
                 let b = &mut self.session.booklets[bi];
                 let student = match &decision {
+                    // With no roster to find it on, a number is taken by its digits.
+                    Decision::Student(s) if def.roster.is_none() => {
+                        let none = || AppError::Review(format!("{s:?} is not a student number"));
+                        Some(omr_identity::digits_only(s).ok_or_else(none)?)
+                    }
                     Decision::Student(s) => Some(omr_identity::normalize_id(s)),
                     Decision::Option(n) => Some(
                         b.identity
@@ -1290,11 +1290,7 @@ impl ExamProject {
                         )));
                     }
                 };
-                if let (Some(s), Some(roster)) = (&student, &def.roster)
-                    && !roster
-                        .iter()
-                        .any(|r| omr_identity::normalize_id(&r.id) == *s)
-                {
+                if let Some(s) = student.as_ref().filter(|s| !def.on_roster(s)) {
                     return Err(AppError::Review(format!(
                         "{s} is not on the roster; choose N (not on roster) instead"
                     )));
@@ -1443,7 +1439,8 @@ impl ExamProject {
                         } else {
                             "KEY_ERROR"
                         });
-                        self.change_key_entry(form, q, c, &r)?;
+                        self.change_key_entry(form, q, c.clone(), &r)?;
+                        change.key_change = Some((form, q, cur, c));
                     }
                     None => {
                         if let Some(st) = self.store.as_mut() {
@@ -1515,7 +1512,8 @@ impl ExamProject {
         Ok(())
     }
 
-    /// Compensates the latest not-undone review event; returns the item it re-opened.
+    /// Compensates the latest not-undone review event; returns its item, open again unless the key
+    /// has changed since and answers the question.
     pub fn undo(&mut self) -> Result<Option<u64>, AppError> {
         let sealed = self.session.review.sealed;
         let Some(pos) = self.session.review.history.iter().rposition(|r| !r.undone) else {
@@ -1524,8 +1522,7 @@ impl ExamProject {
         if pos < sealed {
             return Err(AppError::Review(
                 "the latest review event belongs to the grading run before a batch was \
-                 appended; its decision was carried over and can no longer be undone \
-                 (resolve the item again instead)"
+                 appended; its decision was carried over and can no longer be undone"
                     .into(),
             ));
         }
@@ -1589,6 +1586,22 @@ impl ExamProject {
                 b.form_source = *src;
                 self.scoring = Scoring::build(&self.session)?;
             }
+            // A key entry goes back, unless it was changed again since.
+            if let Some((form, q, before, after)) = &c.key_change
+                && (self.session.key.as_ref()).is_some_and(|k| k.forms[*form][*q] == *after)
+            {
+                let r = store_reason("CLERICAL_CORRECTION", "");
+                let n = self.session.key_sheets.decisions.len();
+                self.change_key_entry(*form, *q, before.clone(), &r)?;
+                // Neither entry is the instructor's own decision any more.
+                let decisions = &mut self.session.key_sheets.decisions;
+                for d in decisions.split_off(n) {
+                    let same = |o: &KeyRowDecision| (o.form, o.question) == (d.form, d.question);
+                    if let Some(i) = decisions.iter().rposition(same) {
+                        decisions.remove(i);
+                    }
+                }
+            }
             if let Some(st) = self.store.as_mut() {
                 st.reopen(&c.resolved_rows)?;
                 st.event(
@@ -1604,8 +1617,16 @@ impl ExamProject {
             it.deferrals = c.deferrals_before;
         }
         self.session.review.history[pos].undone = true;
+        crate::review::propose_decided(&mut self.session);
         self.after_release("review decision undone")?;
-        self.save()?;
+        // A question about the key is judged again: a key given since may have answered it.
+        let about_key = (self.session.review.item(rec.item)).is_some_and(|i| i.flag.is_some());
+        if about_key && self.session.flags.judged_run == self.current_run_id() {
+            self.session.flags.judged_run = None;
+            self.judge_flags()?;
+        } else {
+            self.save()?;
+        }
         Ok(Some(rec.item))
     }
 
@@ -1715,12 +1736,12 @@ impl ExamProject {
                 self.scoring = Scoring::build(&self.session)?;
             }
         }
-        // A key read from key sheets and corrected after its confirmation: the correction is
-        // the instructor's decision on that row, so a later re-confirmation (a rescan of the
-        // key sheet in an appended batch drops the confirmation) keeps it, shown as decided,
-        // instead of reverting silently to what the sheet shows.
+        // A key read from key sheets and corrected after its confirmation: the correction is the
+        // instructor's decision on that row, so a later confirmation (a rescan of the key sheet
+        // in an appended batch asks for one) keeps it, shown as decided, instead of reverting
+        // silently to what the sheet shows. An inferred key is inferred again without that entry.
         let ks = &mut self.session.key_sheets;
-        if ks.any() && !ks.superseded {
+        if key.inferred || (ks.any() && !ks.superseded) {
             let text = key.forms[form][q].text();
             let forms: Vec<usize> = if key.shared_items {
                 (0..key.forms.len()).collect()
@@ -1728,7 +1749,7 @@ impl ExamProject {
                 vec![form]
             };
             for f in forms {
-                ks.decisions.push(crate::model::KeyRowDecision {
+                ks.decisions.push(KeyRowDecision {
                     form: f,
                     question: q,
                     answer: text.clone(),
@@ -1781,8 +1802,9 @@ impl ExamProject {
     /// question. The SCO-003 `inferred_key` blocker clears (its item is resolved with the
     /// reason, default `KEY_ERROR`) and booklets whose form was inferred are re-inferred under
     /// the new key (their open form items get the new proposal). The forms keep their item
-    /// layout: a key that gives identical forms different answers on an exam graded with one
-    /// shared item set needs a regrade.
+    /// layout and their points: a key that gives identical forms different answers on an exam
+    /// graded with one shared item set, or a question other points than it was graded with, is
+    /// refused and needs a regrade.
     pub fn replace_key(
         &mut self,
         forms: Vec<crate::exam::FormKey>,
@@ -1828,17 +1850,13 @@ impl ExamProject {
         };
         let mut key = crate::pipeline::provided_key(&def, forms, version)?;
         if let Some(old) = self.session.key.as_ref().filter(|_| !unconfirmed) {
-            if old.shared_items && !key.shared_items {
-                return Err(AppError::Scoring(
-                    "the new key gives the forms different answers or points, but the exam was \
-                     graded with one item set shared by every form; grade the exam again with \
-                     this key (omr grade --key)"
-                        .into(),
-                ));
+            if old.shared_items && !key.shared_items && def.forms.len() > 1 {
+                return Err(AppError::Scoring(ONE_ITEM_SET.into()));
             }
             // Keep the item layout the exam was graded (and stored) with.
             key.shared_items = old.shared_items;
         }
+        self.fit_stored_items(&def, &mut key)?;
         // Graded without any key, booklets of a multi-form exam with no declared form were
         // neither inferred nor queued: only a regrade with the key can infer and queue them.
         let undeclared = self
@@ -1858,6 +1876,10 @@ impl ExamProject {
         let mut session = self.session.clone();
         session.definition = def;
         session.key = Some(key.clone());
+        // No undo of an earlier decision takes back an entry of the key file.
+        for c in (session.review.history.iter_mut()).flat_map(|r| &mut r.changes) {
+            c.key_change = None;
+        }
         // A key file replaces key sheets (§10.1): the hold lifts, the sheets stay listed.
         let hold_rows = if session.key_sheets.any() && !session.key_sheets.superseded {
             session.key_sheets.superseded = true;
@@ -1925,6 +1947,40 @@ impl ExamProject {
         Ok(())
     }
 
+    /// Fits a new key to the items the exam was graded with, which its store keeps for good
+    /// (§14.3): versions graded with items of their own keep them when their answers agree now,
+    /// and a key those items cannot take is refused, before anything changes.
+    fn fit_stored_items(
+        &self,
+        def: &ExamDefinition,
+        key: &mut EffectiveKey,
+    ) -> Result<(), AppError> {
+        let Some(st) = &self.store else {
+            return Ok(());
+        };
+        let stored = match st.reader().form_map(&def.exam_id) {
+            Ok(m) => m,
+            Err(omr_store::StoreError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(crate::store::store_error(e)),
+        };
+        // An item is called `Q1` when every version shares it, `A-Q1` when it is version A's own.
+        // The only version of an exam has the same items either way.
+        let shared = stored.items.first().is_some_and(|i| i.label == "Q1");
+        if shared && !key.shared_items && def.forms.len() > 1 {
+            return Err(AppError::Scoring(ONE_ITEM_SET.into()));
+        }
+        key.shared_items = shared;
+        if crate::score::form_map(def, key)? != stored {
+            return Err(AppError::Scoring(
+                "the new key gives questions other points than the exam was graded with, and the \
+                 points of a graded exam do not change; grade the exam again with this key (omr \
+                 grade --key)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The number after the exam's last published key version (1: none is published).
     fn next_key_version(&self) -> Result<u32, AppError> {
         self.store
@@ -1948,7 +2004,7 @@ impl ExamProject {
     pub fn confirm_key_sheets(
         &mut self,
         version: Option<usize>,
-        decisions: Vec<crate::model::KeyRowDecision>,
+        decisions: Vec<KeyRowDecision>,
         reason: Option<ReviewReason>,
     ) -> Result<crate::keysheet::KeyConfirmReport, AppError> {
         use crate::keysheet::{HOLD, key_cells, open_rows, refresh_pending};
@@ -2103,6 +2159,7 @@ impl ExamProject {
             if !key.inferred {
                 key.shared_items = key.can_share_items(&def);
             }
+            self.fit_stored_items(&def, &mut key)?;
             key.version = key.version.max(self.next_key_version()?);
         }
         session.key_sheets = ks;
@@ -2852,11 +2909,15 @@ impl ExamProject {
     /// for a key read from answer sheets after grading (the desktop's *Read key from answer
     /// sheet…*); `keysheet::read_key_sheets` only previews. Refused, as scans are, while the key
     /// read from key sheets waits for its confirmation, and once a key file replaced the exam's
-    /// key sheets ([`Self::replace_key`]: more of them would be stored and never used); nothing
-    /// is recorded then, and the exam stays as it was. A run that stops before it is saved
-    /// (cancelled, a full disk) leaves the declared key sheets as they were too; once it is, the
-    /// exam holds them, whatever fails after (a checkpoint that cannot be kept, and the error
-    /// says so: [`Self::add_scans`]).
+    /// key sheets ([`Self::replace_key`]: more of them would be stored and never used): nothing is
+    /// recorded then. Refused, too, when a page of theirs cannot be used as a key sheet (a
+    /// student's sheet named by mistake, a scan that cannot be read), when all their pages are
+    /// blank, or when they give the versions different answers in an exam graded with one key for
+    /// every version: the run stops before it is saved. Such a run, or one that is cancelled or
+    /// meets a full disk, leaves the exam and its declared key sheets as they were; the new scans
+    /// stay stored and the log keeps the batch it opened. Once the run is saved, the exam holds the
+    /// key sheets, whatever fails after (a checkpoint that cannot be kept, and the error says so:
+    /// [`Self::add_scans`]).
     pub fn add_key_sheets(
         &mut self,
         files: &[PathBuf],

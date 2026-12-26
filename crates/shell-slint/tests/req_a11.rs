@@ -13098,7 +13098,7 @@ fn req_a11_enter_in_the_note_commits_the_item() {
     assert_eq!(rv.get_resolved(), resolved + 1, "committed with no reason");
     assert_eq!(
         app.get_message(),
-        "This overrides the engine's suggestion: choose a reason first"
+        "This overrides the suggestion: choose a reason first"
     );
     type_text(ui, " on the left");
     assert_eq!(rv.get_note(), "Smudge on the left", "typed after Enter");

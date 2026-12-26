@@ -9,10 +9,13 @@
 //! while this computer cannot keep the exam's checkpoint is saved whole, and the exam opens again
 //! with it. Key sheets added while the key read from the exam's key sheets waits for its
 //! confirmation are refused before anything is recorded; key sheets whose run the exam's record
-//! holds as saved stay in the exam, whatever fails after.
+//! holds as saved stay in the exam, whatever fails after. The key sheets of two versions are told
+//! apart by the version printed on them, whatever number they have. Once a key file has replaced
+//! the key sheets, only a scan of one of them stays out of grading.
 
 mod common;
 
+use omr_app::keysheet::read_key_sheets;
 use omr_app::model::PageStatus;
 use omr_app::{
     AppError, ExamDefinition, ExamProject, FormKey, GradeOptions, IdSchemeChoice, KeySource,
@@ -27,12 +30,12 @@ const QUESTIONS: u16 = 12;
 const OPTIONS: u8 = 4;
 const SECRET: [u8; 32] = [0x6b; 32];
 
-fn spec() -> TemplateSpec {
+fn spec(questions: u16) -> TemplateSpec {
     let mut s = TemplateSpec::standard(
         ExamId(uuid::Uuid::from_u128(
             0x0190_4b45_5953_7ee0_8f00_0000_0000_0c07,
         )),
-        QUESTIONS,
+        questions,
         OPTIONS,
         CancelMode::EraseOnly,
     );
@@ -69,7 +72,12 @@ fn student_id(k: u16) -> String {
 
 /// One rendered sheet (serial `serial`, number `id`, `marks`) written to `dir/name`.
 fn sheet(dir: &Path, name: &str, serial: u32, id: &str, marks: &[u8], seed: u64) -> PathBuf {
-    let t = Template::build(spec()).unwrap();
+    pages(dir, name, serial, id, marks, seed).remove(0)
+}
+
+/// Every page of such a sheet, the first written to `dir/name`.
+fn pages(dir: &Path, name: &str, serial: u32, id: &str, marks: &[u8], seed: u64) -> Vec<PathBuf> {
+    let t = Template::build(spec(marks.len() as u16)).unwrap();
     let secret = ExamKey::from_bytes(SECRET);
     let sim = omr_sim::Simulator::new(&t, &secret, 200);
     let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(seed);
@@ -83,21 +91,30 @@ fn sheet(dir: &Path, name: &str, serial: u32, id: &str, marks: &[u8], seed: u64)
         &omr_sim::MarkRates::clean(),
         &mut rng,
     );
-    let page = sim
+    let rendered = sim
         .simulate(&script, omr_sim::Profile::Standard, &mut rng)
-        .unwrap()
-        .remove(0);
+        .unwrap();
     std::fs::create_dir_all(dir).unwrap();
-    let f = dir.join(name);
-    page.image.save(&f).unwrap();
-    f
+    let save = |(i, page): (usize, omr_sim::SimPage)| {
+        let f = dir.join(match i {
+            0 => name.to_string(),
+            _ => format!("{}-{name}", i + 1),
+        });
+        page.image.save(&f).unwrap();
+        f
+    };
+    rendered.into_iter().enumerate().map(save).collect()
 }
 
 fn definition(key: KeySource) -> ExamDefinition {
+    definition_of(QUESTIONS, key)
+}
+
+fn definition_of(questions: u16, key: KeySource) -> ExamDefinition {
     let mut d = ExamDefinition::new(
         "Own-form quiz",
-        TemplateChoice::Generated(Box::new(spec())),
-        QUESTIONS,
+        TemplateChoice::Generated(Box::new(spec(questions))),
+        questions,
         OPTIONS,
         vec!["A".into()],
         CancelMode::EraseOnly,
@@ -152,6 +169,12 @@ fn raw_scores(p: &ExamProject) -> Vec<(String, String)> {
         .collect();
     v.sort();
     v
+}
+
+/// The pages that are of a key sheet, not of a student's.
+fn key_pages(p: &ExamProject) -> usize {
+    let pages = p.session.pages.iter();
+    pages.filter(|p| p.status == PageStatus::KeySheet).count()
 }
 
 struct Stack {
@@ -226,6 +249,69 @@ fn own_form_key_sheet_named_holds_then_scores_like_the_key_file() {
     assert!(!r.held);
     assert_eq!(raw_scores(&p), want, "the key sheet scores as the key file");
     p.close().unwrap();
+}
+
+/// Older builds printed the sheets of two versions with the same numbers, so both key sheets can be
+/// sheet 1. The pages of each are read together, from one file or from a file a page. When a page
+/// was scanned twice, only an answer that differs waits for a decision. Regression: the second
+/// version's pages went to the first's key sheet.
+#[test]
+fn key_sheets_of_two_versions_with_one_number_are_read_apart() {
+    let mut spec = spec(QUESTIONS);
+    (spec.questions, spec.forms) = (150, 2);
+    let t = Template::build(spec.clone()).unwrap();
+    let key = |v: u16| (0..150).map(move |q| ((q * 3 + v) % u16::from(OPTIONS)) as u8);
+    let scan = |v: u16, fifth: u8, seed: u64| {
+        let mut rng = <rand_chacha::ChaCha8Rng as rand::SeedableRng>::seed_from_u64(seed);
+        let mut marks: Vec<_> = key(v).map(Response::Single).collect();
+        marks[4] = Response::Single(fifth);
+        let clean = omr_sim::MarkRates::clean();
+        let id = Some("000000000".into());
+        let script =
+            omr_sim::SheetScript::from_responses(&t, v + 1, 1, id, &marks, &clean, &mut rng);
+        let pages = omr_sim::Simulator::new(&t, &ExamKey::from_bytes(SECRET), 200)
+            .simulate(&script, omr_sim::Profile::Standard, &mut rng)
+            .unwrap();
+        let gray = |p: &omr_sim::SimPage| {
+            let (w, h) = (p.image.width() as usize, p.image.height() as usize);
+            omr_imaging::GrayImage::from_raw(w, h, p.image.as_raw().clone()).unwrap()
+        };
+        pages.iter().map(gray).collect::<Vec<_>>()
+    };
+    let (a, b, again) = (scan(0, 0, 1), scan(1, 1, 2), scan(0, 2, 3));
+    let pages = [&a[0], &a[1], &b[0], &b[1], &again[0]];
+    let mut def = ExamDefinition::new(
+        "Two versions",
+        TemplateChoice::Generated(Box::new(spec)),
+        150,
+        OPTIONS,
+        vec!["A".into(), "B".into()],
+        CancelMode::EraseOnly,
+    );
+    def.page_code_key_hex = Some(hex::encode(SECRET));
+    let tmp = tempfile::tempdir().unwrap();
+    let images = pages.map(|p| common::PdfImage::jpeg(p, 200.0));
+    let one = common::write(tmp.path(), "keys.pdf", &common::pdf(&images));
+    let each = pages.iter().enumerate().map(|(i, p)| {
+        let name = format!("{i}.png");
+        common::write(&tmp.path().join("each"), &name, &common::png(p))
+    });
+    for files in [vec![one], each.collect()] {
+        let read = read_key_sheets(&def, &files, 2).unwrap();
+        let sum = read.key_sheet_summary(false).unwrap();
+        assert_eq!((sum.versions.len(), sum.unusable.len()), (2, 0));
+        for (v, version) in sum.versions.iter().enumerate() {
+            let answers: Vec<_> = version.rows.iter().map(|r| r.answer.clone()).collect();
+            let mut want: Vec<_> = key(v as u16)
+                .map(|o| char::from(b'A' + o).to_string())
+                .collect();
+            let open = usize::from(v == 0);
+            if open == 1 {
+                want[4].clear();
+            }
+            assert_eq!((version.open, answers), (open, want), "{files:?}");
+        }
+    }
 }
 
 #[test]
@@ -531,6 +617,108 @@ fn a_key_file_replaces_the_key_sheets_that_wait_in_an_exam_with_a_published_key(
     );
     assert_eq!(p.store().unwrap().head(), head, "nothing recorded");
     p.close().unwrap();
+}
+
+/// Once a key file has replaced the key sheets, a sheet that comes later with only 0 as its number
+/// is a student's, also when it reads just as the key sheet does: another number is printed on it.
+/// The key sheet scanned again stays out, also with a mark corrected, whether it was named or in
+/// the stack. Photocopies all have one number printed, and number 0 is none: there only a sheet
+/// that reads as the key sheet does stays out.
+#[test]
+fn after_a_key_file_only_the_key_sheet_itself_stays_out() {
+    let mut def = definition(KeySource::None);
+    def.id_scheme = IdSchemeChoice::Pnu;
+    let KeySource::Provided { forms } = key_file() else {
+        unreachable!("a key file")
+    };
+    let mut corrected = key();
+    corrected[4] = (corrected[4] + 1) % OPTIONS;
+    let (nobody, somebody) = ("000000000", student_id(9));
+    let late = [
+        (99, nobody, corrected, 2),
+        (99, nobody, key(), 3),
+        (98, nobody, key(), 3),
+        (99, &somebody, answers(1), 3),
+        (99, nobody, answers(2), 3),
+    ];
+    for named in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = stack(tmp.path());
+        let mut keys = vec![s.key_sheet];
+        if !named {
+            s.students.append(&mut keys);
+        }
+        let o = options(&tmp.path().join("exam"));
+        let mut p =
+            ExamProject::grade_with_key_sheets(&def, &s.students, &keys, &o, &|_| {}).unwrap();
+        assert_eq!(key_pages(&p), 1);
+        p.replace_key(forms.clone(), None, None).unwrap();
+        for (n, (serial, id, marks, of_key)) in (1..).zip(&late) {
+            let dir = tmp.path().join(n.to_string());
+            let scan = sheet(&dir, "late.png", *serial, id, marks, 8);
+            p.add_scans(&[scan], &o, &|_| {}).unwrap();
+            assert_eq!(key_pages(&p), *of_key, "named: {named}, later scan {n}");
+        }
+        p.close().unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut students = stack(tmp.path()).students;
+    students.push(sheet(tmp.path(), "key.png", 0, nobody, &key(), 7));
+    let o = options(&tmp.path().join("exam"));
+    let mut p = ExamProject::grade(&def, &students, &o, &|_| {}).unwrap();
+    p.replace_key(forms, None, None).unwrap();
+    for (name, marks, of_key) in [("late.png", answers(2), 1), ("again.png", key(), 2)] {
+        let scan = sheet(tmp.path(), name, 0, nobody, &marks, 8);
+        p.add_scans(&[scan], &o, &|_| {}).unwrap();
+        assert_eq!(key_pages(&p), of_key, "number 0, {name}");
+    }
+}
+
+/// A key sheet's second page has no student number on it. The number printed on the sheet tells
+/// whose page it is, so the whole key is read. Regression: it was graded as a student's, and its
+/// half of the key was left to type. Photocopies all have one number printed, which tells nothing.
+#[test]
+fn every_page_of_a_key_sheet_in_the_stack_is_read_as_the_key() {
+    let key: Vec<u8> = (0..150u16)
+        .map(|q| ((q * 3 + 1) % u16::from(OPTIONS)) as u8)
+        .collect();
+    let mut marks = key.clone();
+    marks[..9].fill(0);
+    for (photocopied, pages_read, to_type) in [(false, 2, 0), (true, 1, 75)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let scan = |name: &str, serial: u32, id: &str, marks: &[u8], seed: u64| {
+            let serial = if photocopied { 99 } else { serial };
+            pages(&tmp.path().join("scans"), name, serial, id, marks, seed)
+        };
+        let mut stack = scan("key.png", 99, "000000000", &key, 7);
+        assert_eq!(stack.len(), 2);
+        for k in 0..2 {
+            let name = format!("s{k}.png");
+            stack.extend(scan(&name, 10 + k, &student_id(k as u16), &marks, 40));
+        }
+        let mut def = definition_of(150, KeySource::None);
+        def.id_scheme = IdSchemeChoice::Pnu;
+        let out = tmp.path().join("exam");
+        let mut p = ExamProject::grade(&def, &stack, &options(&out), &|_| {}).unwrap();
+        assert_eq!(key_pages(&p), pages_read);
+        let summary = p.key_sheet_summary(false).unwrap();
+        assert_eq!(summary.versions[0].open, to_type);
+        if photocopied {
+            continue;
+        }
+        assert_eq!(p.session.booklets.len(), 2);
+        // Scanned again once a key file has replaced it, both its pages stay out.
+        let answers = key.iter().map(|&o| char::from(b'A' + o).to_string());
+        let form = FormKey {
+            form: "A".into(),
+            answers: answers.collect(),
+        };
+        p.replace_key(vec![form], None, None).unwrap();
+        let again = scan("again.png", 99, "000000000", &key, 8);
+        p.add_scans(&again, &options(&out), &|_| {}).unwrap();
+        assert_eq!((key_pages(&p), p.session.booklets.len()), (4, 2));
+        p.close().unwrap();
+    }
 }
 
 /// A key sheet that cannot be read, saved under a student's number (an invented one), is named

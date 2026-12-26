@@ -95,6 +95,12 @@ expectation tied to the real exams out of the repository.
   difference for review, where it holds release and its decision becomes a field label (Q-08:
   its head-to-head figures stay inside the university). Remark's binary formats are never read.
 - CSV/XLSX/HTML exports (§16.3, §17), listed in a manifest signed with the device key; the release step (§13.4: `ResultsReleased`, superseded by any later change) gates the Blackboard grade-center upload.
+- Scans, key sheets or a roster added to a graded exam: it is graded again whole, and every
+  review decision carries over (§8.1, §13.4). Wider than the spec's SYS-032: a student given by
+  hand who turns up on another sheet is asked about on both sheets (SYS-032 on the first, IDN-005
+  on the other). An exam an earlier build left counting one student on two sheets, with a sheet
+  that lost its student, or scoring a sheet without a version under a key that was alike for all of
+  them, is not released; one released already stays so until it is released again.
 - The end-to-end pipeline in `omr-app` with rayon parallelism.
 - The New-exam proposal (G-3): a survey of the scans before the exam is defined (one
   recognition pass in memory under a definition that reads every printed row, version and key

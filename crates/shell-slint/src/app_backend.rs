@@ -803,9 +803,10 @@ fn card_issue(i: &omr_app::propose::Issue) -> b::CardIssue {
     }
 }
 
-/// "batch-2 · 4 files · 4 new pages · 60 → 64 booklets · 3 decisions kept". A decision the run
-/// disagrees with (an answer or a student decided by hand that the new run reads otherwise) is
-/// kept and listed for review, and said so.
+/// "batch-2 · 4 files · 4 new pages · 60 → 64 booklets · 3 decisions kept". A decision to
+/// confirm again (the new run reads the answer or the student otherwise, the student given by
+/// hand has another sheet too, or the roster has changed) is kept and listed for review, and
+/// said so.
 fn append_summary(r: &omr_app::append::AppendReport) -> String {
     let mut parts = vec![
         r.batch.clone(),
@@ -830,13 +831,8 @@ fn append_summary(r: &omr_app::append::AppendReport) -> String {
     }
     if r.conflicts > 0 {
         parts.push(format!(
-            "{} of yours {} with this run: kept, and listed for review",
-            plural(r.conflicts, "decision"),
-            if r.conflicts == 1 {
-                "disagrees"
-            } else {
-                "disagree"
-            }
+            "{} of yours to confirm again: kept, and listed for review",
+            plural(r.conflicts, "decision")
         ));
     }
     parts.join(" · ")
@@ -862,13 +858,8 @@ fn roster_summary(r: &omr_app::append::RosterReport) -> String {
     }
     if r.conflicts > 0 {
         parts.push(format!(
-            "{} of yours {} with this run: kept, and listed for review",
-            plural(r.conflicts, "decision"),
-            if r.conflicts == 1 {
-                "disagrees"
-            } else {
-                "disagree"
-            }
+            "{} of yours to confirm again: kept, and listed for review",
+            plural(r.conflicts, "decision")
         ));
     }
     parts.join(" · ")
@@ -1114,12 +1105,25 @@ struct Opened {
 /// until the instructor confirms it.
 struct Preview {
     p: ExamProject,
+    /// How many of the first decisions of `p` are the exam's own ([`Preview::keep_up`]).
+    changes: usize,
     /// The files as given, for the summary and the audit note.
     files: Vec<String>,
     /// Their paths: at the confirmation they are added to the exam as named key sheets
     /// (`ExamProject::add_key_sheets`), so the originals are stored and the key version names
     /// them (C7).
     paths: Vec<PathBuf>,
+}
+
+impl Preview {
+    /// The changes made to the exam's key stand once these key sheets are its own, so the rows
+    /// show them.
+    fn keep_up(&mut self, exam: &omr_app::model::Session) {
+        let now = omr_app::keysheet::changes(exam);
+        let decisions = &mut self.p.session.key_sheets.decisions;
+        let had = std::mem::replace(&mut self.changes, now.len());
+        decisions.splice(..had, now);
+    }
 }
 
 /// Where a confirmation of key sheets leaves them ([`Backend::confirm_key_sheets`]).
@@ -1160,11 +1164,14 @@ impl Opened {
     }
 
     /// Drops every cached view-model (after a command changed the project).
-    fn changed(&self) {
+    fn changed(&mut self) {
         self.items.borrow_mut().clear();
         *self.results.borrow_mut() = None;
         *self.outcomes.borrow_mut() = None;
         *self.keysheets.borrow_mut() = None;
+        if let Some(pv) = &mut self.preview {
+            pv.keep_up(&self.p.session);
+        }
     }
 
     fn writable(&self) -> Result<(), BackendError> {
@@ -3747,6 +3754,9 @@ fn title_of(code: &str) -> String {
     crate::words::title(code)
 }
 
+/// The core's sub-reason of a decision asked about again (SYS-032).
+const DISAGREES: &str = "rerun_disagrees_with_override";
+
 /// A queue row's detail in words: its sub-reason, an identifier ("weak_mark"), as words; a row
 /// without one ends with its code's catalogue title (`catalogue`), said as [`title_of`] says it.
 /// A mark's row starts with its version, which the core calls its form ("Form B · weak_mark").
@@ -3765,7 +3775,7 @@ fn row_detail(detail: &str, code: &str, catalogue: &str) -> String {
         Some(before) if !catalogue.is_empty() => format!("{before}{}", title_of(code)),
         _ => detail.clone(),
     };
-    named.replace('_', " ")
+    named.replace(DISAGREES, "decided before").replace('_', " ")
 }
 
 /// What the core found of an unresolved identity (`sub`, its sub-reason, and `detail`, its
@@ -3857,8 +3867,8 @@ fn to_app(d: b::Decision, k: ItemKind, forms: &[String]) -> Result<AppDecision, 
         }
         (b::Decision::Option(o), _) => AppDecision::Option(o),
         (b::Decision::Blank, _) => AppDecision::Blank,
-        // `M` without options: the core takes the marked options (its proposal, or every
-        // bubble in the review band)
+        // `M` without options: the core takes the marks that were read, or decided before, else
+        // every bubble in the review band
         (b::Decision::Multi, _) => AppDecision::Multi(Vec::new()),
         (b::Decision::Unreadable, _) => AppDecision::Unreadable,
         // a candidate is the n-th of the item's listed candidates, as the core lists them
@@ -4206,6 +4216,18 @@ impl Opened {
         })
     }
 
+    /// Whether the exam has a confirmed key for version `v`: the exam's key as a whole, or, while
+    /// the rest is still a guess, the version's own key sheets.
+    fn has_confirmed_key(&self, v: &str) -> bool {
+        let s = &self.p.session;
+        let form = s.definition.forms.iter().position(|f| f == v).unwrap_or(0);
+        s.key.as_ref().is_some_and(|k| {
+            let cells = k.forms.get(if k.shared_items { 0 } else { form });
+            (!k.inferred || s.key_sheets.is_confirmed(form))
+                && cells.is_some_and(|c| c.iter().any(|e| !e.text().is_empty()))
+        })
+    }
+
     fn make_key_summary(&self) -> Option<b::KeySheetSummary> {
         let (p, preview) = match &self.preview {
             Some(pv) => (&pv.p, Some(pv)),
@@ -4305,7 +4327,14 @@ impl Opened {
             other_versions: sum
                 .other_versions
                 .iter()
-                .map(|(v, from)| (v.clone(), window_words(from)))
+                .map(|(v, from)| {
+                    let key = match preview {
+                        None => window_words(from),
+                        Some(_) if self.has_confirmed_key(v) => "its key stays as it is".into(),
+                        _ => "the exam has no confirmed key for it: read its key sheet too".into(),
+                    };
+                    (v.clone(), key)
+                })
                 .collect(),
             consequence,
             notes: {
@@ -4959,6 +4988,13 @@ impl Opened {
         fills.sort_by(|a, b| b.total_cmp(a));
         let top = fills.first().copied().unwrap_or(0.0);
         let second = fills.get(1).copied().unwrap_or(0.0);
+        // a decision asked about again is proposed as the reviewer made it
+        let again = s.asked_again(it);
+        let source = if again {
+            b::SuggestionSource::Reviewer(v.reads.clone())
+        } else {
+            b::SuggestionSource::Engine
+        };
         let suggestion = v.suggestion.as_ref().and_then(|d| {
             let decision = of_app(d, it.kind, &cands, &def.forms);
             match (it.kind, decision) {
@@ -4975,29 +5011,36 @@ impl Opened {
                     // the nearest roster student of a number that is not on the roster comes
                     // with a posterior near 0: listed as a candidate, never offered as the
                     // one-key default (a wrong student is a personal-data breach, §9)
-                    if p(usize::from(n)).unwrap_or(0.0) < MIN_IDENTITY_SUGGESTION {
+                    if !again && p(usize::from(n)).unwrap_or(0.0) < MIN_IDENTITY_SUGGESTION {
                         return None;
                     }
                     Some(b::Suggestion {
                         decision,
-                        source: b::SuggestionSource::Engine,
+                        source: source.clone(),
                         fill: p(usize::from(n)).unwrap_or(0.0),
                         margin: p(usize::from(n)).unwrap_or(0.0)
                             - p(usize::from(n) + 1).unwrap_or(0.0),
                     })
                 }
                 (ItemKind::Form, _) => {
-                    let inf = it.booklet.and_then(|bk| s.booklets[bk].inference.as_ref());
+                    // how much better the answers fit this version than any other
+                    let margin = || {
+                        let AppDecision::Form(f) = d else { return None };
+                        let mut fits = s.booklets[it.booklet?].inference.clone()?.ll_milli;
+                        let own = fits.remove(usize::from(*f));
+                        Some((own - fits.iter().max()?) as f32 / 1000.0)
+                    };
+                    let rule = || b::SuggestionSource::Rule("from the answers".into());
                     Some(b::Suggestion {
                         decision,
-                        source: b::SuggestionSource::Rule("from the answers".into()),
+                        source: if again { source.clone() } else { rule() },
                         fill: 0.0,
-                        margin: inf.map_or(0.0, |i| i.margin_milli as f32 / 1000.0),
+                        margin: margin().unwrap_or(0.0),
                     })
                 }
                 _ => Some(b::Suggestion {
                     decision,
-                    source: b::SuggestionSource::Engine,
+                    source: source.clone(),
                     fill: top,
                     margin: (top - second).max(0.0),
                 }),
@@ -5117,16 +5160,20 @@ impl Opened {
                 },
                 v.suggestion
                     .as_ref()
-                    .map_or("No suggestion.".to_string(), |d| format!(
-                        "Suggestion {}, inferred from the answers.",
-                        match d {
+                    .map_or("No suggestion.".to_string(), |d| {
+                        let version = match d {
                             AppDecision::Form(f) => format!(
                                 "version {}",
                                 def.forms.get(usize::from(*f)).map_or("", String::as_str)
                             ),
                             _ => d.text(&def.option_labels(), &def.forms),
+                        };
+                        if again {
+                            format!("A reviewer decided {version}.")
+                        } else {
+                            format!("Suggestion {version}, inferred from the answers.")
                         }
-                    ))
+                    })
             ),
             _ => window_words(&v.summary),
         };
@@ -5134,7 +5181,7 @@ impl Opened {
             id: ItemId(v.id),
             code: v.code.clone(),
             code_title: title_of(&v.code),
-            sub_reason: v.sub_reason.clone(),
+            sub_reason: v.sub_reason.replace(DISAGREES, "decided_before"),
             severity: sev(v.severity),
             kind: kind(v.kind),
             question: v.question,
@@ -7610,9 +7657,17 @@ impl Backend for AppBackend {
                         .map_or_else(|| i.display().to_string(), |n| n.to_string_lossy().into())
                 })
                 .collect();
-            let Some(sum) = p.key_sheet_summary(false) else {
+            let mut pv = Preview {
+                p,
+                changes: 0,
+                files: files.clone(),
+                paths: inputs.to_vec(),
+            };
+            pv.keep_up(&o.p.session);
+            let Some(sum) = pv.p.key_sheet_summary(false) else {
                 // why, as the core refused each file's page
-                let refused = p.session.pages.iter().filter_map(|g| g.refusal.as_ref());
+                let pages = &pv.p.session.pages;
+                let refused = pages.iter().filter_map(|g| g.refusal.as_ref());
                 let why = key_sheets_unread(refused).unwrap_or_else(|| {
                     "check that the files are scans or photos of this exam's answer sheet".into()
                 });
@@ -7650,11 +7705,7 @@ impl Backend for AppBackend {
                     }
                 )
             };
-            o.preview = Some(Preview {
-                p,
-                files,
-                paths: inputs.to_vec(),
-            });
+            o.preview = Some(pv);
             Ok(said(msg))
         })
     }
@@ -7682,6 +7733,27 @@ impl Backend for AppBackend {
                         .into(),
                 )
             })?;
+            // the exam would refuse them all, but only once every page was read again
+            if let (true, Some(k)) = (summary.preview, summary.unusable.first()) {
+                return Err(BackendError::Invalid(format!(
+                    "{} cannot be used as a key sheet (its row says why), so the exam keeps its \
+                     key: read the key sheets again without it, or with a new scan of it",
+                    k.label
+                )));
+            }
+            let key = o.p.session.key.as_ref();
+            let others = &summary.other_versions;
+            let open = others.iter().find(|(v, _)| !o.has_confirmed_key(v));
+            if let (true, Some((v, _))) = (summary.preview, open)
+                && !key.is_some_and(|k| !k.inferred)
+            {
+                return Err(BackendError::Invalid(format!(
+                    "Version {v} has no key sheet among these files and the exam has no confirmed \
+                     key for it (its key is {}): read version {v}'s key sheet too, or replace the \
+                     whole key from a key file",
+                    key.map_or("missing", |_| "INFERRED")
+                )));
+            }
             let forms = o.p.session.definition.forms.clone();
             let targets: Vec<&b::KeySheetVersion> = summary
                 .versions
@@ -7773,27 +7845,7 @@ impl Backend for AppBackend {
             // named key sheets (their originals stored with the scans, the exam graded again
             // with them) and the exam's own confirmation publishes the key version that names
             // them and the instructor (§10.1, C7), with the decisions taken in the preview
-            let def = o.p.session.definition.clone();
-            let covered: Vec<usize> = pv.p.session.key_sheets.forms();
-            for (fi, f) in def.forms.iter().enumerate() {
-                if covered.contains(&fi) {
-                    continue;
-                }
-                if !o.p.session.key.as_ref().is_some_and(|k| !k.inferred) {
-                    return Err(BackendError::Invalid(format!(
-                        "Version {f} has no key sheet among these files and the exam has no \
-                         confirmed key for it (its key is {}): read version {f}'s key sheet \
-                         too, or replace the whole key from a key file",
-                        if o.p.session.key.is_some() {
-                            "INFERRED"
-                        } else {
-                            "missing"
-                        }
-                    )));
-                }
-            }
-            let decided: Vec<omr_app::model::KeyRowDecision> =
-                pv.p.session.key_sheets.decisions.clone();
+            let decided = pv.p.session.key_sheets.decisions[pv.changes..].to_vec();
             let paths = pv.paths.clone();
             let names = pv.files.join(", ");
             if background {
@@ -8384,7 +8436,7 @@ mod tests {
         assert_eq!(
             text,
             "8 students on the roster · 7 booklets matched · 1 not on the roster · 1 absent · \
-             1 decision of yours disagrees with this run: kept, and listed for review"
+             1 decision of yours to confirm again: kept, and listed for review"
         );
         let r = omr_app::append::RosterReport {
             carried_over: 3,
@@ -8394,8 +8446,8 @@ mod tests {
         let text = roster_summary(&r);
         assert!(
             text.ends_with(
-                "3 decisions kept · 2 decisions of yours disagree with this run: kept, and \
-                 listed for review"
+                "3 decisions kept · 2 decisions of yours to confirm again: kept, and listed \
+                 for review"
             ),
             "{text}"
         );
@@ -8418,9 +8470,7 @@ mod tests {
         };
         let text = append_summary(&r);
         assert!(
-            text.contains(
-                "2 decisions of yours disagree with this run: kept, and listed for review"
-            ),
+            text.contains("2 decisions of yours to confirm again: kept, and listed for review"),
             "{text}"
         );
         assert!(
@@ -8433,7 +8483,7 @@ mod tests {
             ..r
         });
         assert!(
-            text.contains("1 decision of yours disagrees with this run"),
+            text.contains("1 decision of yours to confirm again"),
             "{text}"
         );
         // "0 decisions kept" beside a decision kept for review would contradict it

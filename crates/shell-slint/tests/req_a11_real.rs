@@ -1102,6 +1102,128 @@ fn req_a11_real_backend_adds_scans_from_the_scan_screen() {
     }
 }
 
+/// An answer decided on a light mark, and a darker scan of the same sheet added later that reads
+/// otherwise: the review screen proposes the decision, says what the new run reads beside it, and
+/// accepting it keeps the answer without another reason.
+#[test]
+fn req_a11_real_backend_a_decision_asked_again_is_shown_with_the_new_reading() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 5,
+        folder: "asked-again-quiz",
+        ..MIDTERM
+    };
+    let day1 = synth::write_scans(&spec, &dir.path().join("day1"));
+    let project = dir.path().join("asked-again-quiz/project.omrproj");
+    grade(&synth::definition(&spec), &day1, &project);
+    // sheet 3 has a light fill and no version; the darker scan of it comes on day two
+    let truth = synth::sheet_truth(&spec, 3);
+    let q = truth.light.iter().position(|l| *l).expect("a light fill");
+    let marked = truth.answers[q].expect("its option");
+    let day2 = dir.path().join("day2");
+    std::fs::create_dir_all(&day2).expect("folder");
+    synth::write_darker_scan(&spec, 3, &day2.join("scan-again.jpg"));
+
+    let (spawn, held) = held_spawner();
+    let mut app = AppBackend::project(&project, "principal:a11").expect("open");
+    app.set_spawner(spawn);
+    let h = harness(app);
+    let ui = &h.ui;
+    h.shell.navigate(Page::Review);
+    let of_sheet = |h: &Harness| {
+        let queue = h.app.borrow().review_queue(&h.exam, Lane::Marks);
+        queue
+            .groups
+            .iter()
+            .flat_map(|g| g.items.iter().map(move |i| (g, i)))
+            .find(|(_, i)| {
+                let (bk, item_q) = h.subject(i.id);
+                item_q == q
+                    && h.app
+                        .borrow()
+                        .with_project(&h.exam, |p| {
+                            p.session.booklets[bk].identity.student.as_deref()
+                                == Some(truth.roster_id.as_str())
+                        })
+                        .expect("project")
+            })
+            .map(|(g, i)| (g.title.clone(), i.clone()))
+            .expect("the question of the light fill")
+    };
+    // the reviewer decides against the light mark
+    let (_, first) = of_sheet(&h);
+    h.shell.select_item(Some(first.id));
+    let kept = letter((marked + 1) % synth::OPTIONS);
+    let reason = h.choose_and_accept(
+        &kept,
+        &kept,
+        Decision::Option((marked + 1) % synth::OPTIONS),
+    );
+    assert!(reason.is_some(), "an override gives a reason");
+    // and gives the sheet the version its answers do not fit
+    let of_version = |h: &Harness| {
+        let queue = h.app.borrow().review_queue(&h.exam, Lane::Scoring);
+        let version = queue.groups.iter().find(|g| g.code == "SCO-005");
+        version.expect("the question of the version").items[0].id
+    };
+    let version = of_version(&h);
+    h.shell.select_item(Some(version));
+    let other = 1 - truth.form as u8;
+    let given = letter(other);
+    let reason = h.choose_and_accept(&given, &given, Decision::Option(other));
+    assert!(reason.is_some(), "an override gives a reason");
+    // answered, its record says what Mizan proposed
+    let summary = h.item(version).summary;
+    let fits = format!("Suggestion version {}, inferred", letter(1 - other));
+    assert!(summary.contains(&fits), "{summary}");
+
+    h.app
+        .borrow_mut()
+        .add_scans(&h.exam, &[day2])
+        .expect("day two");
+    run_held(&h, &held);
+    h.shell.navigate(Page::Review);
+    let (group, again) = of_sheet(&h);
+    assert_eq!(group, "A decision to confirm again");
+    assert!(again.detail.ends_with(" · decided before"), "{again:?}");
+    h.shell.select_item(Some(again.id));
+    settle();
+    let rv = ui.global::<ReviewVM>();
+    let read = letter(marked);
+    assert_eq!(rv.get_suggestion_word(), kept.as_str());
+    assert_eq!(rv.get_suggestion_source(), "Decided before");
+    assert_eq!(rv.get_suggestion_detail(), format!("This run reads {read}"));
+    assert_eq!(rv.get_suggestion_tag(), "SYS-032 · decided before");
+    let summary = rv.get_summary();
+    assert!(
+        summary.ends_with(&format!(
+            "A reviewer decided {kept}; this run reads {read}."
+        )),
+        "{summary}"
+    );
+    one(ui, &format!("Accept {kept}")).invoke_accessible_default_action();
+    let (bk, _) = h.subject(again.id);
+    let (answer, status, _) = h.booklet(bk, q);
+    assert_eq!(
+        (answer, status),
+        (
+            Response::Single((marked + 1) % synth::OPTIONS),
+            ResponseStatus::Changed
+        )
+    );
+
+    let version = of_version(&h);
+    h.shell.select_item(Some(version));
+    settle();
+    assert_eq!(rv.get_suggestion_word(), given.as_str());
+    assert_eq!(rv.get_suggestion_source(), "Decided before");
+    let detail = rv.get_suggestion_detail();
+    assert!(detail.starts_with("Likelihood margin -"), "{detail}");
+    let summary = rv.get_summary();
+    let kept = format!("A reviewer decided version {given}.");
+    assert!(summary.ends_with(&kept), "{summary}");
+}
+
 /// The Batch reconciliation line `label` as the Scan screen shows it.
 fn recon_line(ui: &AppWindow, label: &str) -> String {
     let recon = ui.global::<ScanVM>().get_recon();
@@ -1926,7 +2048,7 @@ fn req_a11_real_backend_an_override_reason_is_chosen_from_the_keyboard() {
 
 #[test]
 fn req_a11_real_backend_the_reason_warning_goes_once_a_reason_is_chosen() {
-    // "This overrides the engine's suggestion: choose a reason first" stayed on the status line
+    // "This overrides the suggestion: choose a reason first" stayed on the status line
     // once the reason was chosen, beside an Accept that no longer waited for one.
     use slint::platform::Key;
     use support::a11::special;
@@ -1955,7 +2077,7 @@ fn req_a11_real_backend_the_reason_warning_goes_once_a_reason_is_chosen() {
     special(ui, Key::Return);
     assert_eq!(
         app.get_message(),
-        "This overrides the engine's suggestion: choose a reason first"
+        "This overrides the suggestion: choose a reason first"
     );
     let it = h.item(id);
     let code = it.reasons.first().expect("reason codes");
@@ -3298,13 +3420,48 @@ fn req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup() {
     assert!(ui.global::<App>().get_message().contains("unchanged"));
     assert!(inferred(&h));
 
-    // the instructor's two key sheets
-    one(ui, "Read key from answer sheet…").invoke_accessible_default_action();
+    // the same sheet beside the instructor's two key sheets: nothing is confirmed. Regression:
+    // both versions said Confirmed, and the exam kept its key
     let both = format!(
         "{};{}",
         keys[0].to_str().unwrap(),
         keys[1].to_str().unwrap()
     );
+    let mixed = format!("{both};{}", scans.join("scan-000.jpg").to_str().unwrap());
+    // nor is version A alone, in an exam without a confirmed key for version B
+    let only_a = keys[0].to_str().unwrap();
+    for (files, confirm, says) in [
+        (
+            &*mixed,
+            "Confirm every version",
+            "scan-000.jpg page 1 cannot be used as a key sheet (its row says why), so the exam \
+             keeps its key: ",
+        ),
+        (
+            only_a,
+            "Confirm version A",
+            "Version B has no key sheet among these files and the exam has no confirmed key for it",
+        ),
+    ] {
+        one(ui, "Read key from answer sheet…").invoke_accessible_default_action();
+        one(ui, "Key-sheet files").set_accessible_value(files);
+        one(ui, "Read key sheets").invoke_accessible_default_action();
+        settle();
+        let of_b = "Version B: no key sheet among these files; the exam has no confirmed key for \
+                    it: read its key sheet too";
+        let noted = su.get_ks_notes().iter().any(|n| n == of_b);
+        assert_eq!(noted, files == only_a);
+        one(ui, confirm).invoke_accessible_default_action();
+        settle();
+        let msg = ui.global::<App>().get_message().to_string();
+        assert!(msg.starts_with(says), "{msg}");
+        assert_eq!(shell_slint::words::technical(&msg), None, "{msg}");
+        assert!(!su.get_ks_confirmed() && inferred(&h));
+        one(ui, "Put aside").invoke_accessible_default_action();
+    }
+
+    // the instructor's two key sheets
+    one(ui, "Read key from answer sheet…").invoke_accessible_default_action();
     one(ui, "Key-sheet files").set_accessible_value(&both);
     one(ui, "Read key sheets").invoke_accessible_default_action();
     settle();
@@ -3384,6 +3541,117 @@ fn req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup() {
             );
         }
     }
+}
+
+/// Version A's key sheet lay in the scanned stack and its key is confirmed in Setup. When the rest
+/// of the key is a guess, version B's key sheet alone completes it; when there is no other key,
+/// Setup asks for that sheet. Setup said that version A had no confirmed key and refused, and that
+/// the key version B did not have stays as it is.
+#[test]
+fn req_a11_real_setup_asks_only_for_the_key_sheet_a_version_still_needs() {
+    let needed = "the exam has no confirmed key for it: read its key sheet too";
+    for (guess, read, version, says) in [
+        (true, 1, "A", "its key stays as it is"),
+        (false, 0, "B", needed),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = synth::Spec {
+            sheets: 8,
+            ..synth::QUIZ
+        };
+        let scans = synth::write_scans(&spec, &dir.path().join("scans"));
+        let keys = synth::write_key_sheets(&spec, &dir.path().join("keys"), false);
+        std::fs::copy(&keys[0], scans.join("key-sheet-a.jpg")).expect("copy");
+        let project = dir.path().join("quiz/project.omrproj");
+        let mut def = synth::definition(&spec);
+        // the key sheet is found by a number that no student can have
+        def.id_scheme = omr_app::IdSchemeChoice::Iau;
+        def.roster = None;
+        if !guess {
+            def.key = omr_app::KeySource::None;
+        }
+        grade(&def, &scans, &project);
+        let mut app = AppBackend::project(&project, "principal:a11-instructor").expect("open");
+        let exam = app.default_exam().expect("exam");
+        app.confirm_key_sheets(&exam, Some(0), &[])
+            .expect("version A");
+        app.read_key_sheets(&exam, &keys[read..=read])
+            .expect("read");
+        let others = app.key_sheets(&exam).expect("read").other_versions;
+        assert_eq!(others, [(version.to_string(), says.to_string())]);
+        if guess {
+            let said = app.confirm_key_sheets(&exam, Some(1), &[]).expect("B");
+            assert!(said.contains("in force"), "{said}");
+            let whole = |p: &omr_app::ExamProject| !p.session.key.as_ref().expect("key").inferred;
+            assert_eq!(app.with_project(&exam, whole), Some(true));
+        }
+    }
+}
+
+/// The changes made by hand to an exam's key stand when the key is then read from answer sheets in
+/// Setup, also one made between the reading and the confirmation: their rows are decided, and the
+/// key confirmed is the key the rows show. Regression: the rows showed what the sheet reads, and
+/// the changes were in force afterwards.
+#[test]
+fn req_a11_real_the_key_confirmed_in_setup_is_the_key_its_rows_show() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = synth::Spec {
+        sheets: 8,
+        keyed: true,
+        ..synth::QUIZ
+    };
+    let scans = synth::write_scans(&spec, &dir.path().join("scans"));
+    let project = dir.path().join("quiz/project.omrproj");
+    grade(&synth::definition(&spec), &scans, &project);
+    let keys = synth::write_key_sheets(&spec, &dir.path().join("keys"), true);
+    let h = harness(AppBackend::project(&project, "principal:a11-instructor").expect("open"));
+    let ui = &h.ui;
+    tall(ui);
+    let press = |label: &str| {
+        one(ui, label).invoke_accessible_default_action();
+        settle();
+        ui.global::<App>().get_message().to_string()
+    };
+    let changed = |v: usize, q: u16| letter((synth::key(&spec, v, q) + 1) % 5);
+    let change = |v: usize, q: u16| {
+        let mut app = h.app.borrow_mut();
+        app.set_key(&h.exam, v, u32::from(q) + 1, &changed(v, q))
+            .expect("set");
+    };
+    // two of the three rows that wait for a decision on version A's sheet, and one of version B,
+    // whose key sheet is not among the files
+    let waiting = [
+        synth::KEY_SHEET_MULTI,
+        synth::KEY_SHEET_BLANK,
+        synth::KEY_SHEET_FAINT,
+    ];
+    change(0, waiting[0]);
+    change(0, waiting[1]);
+    change(1, 2);
+    h.shell.navigate(Page::Setup);
+    press("Read key from answer sheet…");
+    one(ui, "Key-sheet files").set_accessible_value(keys[0].to_str().expect("path"));
+    let said = press("Read key sheets");
+    assert!(said.contains("1 row needs your decision"), "{said}");
+    let notes = ui.global::<SetupVM>().get_ks_notes();
+    let of_b = "Version B: no key sheet among these files; its key stays as it is";
+    assert!(notes.iter().any(|n| n == of_b));
+    change(0, waiting[2]);
+    h.shell.navigate(Page::Setup);
+    let rows = key_rows(ui);
+    for q in waiting {
+        let shown = format!("decided by you, key {}", changed(0, q));
+        assert!(rows[usize::from(q)].ends_with(&shown), "{rows:?}");
+    }
+    let said = press("Confirm version A");
+    assert!(said.contains("in force"), "{said}");
+    let key = h.app.borrow().with_project(&h.exam, |p| {
+        let k = &p.session.key.as_ref().expect("key").forms;
+        let of_a = waiting.map(|q| k[0][usize::from(q)].text());
+        (of_a, k[1][2].text())
+    });
+    let want = (waiting.map(|q| changed(0, q)), changed(1, 2));
+    assert_eq!(key.expect("project"), want);
 }
 
 /// Key sheets read in Setup whose run cannot start (the system gives no thread for it) leave the

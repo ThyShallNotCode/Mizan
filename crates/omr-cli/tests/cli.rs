@@ -956,9 +956,12 @@ fn a_missing_key_file_is_said_with_its_path() {
     let d = dir.path();
     let (images, specf) = fixture(d);
     let missing = d.join("keys").join("key.csv");
+    // a long number in the temporary folder's name is masked in one of the two
+    let masked = omr_app::export::mask_numbers;
+    let path = masked(p(&missing));
     let said = |text: &str| {
         assert!(
-            text.contains(&format!("{}: no such file or folder", p(&missing))),
+            masked(text).contains(&format!("{path}: no such file or folder")),
             "{text}"
         );
         assert!(!text.contains("(os error"), "{text}");

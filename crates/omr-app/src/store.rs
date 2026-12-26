@@ -1034,6 +1034,8 @@ impl StoreWriter {
                 .flat_map(|i| i.store_exceptions.iter().copied())
                 .collect();
             self.resolve(&carried, &Reason::code("RERUN_ACCEPTED"), "carried_over")?;
+            // A reviewer's answer kept where another scan of the sheet is graded now.
+            self.log_answers(session, &Reason::code("RESCAN_REPLACED"))?;
         }
         // A run that grades the exam again is checkpointed by its caller once the exam is saved
         // with it, so that a checkpoint that cannot be kept leaves the exam as the run saved it.
@@ -1169,6 +1171,19 @@ impl StoreWriter {
         self.held()?
             .decision(|tx| tx.record_review_action(&a).map(|_| ()))
             .map_err(store_err)
+    }
+
+    /// Logs the answers that `s` holds otherwise than the log ([`crate::audit::unlogged`]), or
+    /// the exam would be refused when it is opened; how many.
+    pub(crate) fn log_answers(&mut self, s: &Session, why: &Reason) -> Result<usize, AppError> {
+        let logged = self.reader().all_corrections().map_err(store_err)?;
+        let missing = crate::audit::unlogged(s, &logged);
+        for (b, q, was) in &missing {
+            let b = &s.booklets[*b];
+            let now = &b.questions[usize::from(*q)].current;
+            self.correction(&b.booklet_id, *q, was, now, why, &[])?;
+        }
+        Ok(missing.len())
     }
 
     /// Resolves exception rows without a correction.

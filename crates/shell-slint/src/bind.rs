@@ -522,7 +522,7 @@ fn help_for(code: &str, title: &str, remedy: Option<&str>, original: bool, demo:
             "IDN-004 Identity unresolved: compare the student number read from the sheet with the candidates listed. Keys 1–3 choose a candidate, N = not on roster."
         }
         "IDN-005" => {
-            "IDN-005 Two booklets resolve to one student: open both and decide which binding is wrong. Neutral wording: never assume misconduct."
+            "IDN-005 Two booklets resolve to one student: open both and decide whose each one is. A number bubbled wrongly can cause this: never assume misconduct."
         }
         "IDN-007" => {
             "IDN-007 Provisional student: results stay provisional until the registrar matches the record; acknowledging keeps them so."
@@ -550,7 +550,7 @@ fn help_for(code: &str, title: &str, remedy: Option<&str>, original: bool, demo:
             "IDN-002 Sheet of another exam or version: the page is another exam's sheet, a version this exam does not have, or an older print of the form, so it is not graded. Grade it in the exam it belongs to (New exam…); if it is not an answer sheet, choose Acknowledge to leave it out."
         }
         "COL-004" => {
-            "COL-004 Same sheet number, different marks: this copy carries the number of a sheet already graded but its marks differ, so it is held out. Check both copies against the paper sheet: if this one is wrong, choose Acknowledge to leave it out; if it is the right one, grade the scans again without the wrong copy's file, as a new exam (New exam…)."
+            "COL-004 Same sheet number, different marks: this copy carries the number of a sheet already graded but its marks differ, so it is held out. If they are sheets of two versions, do not acknowledge it, or its student has no result: grade the scans of each version as an exam of its own (New exam…). If they are copies of one sheet, check both against the paper sheet: if this one is wrong, choose Acknowledge to leave it out; if it is the right one, grade the scans again without the wrong copy's file, as a new exam (New exam…)."
         }
         "COL-005" => {
             "COL-005 Batch count mismatch: the header sheet's expected count differs from the sheets scanned. Reconcile against the absent list or rescan."
@@ -568,7 +568,7 @@ fn help_for(code: &str, title: &str, remedy: Option<&str>, original: bool, demo:
             "SCO-005 Version not identified: the version bubbles are blank or unclear, or the answers fit no version's key. Choose the version from the paper, or accept the suggestion inferred from the answers."
         }
         "SYS-032" => {
-            "SYS-032 Grading again disagrees with a decision: the new run read this differently from what a reviewer decided before. The decision stands until changed: confirm it, or decide again from the paper."
+            "SYS-032 A decision to confirm again: the new run reads this differently from what a reviewer decided before, the student given to this sheet has another sheet too, or the roster has changed. The decision stands until changed: confirm it, or decide again from the paper."
         }
         _ => "",
     };
@@ -3988,7 +3988,7 @@ impl Shell {
         self.push_item();
     }
 
-    /// True when the typed student number overrides the engine and no reason is chosen yet.
+    /// True when the typed student number overrides the suggestion and no reason is chosen yet.
     fn typed_reason_missing(&self, id: &str) -> bool {
         let st = self.st.borrow();
         let (Some(exam), Some(item)) = (st.exam.as_ref(), st.item) else {
@@ -4040,7 +4040,7 @@ impl Shell {
         let typed = self.st.borrow().typed_student.clone();
         if let Some(student_id) = typed {
             if self.typed_reason_missing(&student_id) {
-                self.hint("This overrides the engine's suggestion: choose a reason first");
+                self.hint("This overrides the suggestion: choose a reason first");
                 return;
             }
             if let Some(reason) = self.note_missing() {
@@ -4080,7 +4080,7 @@ impl Shell {
             self.hint(if decision == Decision::Acknowledge {
                 "Keeping the key needs a reason and a note: choose a reason first"
             } else {
-                "This overrides the engine's suggestion: choose a reason first"
+                "This overrides the suggestion: choose a reason first"
             });
             return;
         }
@@ -4110,7 +4110,7 @@ impl Shell {
         };
         if let Some(decision) = decision {
             if self.reason_missing(decision) {
-                self.hint("This overrides the engine's suggestion: choose a reason first");
+                self.hint("This overrides the suggestion: choose a reason first");
                 return;
             }
             if let Some(reason) = self.note_missing() {
@@ -4183,16 +4183,21 @@ impl Shell {
         let result = self.backend.borrow_mut().undo(&exam);
         match result {
             Ok(Some(id)) => {
-                self.say("Undone: the item is open again", s::Tone::Info);
-                // the re-opened item may sit in another lane
-                for lane in Lane::ALL {
+                // the re-opened item may sit in another lane, or in none: a question about the
+                // key closes when a key given since answers it
+                let lane = Lane::ALL.into_iter().find(|&lane| {
                     let q = self.backend.borrow().review_queue(&exam, lane);
-                    if q.groups.iter().any(|g| g.items.iter().any(|i| i.id == id)) {
-                        self.st.borrow_mut().lane = lane;
-                        break;
-                    }
+                    q.groups.iter().any(|g| g.items.iter().any(|i| i.id == id))
+                });
+                let said = match lane {
+                    Some(_) => "Undone: the item is open again",
+                    None => "Undone. The key has changed since, so the question is not open now",
+                };
+                self.say(said, s::Tone::Info);
+                if let Some(lane) = lane {
+                    self.st.borrow_mut().lane = lane;
                 }
-                self.select_item(Some(id));
+                self.select_item(lane.map(|_| id));
                 self.refresh_dashboard();
                 self.refresh_if_shown(s::Page::Results);
             }
@@ -5097,9 +5102,11 @@ impl Shell {
             .other_versions
             .iter()
             .map(|(v, from)| {
-                ss(format!(
-                    "Version {v}: no key sheet; its key comes from {from}"
-                ))
+                ss(if sum.preview {
+                    format!("Version {v}: no key sheet among these files; {from}")
+                } else {
+                    format!("Version {v}: no key sheet; its key comes from {from}")
+                })
             })
             .collect();
         notes.extend(sum.notes.iter().map(ss));
@@ -5895,10 +5902,14 @@ impl Shell {
             rv.set_suggestion_word(ss(decision_word(sg.decision, &labels)));
             rv.set_suggestion_source(ss(match &sg.source {
                 b::SuggestionSource::Engine => "Engine suggestion".to_string(),
+                b::SuggestionSource::Reviewer(_) => "Decided before".to_string(),
                 b::SuggestionSource::Rule(r) => format!("Rule suggestion · {r}"),
                 b::SuggestionSource::Ai { model } => format!("AI suggestion · {model}"),
             }));
             let detail = match (c.kind, sg.decision) {
+                _ if let b::SuggestionSource::Reviewer(Some(now)) = &sg.source => {
+                    format!("This run reads {now}")
+                }
                 (ReviewKind::Identity, Decision::Candidate(i)) => c
                     .identity
                     .as_ref()

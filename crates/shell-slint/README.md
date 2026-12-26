@@ -250,7 +250,8 @@ shell.start_live_updates();                                  // Shell::pump abou
 (folders or files, `;` between several, `~/` for home). *Add and regrade* saves and closes the
 project on the UI thread and starts `run_append` on the binary's thread: every stored page is
 graded again with the new ones, review decisions carry over, and a decision the new run disagrees
-with is kept and listed for review (SYS-032).
+with is kept and listed for review (SYS-032, *A decision to confirm again*): the review pane
+proposes what was decided and says beside it what the run reads.
 While it runs the exam is busy: its screens show the live batch (tracker), commands are refused
 with what to wait for, the review queue says it is being graded, the dashboard row reads
 *Scanning*. When the worker reports, the project reopens (also after a refused batch), the
@@ -269,7 +270,8 @@ it is read by the same key-blind recognizer and is **never** accepted on its own
 - *Read key from answer sheet…* (the answer-key card in Setup) opens key-sheet files for an exam
   that already has a key (an inferred one, say): `omr_app::keysheet::read_key_sheets` reads them
   in memory with the exam's recognizer and the summary is shown labelled "Read from … · not
-  confirmed: the exam's key is unchanged until you confirm"; *Put aside* drops them.
+  confirmed: the exam's key is unchanged until you confirm"; *Put aside* drops them. An entry of
+  the exam's key changed by hand stands, and its row says "decided by you".
 - The summary shows one version at a time (segments "Version A · 3 to decide"): each question's
   bubble row as scanned, straightened along its own axis (`rectified_row`), with the marks
   outlined in the paper colours of DESIGN §4 (drawn into the image, `crops::with_marks`, so a
@@ -288,9 +290,9 @@ it is read by the same key-blind recognizer and is **never** accepted on its own
   with the decisions taken on their rows, publishes the key version that names them. That runs in
   the background, a run the Scan screen follows (in place when the window has no thread for it),
   and is refused while another exam's run is going; a version without a key sheet keeps the
-  exam's key, unless that key is inferred (refused: read that version's sheet too, or replace the
-  key from a file). A sheet whose grid shows no key-sheet marker (a student's sheet, or one
-  registered a row off reading `1111111111`) gives no key and says why.
+  exam's key, unless that is inferred, or the exam has none (refused: read that version's sheet
+  too, or replace the key from a file). A sheet whose grid shows no key-sheet marker (a
+  student's sheet, or one registered a row off reading `1111111111`) gives no key and says why.
 - Scan lists key sheets as key sheets, never as students: gold-framed thumbnails labelled
   `KEY A` (a refused one in error tone), a *Key sheets N* pill, a reconciliation line
   "Key sheets, not students" (booklets count students only), and an activity line per sheet
@@ -449,7 +451,7 @@ anything else in it is asked for again: `omr_app::digits_only`) is
 `ReviewAction::SetStudent` → `Decision::Student` (on the roster when there is one; any number
 without a roster, so a rosterless exam's identities can be settled); `M` without options is
 `Decision::Multi(vec![])` (the core takes the marked options); version bubbles map to the
-exam's form with that printed letter (`Decision::Form`). An answer that overrides the engine's
+exam's form with that printed letter (`Decision::Form`). An answer that overrides the
 suggestion needs a reason code (§13.4): `Backend::needs_reason` asks the core
 (`overrides_engine`), the frame offers the item family's first four codes and Other, and a last
 chip lists every canonical code the core offers (`reasons_for`, §14.4); the commit waits for one
@@ -462,7 +464,8 @@ Duplicate chip and `D` leaves it as it is; its identity help (F1) and
 Settings keymap name `1`–`3` and `N` only, and the help compares the student number read from
 the sheet, never the write-in boxes or the seat map. An identity candidate with a
 posterior below 0.5 (the nearest roster student of a number that is not on the roster) is
-listed, never offered as the one-key suggestion. A candidate's Arabic name has the line under
+listed, never offered as the one-key suggestion, unless a reviewer gave that student to the
+sheet before and the roster still has them. A candidate's Arabic name has the line under
 the Latin name to itself, whole (a long one wraps); a name in Arabic letters only, with no
 Arabic name beside it (a roster whose name column holds Arabic names), is shown as the Arabic
 name. The row's label names each name the candidate has and skips an empty one, and the
@@ -506,7 +509,7 @@ The doc comments in `backend.rs` are authoritative:
 - blind items carry bubble geometry only (no fill, no state); the shell masks them again so a
   backend slip cannot leak the engine's reading;
 - `apply` returns the next item in queue order; `undo` compensates the latest event and returns
-  the item it re-opened;
+  its item, open again unless the key has changed since and answers the question;
 - crops are RGBA8 (`Arc<[u8]>`) with bubble geometry in crop pixels; small crops at scan
   resolution are enlarged on screen to about 600 × 260 px at 3×;
 - `ReadinessCheck::target` says where a readiness action leads (review lane, scan, setup,
@@ -551,6 +554,7 @@ real export.
 | `req_a11_real_a_release_names_the_earlier_exports_it_removed` | an inferred-key quiz's exports written, then the instructor's key in place of the inferred one and every item settled: *Release* takes the inferred key's files away and names three of them, then how many more, after where the exports went |
 | `req_a11_real_backend_grades_live_through_pump` | a background grading run (the test owns the worker) drives the Scan screen through `pump`; empty states before the project exists; afterwards the batch is complete with real thumbnails and results |
 | `req_a11_real_backend_adds_scans_from_the_scan_screen` | day one graded, one decision taken, then *Add scans…* with day two (a portrait scan and a blank back) through accessible labels: while the worker runs the exam is busy (commands refused, queue says why, row *Scanning*); afterwards batch 2 of 2 with 8 booklets, the REG-002 and CAP-012 notices, the decision kept |
+| `req_a11_real_backend_a_decision_asked_again_is_shown_with_the_new_reading` | an answer decided against a light mark, then a darker scan of the same sheet added: the item is listed under *A decision to confirm again*, proposes the decision (*Decided before*, "This run reads B"), says both in its summary, and *Accept* keeps the answer without another reason; a version decided before a later scan in doubt is proposed in the same way |
 | `req_a11_real_scan_pages_tile_counts_the_pages_read` | a quiz graded in two batches, the second with a page scanned turned and a blank back: the PAGES tile shows the 6 pages read, as the reconciliation's "Pages read 6 of 7" counts them, and its caption "of 7 found · 1 blank, 0 refused", each figure joined to its word by a no-break space; a screen reader hears the tile whole, and the pipeline's progress as "6 of 7 found · 1 blank, 0 refused" |
 | `req_a11_real_scan_log_keeps_the_total_under_its_header` | the same batch's log gives the whole run's time ("graded in … ms (files read to results saved; exports left out)") right under its header, before the REG-002 and CAP-012 notices |
 | `req_a11_real_scan_counts_the_answers_sent_for_review` | the reconciliation's "Answers sent to you" counts every question the core did not accept on its own, whichever lane holds it (questions less those auto-accepted, of all questions); a decision taken in Review leaves it as it was |
@@ -566,7 +570,9 @@ real export.
 | `req_a11_real_backend_creates_an_exam_from_the_new_exam_form` | *New exam* on a workspace: a question count that is not a number and a missing key file are questions on their fields (said in the field's description) and Grade exam grades nothing; then, with no key, the provisional key chosen on the card, the scans graded into a new folder of the workspace in the background; one run at a time (the next card waits until it ends) |
 | `req_a11_real_backend_new_exam_reads_the_named_key_sheets` | *New exam* with the instructor's key sheets in its *Key sheets* field: they are read with the exam as stored key sheets (six students graded, two key sheets), the run held until *Confirm every version* in Setup, then scored; the key version names both key-sheet scans (C7) |
 | `req_a11_real_backend_confirms_the_key_from_key_sheets` | the synthetic final graded with its key sheets: held (no results; Results' empty state leads to Setup); Scan lists both key sheets as key sheets, not students (thumbnail labels, reconciliation, activity); Setup opens on the summary with the three rows of version A highlighted (several marks, no mark, not read clearly) and every row's crop; *Confirm version A* stays disabled until each is decided through its labels (the intended answer, *Void*, the answer); A confirmed alone keeps the hold; *Confirm version B* publishes the key and scores the exam; both confirmations recorded with the operator and the scans; the scores equal grading the same students with the same key as a file |
-| `req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup` | an inferred-key quiz: *Read key from answer sheet…* with a student's sheet gives no key (no marker) and *Put aside* leaves the key unchanged; with the two key sheets the summary is shown and nothing changes until *Confirm every version*, which puts the instructor's key in force (no longer INFERRED, every entry equal to the sheets) |
+| `req_a11_real_backend_reads_a_key_from_answer_sheets_in_setup` | an inferred-key quiz: *Read key from answer sheet…* with a student's sheet gives no key (no marker) and *Put aside* leaves the key unchanged; with that sheet beside the two key sheets *Confirm every version* confirms nothing and names it; with version A's key sheet alone *Confirm version A* confirms nothing and asks for version B's, as the card does; with the two key sheets alone the summary is shown and nothing changes until *Confirm every version*, which puts the instructor's key in force (no longer INFERRED, every entry equal to the sheets) |
+| `req_a11_real_setup_asks_only_for_the_key_sheet_a_version_still_needs` | version A's key sheet lay in the stack and its key is confirmed: with version B's sheet alone read in Setup, the card says that version A's key stays, and confirming completes the inferred key; in an exam with no other key, version A's sheet read again, the card asks for version B's |
+| `req_a11_real_the_key_confirmed_in_setup_is_the_key_its_rows_show` | an exam graded with a key file, entries of its key changed by hand before version A's key sheet is read in Setup, and one more after: their rows say "decided by you" with the changed answer, also where the sheet leaves the decision to the instructor, and the confirmation puts these answers in force; a change to version B, which has no key sheet, stays too, and the card says that its key stays as it is |
 | `req_a11_real_key_sheets_whose_run_cannot_start_close_their_card` | an inferred-key quiz in a window that gets no thread for its work: the two key sheets read in Setup and *Confirm every version* pressed, the status line says the exam keeps the key it had, the key sheets read are put aside and their card closes |
 | `req_a11_real_the_template_digest_takes_one_line` | the synthetic midterm at 1280 × 800: the Template card's *Digest* is the template's digest alone, on one line (under 20 px tall) |
 | `req_a11_real_backend_review_keeps_every_control_above_the_status_bar` | drawn by the software renderer with real fonts at 1440 × 900 and 1280 × 800, Review with an override of a mark and of an identity, its first reasons listed and every reason: no labelled element lies over the top bar or under the status bar (what the decision pane's scrolling column holds is the column's to show) |
@@ -716,7 +722,7 @@ real export.
 | `a_page_read_turned_says_which_way_in_words` (`app_backend.rs` unit test) | a page scanned in portrait is said by the way the engine turned it to read it, from its notice's detail: "portrait, read turned 90° counter-clockwise" or "portrait, read turned 90° clockwise", never "ccw" or "cw" |
 | `a_long_run_groups_the_pages_it_counts_by_thousands` (`app_backend.rs` unit test) | a run of 12,480 pages with 1,284 read: the reconciliation of the batch being read says "Pages read 1,284 of 12,480", grouped by thousands as the tiles over it are |
 | `an_added_batch_says_the_files_already_imported_in_words` (`app_backend.rs` unit test) | the line of an added batch, said again in the notice when the run ends, counts the files already imported ("1 already imported") without the code of that finding |
-| `an_added_batch_says_a_decision_it_disagrees_with_is_kept`, `a_roster_run_says_a_decision_it_disagrees_with_is_kept` (`app_backend.rs` unit tests) | the line of an added batch and of a roster run say a decision of yours the run reads otherwise in the same words, without "reread" or the code of that finding: "1 decision of yours disagrees with this run: kept, and listed for review", "2 decisions of yours disagree …"; with no other decision kept, no "0 decisions kept" beside it |
+| `an_added_batch_says_a_decision_it_disagrees_with_is_kept`, `a_roster_run_says_a_decision_it_disagrees_with_is_kept` (`app_backend.rs` unit tests) | the line of an added batch and of a roster run say a decision of yours to confirm again in the same words, without "reread" or the code of that finding: "1 decision of yours to confirm again: kept, and listed for review", "2 decisions of yours to confirm again: …"; with no other decision kept, no "0 decisions kept" beside it |
 | `the_status_bar_names_the_configuration_of_the_exam_on_show` | two synthetic exams graded with different recognition configurations (CS 213 reviews every double mark; CS 214, graded from its key sheets, reads a confident one as one mark): the status bar names the configuration of CS 213, the newest, which the window opens first, and once CS 214's row is clicked CS 214's; CS 214's Scan screen names it once, on the right of the status bar, with its workers ("4 workers", "1 worker") on the left |
 | `an_avatar_shows_the_first_and_last_names_initials`, `arabic_initials_are_two_letters_never_one_word` (`backend.rs` unit tests) | the avatar's initials, from synthetic names: the first letters of the first and last words ("Dr. Test Example-Name" gives TE, "Test" T, "Dr." D), an English title before the name passed over while a word remains (dr, prof, professor, mr, mrs, ms, miss, eng, in any case), a family name's "Al-" or "el-" passed over ("Test Al-Example" gives TE), and its "ال" when it has more than three letters; two Arabic initials kept apart by a zero-width non-joiner, so they read as two letters, not as one word ("اختبار المثال" gives ا and م) |
 | `req_a11_demo_data_is_marked_on_every_screen` (demo file) | the DEMO DATA mark on every screen, release refused on demo data, and New exam saying how to open real exams (in words, no command line) |
@@ -728,6 +734,7 @@ real export.
 | `a_key_sheet_row_says_its_choices_in_words` | an exam held for its key sheets, in Setup: the rows that wait say their choices as their buttons do ("accept every marked option", "void the question"), never in a key file's notation ("(A\|C)", "(*)"); a screen reader hears what a row asks as its description ("choose the answer, …"); each key sheet says how it lined up ("lined up on … of … printed bubbles"), never the figures of the fit ("rms", "scale") |
 | `a_key_cell_refusal_says_what_the_cell_takes` | a letter the exam does not use and an AND key typed into a key cell: the refusal says what the cell takes, "Type an answer letter", and points two accepted answers to *Replace key…*, never the core's key-file remedy; it never says "option letter" or "option key", which a Mac user reads as the Option key (⌥); a question or a version the exam does not have is said as such, on its own ("no question 99 in version A"), never as an item resolved elsewhere |
 | `keeping_a_probable_mis_key_asks_for_a_reason_and_a_note` | a confident mis-key (SCO-001): every reason to keep the key needs a note, as the core requires; in the window the item asks "Why keep the key?", *Choose a reason* waits for a reason, Enter asks for one and then for the note, and *Acknowledge* keeps the key with both; its detail names the decisions in words |
+| `undoing_a_decision_about_a_key_that_has_changed_says_so` | the decision to keep a key undone after a key file has corrected that entry: the question does not come back, and the window says so |
 | `a_per_version_mapping_cell_is_refused_in_plain_words` | CLO mappings that differ between versions: a weight typed into a grid cell and a note given in the cell editor are refused naming *Replace CLOs*, and nothing changes; a CLO file that is not there, and a folder given as the CLO file, are refused in words, the folder as "a folder, not a file" on every system |
 | `the_parallel_run_says_its_findings_in_plain_words` | the parallel run with Remark: an identity difference quotes no ID in code quotes, no finding is an identifier joined by underscores, and each has words after its code, its reason or its title ("MRK-002 multiple marks"); a file of handwritten student numbers that is not there, in a folder named in Arabic, is refused without the system's number and named as the status bar names a path, as one left-to-right run (LRI … PDI), and a folder given as that file as "a folder, not a file" on every system |
 | `the_item_flags_name_their_figures_in_words` | the synthetic midterm's Results, with its low-discrimination items and its probable mis-key flagged, and the demo's Scoring lane with each of its notices opened: no text is an identifier joined by underscores (`r_ir`, `r_key`, `r_d`); a flag names its figures as the item analysis does ("Low discrimination (item–rest r = 0.08)") |

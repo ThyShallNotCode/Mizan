@@ -7,7 +7,7 @@ use crate::app::ExamProject;
 use crate::export::response_text;
 use crate::model::{FormSource, PageStatus, ResponseStatus};
 use crate::pipeline::Progress;
-use crate::review::{Decision, ItemKind, ItemState, Lane, OverlayState, ReviewItem};
+use crate::review::{Decision, ItemKind, ItemState, Lane, OverlayState, ReviewItem, suggestion_of};
 use num_traits::ToPrimitive;
 use omr_model::Severity;
 use std::collections::BTreeMap;
@@ -471,8 +471,10 @@ pub struct ReviewItemView {
     pub threshold: f32,
     /// Hysteresis band.
     pub band: (f32, f32),
-    /// Engine suggestion (never key-derived).
+    /// Engine suggestion (never key-derived); for a decision asked again, the reviewer's.
     pub suggestion: Option<Decision>,
+    /// What this run reads, for an answer asked about again (SYS-032).
+    pub reads: Option<String>,
     /// Top fills of the student's other answered questions.
     pub other_fills: Vec<f32>,
     /// Median of `other_fills`.
@@ -1126,9 +1128,19 @@ impl ExamProject {
             members,
         };
         let page = it.page.map(|p| &s.pages[p]);
+        let answer = b
+            .zip(it.question)
+            .and_then(|(b, q)| b.questions.get(usize::from(q)));
+        let words = |d: Option<Decision>, none: &str| {
+            d.map_or(none.into(), |d| d.text(&labels, &def.forms))
+        };
+        let reads = (it.kind == ItemKind::Mark && it.code == "SYS-032").then(|| {
+            let now = answer.and_then(|a| suggestion_of(&a.recognized.response));
+            words(now, "nothing for certain")
+        });
         let summary = match it.kind {
             ItemKind::Mark => format!(
-                "Question {}, form {}. {}. Suggestion {}, engine.",
+                "Question {}, form {}. {}. {}",
                 it.question.map_or(0, |q| q + 1),
                 b.and_then(|b| b.form)
                     .map_or("?".to_string(), |f| def.forms[f].clone()),
@@ -1144,9 +1156,19 @@ impl ExamProject {
                     ))
                     .collect::<Vec<_>>()
                     .join(", "),
-                it.suggestion
-                    .as_ref()
-                    .map_or("none".into(), |d| d.text(&labels, &def.forms))
+                reads.as_ref().map_or_else(
+                    || format!(
+                        "Suggestion {}, engine.",
+                        words(it.suggestion.clone(), "none")
+                    ),
+                    |now| {
+                        // a decision that the exam does not take is named, not proposed
+                        let kept = (it.suggestion.clone())
+                            .or_else(|| answer.and_then(|a| suggestion_of(&a.current)));
+                        let kept = words(kept, "unreadable");
+                        format!("A reviewer decided {kept}; this run reads {now}.")
+                    },
+                )
             ),
             _ => format!("{} {}: {}", it.code, it.title, it.detail),
         };
@@ -1234,6 +1256,7 @@ impl ExamProject {
                 }),
             band: it.crop.as_ref().map_or((0.18, 0.22), |c| c.band),
             suggestion: it.suggestion.clone(),
+            reads,
             answered: other_fills.len() as u32,
             other_fills,
             typical_full_fill: typical,

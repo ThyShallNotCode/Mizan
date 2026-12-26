@@ -9,6 +9,9 @@
 //!   masks them, in its file name and in its grid as read;
 //! - key sheets added to a graded exam whose checkpoint this computer cannot keep are said to be
 //!   saved, as `add` says it of scans, and the exam holds them.
+//!
+//! And of a key file: `review resolve --undo` says when the question about a key entry does not
+//! open again, as the entry was corrected since.
 
 #[path = "../../omr-app/tests/common/mod.rs"]
 mod common;
@@ -862,4 +865,63 @@ fn an_answer_once_the_key_is_confirmed_is_refused_as_already_confirmed() {
         e.contains("already confirmed") && e.contains("omr key set"),
         "{e}"
     );
+}
+
+/// The decision to keep a key is undone after `key set` has corrected that entry: the question does
+/// not come back, and the command says so. It said that the item was re-opened.
+#[test]
+fn undoing_a_decision_about_a_key_that_has_changed_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The key is A everywhere; the stronger half of 30 students answers question 1 with B.
+    let scans = tmp.path().join("scans");
+    let e = iau();
+    for k in 0..30u16 {
+        let answer = |q: u16| match q {
+            0 => u8::from(k >= 15),
+            _ => 2 * u8::from(30 * q > N * k),
+        };
+        let answers: Vec<Option<u8>> = (0..N).map(|q| Some(answer(q))).collect();
+        let m = Marks::new(&answers, &format!("22104700{k:02}"), Some(0));
+        let img = png(&sheet(&e, &m, 700 + u64::from(k)));
+        write(&scans, &format!("s{k:02}.png"), &img);
+    }
+    let file = tmp.path().join("key.csv");
+    let rows: String = (1..=N).map(|q| format!("{q},A\n")).collect();
+    std::fs::write(&file, format!("question,A\n{rows}")).unwrap();
+    let out = tmp.path().join("exam");
+    let of = |command: &[&str], rest: &[&str]| {
+        let mut args = command.to_vec();
+        args.extend(["--project", p(&out)]);
+        args.extend(rest);
+        ok(&omr(&args))
+    };
+    ok(&omr(&[
+        "grade",
+        p(&scans),
+        "--template",
+        "iau-ccsit-v1",
+        "--questions",
+        "20",
+        "--forms",
+        "A",
+        "--key",
+        p(&file),
+        "--out",
+        p(&out),
+        "--snapshot-time",
+        "2026-10-17T12:00:00Z",
+        "--quiet",
+    ]));
+    let open: serde_json::Value =
+        serde_json::from_str(&of(&["review", "list"], &["--json"])).unwrap();
+    let asked = open["lanes"]["Scoring"].as_array().unwrap();
+    assert_eq!((asked.len(), &asked[0]["code"]), (1, &"SCO-001".into()));
+    let id = asked[0]["id"].to_string();
+    let keep = ["--item", &id, "--decision", "ack", "--no-export"];
+    let why = ["--reason", "ADJUDICATION", "--note", "checked"];
+    of(&["review", "resolve"], &[&keep[..], &why[..]].concat());
+    of(&["key", "set"], &["--question", "1", "--answer", "B"]);
+    let said = of(&["review", "resolve"], &["--undo"]);
+    let closed = format!("the key has changed since, so item {id} is not open now");
+    assert!(said.contains(&closed), "{said}");
 }

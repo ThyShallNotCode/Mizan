@@ -726,7 +726,7 @@ pub(crate) mod tests {
             e.ends_with(&format!(
                 "{}: this folder cannot be read (Mizan is not allowed to use it); allow access \
                  to it, or copy the scans to a folder you can open",
-                day2.display()
+                shown(&day2)
             )),
             "{e}"
         );

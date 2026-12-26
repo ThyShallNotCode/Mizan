@@ -451,6 +451,7 @@ fn req_a6_batch_duplicates_and_not_on_roster() {
         booklet("02", &ev_grid(&keys[1]), &r),
         booklet("03", &ev_grid(&keys[0]), &r), // the same student again
         booklet("04", &ev_grid("2299999999"), &r), // not on the roster
+        booklet("05", &ev_grid(&keys[0]), &r), // and a third time
     ];
     let out = assign_batch(
         &items,
@@ -470,18 +471,30 @@ fn req_a6_batch_duplicates_and_not_on_roster() {
         .iter()
         .map(|b| (b.booklet.as_str(), b))
         .collect();
+    // One copy has the student and one is the duplicate; the third has nobody, and says so.
+    for copy in ["01", "03", "05"] {
+        assert_eq!(
+            by[copy].status,
+            IdentityStatus::Review,
+            "every copy is asked"
+        );
+        let left = by[copy].assigned == Assigned::NotOnRoster;
+        let mut subs = by[copy].decision.exceptions.iter().map(|e| &e.sub_reason);
+        assert_eq!(
+            subs.any(|s| s.as_deref() == Some("assignment_changed")),
+            left
+        );
+    }
+    let of = |a: Assigned| {
+        ["01", "03", "05"]
+            .iter()
+            .filter(|c| by[**c].assigned == a)
+            .count()
+    };
+    let k = StudentKey(keys[0].clone());
     assert_eq!(
-        by["01"].assigned,
-        Assigned::Student(StudentKey(keys[0].clone()))
-    );
-    assert_eq!(
-        by["03"].assigned,
-        Assigned::Duplicate(StudentKey(keys[0].clone()))
-    );
-    assert_eq!(
-        by["01"].status,
-        IdentityStatus::Review,
-        "both copies go to review"
+        (of(Assigned::Student(k.clone())), of(Assigned::Duplicate(k))),
+        (1, 1)
     );
     assert_eq!(by["02"].status, IdentityStatus::NeedsConfirmation);
     assert_eq!(by["04"].assigned, Assigned::NotOnRoster);

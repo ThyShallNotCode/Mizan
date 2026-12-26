@@ -1917,14 +1917,18 @@ fn files_of_a_new_exam_that_cannot_be_read_are_named_by_their_paths() {
     let scans = vec![dummy_scans(tmp.path())];
     let c = ctx(tmp.path());
     let gone = tmp.path().join("gone");
+    // a long number in the temporary folder's name is masked in some of the texts
+    let masked = omr_app::export::mask_numbers;
+    let says =
+        |text: &str, path: &Path| masked(text).contains(&masked(&path.display().to_string()));
     let named = |text: &str, path: &Path| {
-        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(says(text, path), "{text}");
         assert!(!text.contains("(os error"), "{text}");
         assert!(text.contains("no such file or folder"), "{text}");
     };
     // a path completed one step short: the folder that holds the file
     let a_folder = |text: &str, path: &Path| {
-        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(says(text, path), "{text}");
         assert!(!text.contains("(os error"), "{text}");
         assert!(text.contains("a folder, not a file"), "{text}");
         assert!(!text.contains("not allowed"), "{text}");

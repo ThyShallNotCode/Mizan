@@ -25,8 +25,8 @@ use crate::crops::Crop;
 use crate::engine::{GroupGeom, PageRead};
 use crate::exam::{ExamDefinition, KeySource, parse_key_entry};
 use crate::model::{
-    EffectiveKey, KeyCell, KeySheet, KeySheetQuestion, KeySheets, PageState, PageStatus, Session,
-    SourceInfo,
+    EffectiveKey, KeyCell, KeyRowDecision, KeySheet, KeySheetQuestion, KeySheets, PageState,
+    PageStatus, Session, SourceInfo,
 };
 use crate::review::{OverlayBubble, OverlayState};
 use omr_imaging::GrayImage;
@@ -110,8 +110,9 @@ pub(crate) fn page_label(sources: &[SourceInfo], p: &PageState) -> String {
 }
 
 /// The key sheets of a run, from the pages marked [`PageStatus::KeySheet`] (canonical order).
-/// A sheet of several pages (own forms) is grouped by its verified serial, else by consecutive
-/// pages of one file. Each row is routed by `omr-scoring` ([`SheetCell::route`]): only one
+/// A sheet of several pages (own forms) is grouped by its verified version and serial, whatever
+/// files its pages are in, else by consecutive pages of one file. A page scanned twice makes two
+/// sheets, which must agree. Each row is routed by `omr-scoring` ([`SheetCell::route`]): only one
 /// confidently read option gives a key entry, everything else waits for the instructor.
 /// `beyond[i]`: the questions past the exam's count that page `i` marks (1-based).
 pub fn collect(
@@ -123,7 +124,9 @@ pub fn collect(
 ) -> Vec<KeySheet> {
     let n = usize::from(def.questions);
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut by_serial: BTreeMap<(usize, u32), usize> = BTreeMap::new();
+    let mut by_serial: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    let page_no = |i: usize| pages[i].read.as_ref().map_or(1, |r| r.page_no);
+    let lacks = |g: &[usize], i: usize| g.iter().all(|&j| page_no(j) != page_no(i));
     for (i, p) in pages.iter().enumerate() {
         if p.status != PageStatus::KeySheet {
             continue;
@@ -133,26 +136,38 @@ pub fn collect(
             .as_ref()
             .and_then(|r| r.code_serial)
             .filter(|&s| s > 0);
-        let page_no = p.read.as_ref().map_or(1, |r| r.page_no);
         if let Some(s) = serial {
-            match by_serial.get(&(p.source, s)) {
+            let form = p.read.as_ref().and_then(|r| r.code_form);
+            let copies = by_serial.entry((form, s)).or_default();
+            match copies.iter().find(|&&g| lacks(&groups[g], i)) {
                 Some(&g) => groups[g].push(i),
                 None => {
-                    by_serial.insert((p.source, s), groups.len());
+                    copies.push(groups.len());
                     groups.push(vec![i]);
                 }
             }
             continue;
         }
-        let joins = page_no > 1
+        let joins = page_no(i) > 1
             && groups.last().is_some_and(|g| {
                 let last = &pages[*g.last().expect("non-empty")];
-                last.source == p.source && last.read.as_ref().is_some_and(|r| r.page_no < page_no)
+                last.source == p.source
+                    && last.read.as_ref().is_some_and(|r| r.page_no < page_no(i))
             });
         if joins {
             groups.last_mut().expect("checked").push(i);
         } else {
             groups.push(vec![i]);
+        }
+    }
+    // The second copy of a page is read with the other pages of its sheet.
+    for copies in by_serial.values() {
+        for i in groups[copies[0]].clone() {
+            for &g in &copies[1..] {
+                if lacks(&groups[g], i) {
+                    groups[g].push(i);
+                }
+            }
         }
     }
     groups
@@ -341,6 +356,18 @@ pub fn beyond_notes(def: &ExamDefinition, ks: &KeySheets) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The blank pages of the files named as key sheets: one note per page, for the key summary. The
+/// version of a key sheet scanned face down keeps the key it had.
+fn blank_notes(s: &Session) -> impl Iterator<Item = String> {
+    let named = &s.definition.key_sheets.declared;
+    let blank = s.pages.iter().filter(|p| p.status == PageStatus::Blank);
+    let of_key = blank.filter(|p| named.contains(&s.sources[p.source].sha384));
+    of_key.map(|p| {
+        let label = page_label(&s.sources, p);
+        format!("{label} is blank: check that it is not a key sheet scanned face down")
+    })
 }
 
 /// The rows of version `form`: the cells of its usable key sheets combined (rows on which two
@@ -575,9 +602,44 @@ pub fn hold_exception(def: &ExamDefinition, ks: &KeySheets) -> Exception {
         ))
 }
 
+/// The instructor's own changes to the exam's key, which no later run or key sheet undoes: the
+/// recorded decisions when it has key sheets or its key is inferred, else the entries that differ
+/// from its key file. An entry emptied while it has no key sheets is none: the next run, or the
+/// key sheet, may give its answer.
+pub fn changes(s: &Session) -> Vec<KeyRowDecision> {
+    let ks = &s.key_sheets;
+    let (false, Some(key), KeySource::Provided { forms }) = (ks.any(), &s.key, &s.definition.key)
+    else {
+        let stands = |d: &&KeyRowDecision| ks.any() || ks.decision(d.form, d.question) != Some("");
+        return ks.decisions.iter().filter(stands).cloned().collect();
+    };
+    let Ok(file) = crate::pipeline::provided_key(&s.definition, forms, 1) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (form, (now, given)) in key.forms.iter().zip(&file.forms).enumerate() {
+        for (question, (now, given)) in now.iter().zip(given).enumerate() {
+            if now != given && *now != KeyCell::Missing {
+                let answer = now.text();
+                out.push(KeyRowDecision {
+                    form,
+                    question,
+                    answer,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Carries the instructor's decisions and confirmations of an earlier run of the exam over to
 /// its re-run (an appended batch): a confirmation stands while the same scans are the key
-/// sheets of that version; a new key sheet of the version waits for confirmation again.
+/// sheets of that version; a new key sheet of the version waits for confirmation again. The run
+/// is refused, naming the page, when a file named as a key sheet since holds one that cannot be
+/// used: it may be a student's; and when all that was named since is blank. It is refused, too,
+/// naming the pages, when a key sheet that waits gives a version an answer the others do not get
+/// and the exam was graded with one key for all: it keeps its items (§14.3), so that key could
+/// never be confirmed.
 pub(crate) fn carry(
     def: &ExamDefinition,
     prior: &Session,
@@ -586,10 +648,31 @@ pub(crate) fn carry(
     exam_exceptions: &mut Vec<Exception>,
     sources: &[SourceInfo],
     pages: &[PageState],
-) {
+) -> Result<(), AppError> {
+    let named_before = &prior.definition.key_sheets.declared;
+    let named_now = |p: &PageState| {
+        let file = &sources[p.source].sha384;
+        def.key_sheets.declared.contains(file) && !named_before.contains(file)
+    };
+    let sheets = ks.sheets.iter().filter(|k| named_now(&pages[k.pages[0]]));
+    let mut unusable = sheets.filter_map(|k| k.refusal.as_deref());
+    // Of two copies of one file, the first is among these too and says whether it is blank.
+    let mut named = (pages.iter())
+        .filter(|p| named_now(p) && p.status != PageStatus::Duplicate)
+        .peekable();
+    let blank = named.peek().is_some() && named.all(|p| p.status == PageStatus::Blank);
+    let blank = blank.then_some(
+        "every page of the files named as key sheets is blank: they may be scanned face down, or \
+         too light",
+    );
+    if let Some(why) = unusable.next().or(blank) {
+        let why = crate::export::mask_numbers(why);
+        return Err(AppError::Scoring(format!(
+            "{why}. The exam stays as it was"
+        )));
+    }
     let p = &prior.key_sheets;
-    ks.decisions = p.decisions.clone();
-    ks.superseded = p.superseded;
+    ks.decisions = changes(prior);
     let scans = |k: &KeySheet| -> Vec<(String, u32)> {
         k.pages
             .iter()
@@ -611,9 +694,62 @@ pub(crate) fn carry(
         .cloned()
         .collect();
     refresh_pending(ks);
-    if ks.pending {
-        overlay(def, ks, key, exam_exceptions);
+    if !ks.pending {
+        return Ok(());
     }
+    overlay(def, ks, key, exam_exceptions);
+    let (Some(one), Some(k)) = (prior.key.as_ref().filter(|k| k.shared_items), key) else {
+        return Ok(());
+    };
+    // The first question to which a version's key sheet gives an answer other than the key in
+    // force, or leaves one to be given, that another version does not get.
+    let other_answer = |f: usize| {
+        let given = |c: &KeyCell| *c != KeyCell::Missing;
+        let sheets = ks.forms();
+        (0..usize::from(def.questions)).find(|&q| {
+            let c = &k.forms[f][q];
+            let new = match given(c) {
+                true => *c != one.forms[f][q],
+                false => ks.decision(f, q).is_none(),
+            };
+            // An answer still missing can come from the version's own key sheet only.
+            let apart = |(v, o): (usize, &Vec<KeyCell>)| match given(&o[q]) {
+                true => given(c) && o[q] != *c,
+                false => !sheets.contains(&v),
+            };
+            new && k.forms.iter().enumerate().any(apart)
+        })
+    };
+    let apart: Vec<String> = (ks.sheets.iter())
+        .filter(|s| s.usable())
+        .filter_map(|s| {
+            let f = s.form?;
+            let q = other_answer(f)? + 1;
+            let label = crate::export::mask_numbers(&s.label);
+            Some(format!("{label} (version {}, question {q})", def.forms[f]))
+        })
+        .collect();
+    if apart.is_empty() {
+        return Ok(());
+    }
+    let markers: Vec<String> = (def.key_sheets.markers.iter())
+        .map(|d| format!("only {d}"))
+        .collect();
+    let marks = if markers.is_empty() {
+        String::new()
+    } else {
+        let numbers = markers.join(" or ");
+        format!(" (a student number of {numbers} marks a key sheet)")
+    };
+    Err(AppError::Scoring(format!(
+        "the exam was graded with one key for every version, and a page read as a key sheet would \
+         give one version an answer of its own: {}. The exam stays as it was. If the page is a \
+         student's sheet{marks}, take it out and add the scans again; a change for every version \
+         goes on a key sheet for each version or in a key file (omr key replace); if the versions \
+         do have different answers, grade the exam again with these key sheets (omr grade \
+         --key-sheet)",
+        apart.join("; ")
+    )))
 }
 
 /// The provenance of a key version confirmed from key sheets, for its `KeyVersionPublished`
@@ -773,7 +909,7 @@ pub struct KeySheetSummary {
     pub pending: bool,
     /// A key file replaced the key sheets.
     pub superseded: bool,
-    /// Rule notes (markers not used in the stack).
+    /// Notes: markers not used in the stack, questions beyond the exam's count, blank pages.
     pub notes: Vec<String>,
     /// The key's printed-letter checks (SCO-027 runs and letter distribution) with their full
     /// detail, letter counts included: for the owner-only summary page, never a terminal.
@@ -1119,6 +1255,7 @@ impl ExamProject {
                 .cloned()
                 .chain(stack_warnings(def, ks))
                 .chain(beyond_notes(def, ks))
+                .chain(blank_notes(s))
                 .collect(),
             key_checks: self
                 .scoring

@@ -15,7 +15,8 @@
 //!   letter the exam does not declare is held, never given a provisional form (SCO-005
 //!   `undeclared_version`, ERROR; the inference is kept as a suggestion only when its margin
 //!   reaches 10 nats); with the same key, points and mapping on every version, a booklet that
-//!   declares none is scored under the shared key (SCO-005 `identical_forms`, INFO).
+//!   declares none is scored under the shared key (SCO-005 `identical_forms`, INFO), unless the
+//!   exam was graded with items of each version's own (§14.3): a later key may use them.
 
 use crate::model::{Booklet, FormInference, KeyCell, ResponseStatus};
 use omr_model::exceptions::Target;

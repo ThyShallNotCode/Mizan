@@ -725,8 +725,12 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuggestionSource {
     Engine,
+    /// What a reviewer decided, asked about again, with what an answer reads as now.
+    Reviewer(Option<String>),
     Rule(String),
-    Ai { model: String },
+    Ai {
+        model: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1407,7 +1411,8 @@ pub struct KeySheetSummary {
     pub versions: Vec<KeySheetVersion>,
     /// Key sheets that give no key, with the reason.
     pub unusable: Vec<KeySheetScan>,
-    /// Versions without a key sheet and where their key comes from.
+    /// Versions without a key sheet and where their key comes from (in a preview: what becomes of
+    /// it).
     pub other_versions: Vec<(String, String)>,
     /// What confirming does (shown beside the Confirm button).
     pub consequence: String,
@@ -2086,7 +2091,8 @@ pub trait Backend {
     fn records_duplicates(&self) -> bool {
         false
     }
-    /// Compensates the latest not-yet-undone event; returns the item it re-opened.
+    /// Compensates the latest not-yet-undone event; returns its item, open again unless the key
+    /// has changed since and answers the question.
     fn undo(&mut self, exam: &ExamId) -> Result<Option<ItemId>, BackendError>;
     /// Review events of the exam, oldest first.
     fn review_history(&self, exam: &ExamId) -> Vec<DecisionRecord>;

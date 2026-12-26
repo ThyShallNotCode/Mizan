@@ -10,8 +10,9 @@
 
 mod common;
 
-use common::{Marks, bubble, grade, iau, legacy_def, png, sheet, source_of, write};
-use omr_app::model::FormSource;
+use common::{Marks, bubble, grade, iau, legacy_def, options, png, sheet, source_of, write};
+use omr_app::model::{Booklet, FormSource};
+use omr_app::review::ReviewReason;
 use omr_app::{Action, Decision, ExamDefinition, ExamProject, FormKey, ItemKind, KeySource, Lane};
 use omr_forms::legacy::LegacyField;
 use std::path::{Path, PathBuf};
@@ -157,6 +158,8 @@ fn every_version_set_routes_every_bubble_and_holds_undeclared_letters() {
                     assert_eq!(b.form, Some(f), "{ctx}");
                     assert_eq!(b.form_source, FormSource::Bubbled, "{ctx}");
                     assert!(sco005.is_empty(), "{ctx}: {sco005:?}");
+                    // The results name it, also when it is the exam's only one.
+                    assert_eq!(form_cell(&out, k), active[f], "{ctx}");
                 }
                 // A letter the exam does not declare: held, never scored, never given a
                 // provisional version.
@@ -262,6 +265,63 @@ fn a_reviewer_gives_a_held_sheet_its_version_and_it_is_scored() {
             sc.run.as_ref().unwrap().students[row].raw.to_string(),
             hand_score(answered, 0).to_string()
         );
+    }
+}
+
+#[test]
+fn a_reviewers_version_stands_on_later_scans_of_the_sheet() {
+    // A sheet that answers version A's key has two versions bubbled, and a reviewer says B. Every
+    // later scan is graded instead of the one before (it has fewer doubtful answers).
+    let e = iau();
+    let of = |b: &Booklet| (b.form, b.form_source);
+    for later in [&["AC", "B", "AC"][..], &["A"]] {
+        let scans = [&["AC"], later].concat();
+        let tmp = tempfile::tempdir().unwrap();
+        let day = |d: usize| tmp.path().join(format!("day{d}"));
+        for (d, versions) in scans.iter().enumerate() {
+            let mut bubbled = versions.bytes().map(|v| v - b'A');
+            let mut m = Marks::new(&answers(0), &student(0), bubbled.next());
+            m.extra
+                .extend(bubbled.map(|v| bubble(&e, LegacyField::Version, 0, v)));
+            for q in 0..(scans.len() - 1 - d) as u16 {
+                let other = (answers(0)[usize::from(q)].unwrap() + 2) % 5;
+                m.light.push(bubble(&e, LegacyField::Answers, q, other));
+            }
+            let scan = png(&sheet(&e, &m, 301 + d as u64));
+            write(&day(d), &format!("day{d}.png"), &scan);
+        }
+        // The version the open question about the sheet proposes.
+        let asked = |p: &ExamProject| {
+            let q = p.queue(None).into_iter();
+            let mut q = q.filter(|i| i.kind == ItemKind::Form);
+            q.next().map(|i| (i.id, i.suggestion.clone().unwrap()))
+        };
+        let out = tmp.path().join("out");
+        let mut p = grade(&exam(&["A", "B"], true), &[day(0)], &out, 2);
+        assert_eq!(of(&p.session.booklets[0]), (Some(0), FormSource::Inferred));
+        let (id, fits) = asked(&p).expect("the version is asked about");
+        assert_eq!(fits, Decision::Form(0));
+        let to_b = Action::Resolve {
+            decision: Decision::Form(1),
+            accepted_suggestion: false,
+            note: String::new(),
+        };
+        let why = Some(ReviewReason::code("ADJUDICATION"));
+        p.apply_with_reason(id, to_b, why).unwrap();
+        // One more run of the same scan: it stays answered, on record with what Mizan proposed.
+        p.add_scans(&[day(0)], &options(&out, 2), &|_| {}).unwrap();
+        let mut items = p.session.review.items.iter();
+        let it = items.find(|i| i.kind == ItemKind::Form).unwrap();
+        assert!(!it.is_open() && it.suggestion == Some(Decision::Form(0)));
+        for (d, versions) in scans.iter().enumerate().skip(1) {
+            p.add_scans(&[day(d)], &options(&out, 2), &|_| {}).unwrap();
+            assert_eq!(source_of(&p, 0), format!("day{d}.png"));
+            assert_eq!(of(&p.session.booklets[0]), (Some(1), FormSource::Reviewed));
+            // Asked about again, the version proposed is the reviewer's.
+            let proposed = asked(&p).map(|(_, version)| version);
+            let doubtful = versions.len() > 1;
+            assert_eq!(proposed, doubtful.then_some(Decision::Form(1)), "day {d}");
+        }
     }
 }
 
@@ -562,6 +622,74 @@ fn a_key_change_refreshes_a_held_sheets_suggestion_only_by_a_10_nat_margin() {
     p.close().unwrap();
 }
 
+/// Versions graded with a key each keep items of their own (§14.3), so a key that is alike for
+/// both, for a while, settles no sheet's version. Regression: the next run scored a sheet without
+/// one as version A, and nobody was asked, whatever key came after.
+#[test]
+fn a_sheet_without_a_version_is_still_asked_about_after_a_key_alike_for_both() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scans = write_stack(&tmp.path().join("scans"));
+    let out = tmp.path().join("out");
+    let def = exam(&["A", "B"], true);
+    let mut p = grade(&def, &only(&scans, &["a", "b", "blank"]), &out, 2);
+    let alike = keys_of(&identical_exam(&["A", "B"], true));
+    p.replace_key(alike, None, None).unwrap();
+    // A scan the exam has already: one more run, with nothing new.
+    let again = only(&scans, &["a"]);
+    p.add_scans(&again, &options(&out, 2), &|_| {}).unwrap();
+    let bi = form_suggestion(&p, "blank").1;
+    assert_eq!(p.session.booklets[bi].form_source, FormSource::Inferred);
+    // An earlier version left such a sheet under version A: it holds the release once the
+    // versions differ.
+    let left_holds = |p: &ExamProject| {
+        let mut s = p.session.clone();
+        s.booklets[bi].form_source = FormSource::Shared;
+        s.release_blocked().unwrap().contains("has no version")
+    };
+    assert!(!left_holds(&p));
+    p.replace_key(keys_of(&def), None, None).unwrap();
+    assert_eq!(form_suggestion(&p, "blank").0, Some(Decision::Form(0)));
+    assert!(left_holds(&p));
+    p.close().unwrap();
+}
+
+/// The key sheet of version `v` (0 = A, 1 = B) with the answers of version `of`, scan `seed`.
+fn key_sheet(dir: &Path, v: u8, of: u8, seed: u64) -> PathBuf {
+    let answers: Vec<Option<u8>> = (0..N).map(|q| Some(key(of, q))).collect();
+    let marker = ["0", "9"][usize::from(v)].repeat(10);
+    let marks = Marks::new(&answers, &marker, Some(v));
+    write(
+        dir,
+        &format!("key-{v}.png"),
+        &png(&sheet(&iau(), &marks, seed)),
+    )
+}
+
+/// Key sheets that a key file replaced count for nothing, and none is a student's, also when it is
+/// scanned again. Regression: the next run still judged the version of a sheet by them, here by the
+/// keys of the two versions the wrong way round.
+#[test]
+fn a_sheet_without_a_version_is_judged_by_the_key_file_that_replaced_the_key_sheets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scans = write_stack(&tmp.path().join("scans"));
+    let out = tmp.path().join("out");
+    let mut inputs = only(&scans, &["a", "b"]);
+    let keys = tmp.path().join("keys");
+    inputs.extend([(0, 90), (1, 91)].map(|(v, seed)| key_sheet(&keys, v, 1 - v, seed)));
+    let mut def = exam(&["A", "B"], true);
+    let right = keys_of(&def);
+    def.key = KeySource::None;
+    let mut p = grade(&def, &inputs, &out, 2);
+    assert!(p.session.key_unconfirmed());
+    p.replace_key(right, None, None).unwrap();
+    let mut more = only(&scans, &["blank"]);
+    more.push(key_sheet(&tmp.path().join("again"), 0, 1, 92));
+    p.add_scans(&more, &options(&out, 2), &|_| {}).unwrap();
+    assert_eq!(form_suggestion(&p, "blank").0, Some(Decision::Form(0)));
+    assert_eq!(p.session.booklets.len(), 3, "the key sheets stay out");
+    p.close().unwrap();
+}
+
 #[test]
 fn a_sheet_without_a_version_is_inferred_while_key_sheets_wait_for_confirmation() {
     let tmp = tempfile::tempdir().unwrap();
@@ -569,19 +697,8 @@ fn a_sheet_without_a_version_is_inferred_while_key_sheets_wait_for_confirmation(
     let mut inputs = only(&scans, &["a", "b", "blank", "unclear"]);
     // Key sheets for A and B in the stack whose rows are the shared key: the versions look
     // identical, but the key sheets may still change them until they are confirmed.
-    let e = iau();
-    let shared: Vec<Option<u8>> = (0..N).map(|q| Some(key(0, q))).collect();
-    for (k, marker) in ["0000000000", "9999999999"].iter().enumerate() {
-        inputs.push(write(
-            &tmp.path().join("keys"),
-            &format!("key-{k}.png"),
-            &png(&sheet(
-                &e,
-                &Marks::new(&shared, marker, Some(k as u8)),
-                90 + k as u64,
-            )),
-        ));
-    }
+    let keys = tmp.path().join("keys");
+    inputs.extend([(0, 90), (1, 91)].map(|(v, seed)| key_sheet(&keys, v, 0, seed)));
     let p = grade(
         &identical_exam(&["A", "B"], true),
         &inputs,

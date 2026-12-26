@@ -1607,20 +1607,26 @@ impl Tx<'_> {
         Ok(())
     }
 
-    /// Stores a score run (derived, persisted; `ScoreRunComputed`). Idempotent by Run ID.
+    /// Stores a score run (derived, persisted; `ScoreRunComputed`). Idempotent by Run ID, which
+    /// says nothing of the order of the rows: a rescan can change it.
     pub fn put_score_run(&mut self, exam: &ExamId, run: &ScoreRun, actor: &Actor) -> Result<bool> {
         let blob = serde_json::to_vec(run)?;
         let sha = jcs::sha384_hex(&blob);
-        let existing: Option<String> = self
+        let existing: Option<(String, Vec<u8>)> = self
             .conn()
             .query_row(
-                "SELECT results_sha384 FROM score_run WHERE run_id = ?1",
+                "SELECT results_sha384, results FROM score_run WHERE run_id = ?1",
                 [&run.run_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(s) = existing {
-            return if s == sha {
+        if let Some((s, stored)) = existing {
+            let by_booklet = |r: &ScoreRun| {
+                let mut rows = r.students.clone();
+                rows.sort_by_key(|x| x.booklet);
+                rows
+            };
+            return if s == sha || by_booklet(&serde_json::from_slice(&stored)?) == by_booklet(run) {
                 Ok(false)
             } else {
                 Err(StoreError::Conflict(format!(

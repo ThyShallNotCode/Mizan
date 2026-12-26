@@ -846,14 +846,16 @@ pub fn grade_into(
     let mut stack_notes = Vec::new();
     if def.key_sheets.detect_in_stack {
         let mut by_digits: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-        let mut found = std::collections::BTreeSet::new();
-        for (i, r) in reads.iter().enumerate() {
-            let Ok(Some(r)) = r else {
-                continue;
-            };
-            if is_declared[i] || tasks[i].duplicate_of.is_some() {
-                continue;
-            }
+        let mut found: BTreeMap<usize, &PageRead> = BTreeMap::new();
+        // The version and number printed on a sheet: all its pages have them, and so do its
+        // photocopies, which a student's sheet with the same ones gives away.
+        let printed = |r: &PageRead| serial_hint(&r.code_serial).map(|s| (r.code_form, s));
+        let mut students = std::collections::BTreeSet::new();
+        let in_stack: Vec<(usize, &PageRead)> = (reads.iter().enumerate())
+            .filter(|(i, _)| !is_declared[*i] && tasks[*i].duplicate_of.is_none())
+            .filter_map(|(i, r)| Some((i, r.as_ref().ok()?.as_ref()?)))
+            .collect();
+        for &(i, r) in &in_stack {
             let digits = r
                 .student_id
                 .as_ref()
@@ -868,16 +870,38 @@ pub fn grade_into(
                 m
             });
             if crate::keysheet::is_stack_key_sheet(r, markers) {
-                found.insert(i);
+                found.insert(i, r);
+            } else if r.student_id.is_some() {
+                students.extend(printed(r));
             }
         }
+        let of_one_sheet = |r: &PageRead| printed(r).filter(|p| !students.contains(p));
+        // Once a key file has replaced the key sheets, a page that comes later is none, unless it
+        // is one of them scanned again.
+        if let Some(s) = prior_run.filter(|s| s.key_sheets.superseded) {
+            found.retain(|&i, r| {
+                let again = |k: &PageRead| {
+                    (k.page_no, printed(k)) == (r.page_no, printed(r))
+                        && (of_one_sheet(r).is_some() || reads_agree(k, r))
+                };
+                let same = |p: &PageState| {
+                    p.page_id == tasks[i].page_id || p.read.as_ref().is_some_and(again)
+                };
+                let mut sheets = s.pages.iter().filter(|p| p.status == PageStatus::KeySheet);
+                sheets.any(same)
+            });
+        }
+        // A key sheet's other pages have no student number to bubble a marker in.
+        let of_keys: Vec<_> = found.values().filter_map(|r| of_one_sheet(r)).collect();
+        let theirs = |r: &PageRead| of_one_sheet(r).is_some_and(|p| of_keys.contains(&p));
+        found.extend(in_stack.iter().filter(|(_, r)| theirs(r)).copied());
         if !found.is_empty() {
             let affected: Vec<(bool, Option<u32>)> = slices
                 .iter()
-                .filter(|(_, idx)| idx.iter().any(|i| found.contains(i)))
+                .filter(|(_, idx)| idx.iter().any(|i| found.contains_key(i)))
                 .map(|(k, _)| *k)
                 .collect();
-            key_pages.extend(found);
+            key_pages.extend(found.into_keys());
             let mut redo = std::collections::BTreeSet::new();
             for k in affected {
                 let idx = &slices[&k];
@@ -1033,6 +1057,7 @@ pub fn grade_into(
     let mut key_sheets = crate::model::KeySheets {
         sheets: crate::keysheet::collect(def, &pages, &source_infos, &is_declared, &beyond),
         notes: stack_notes,
+        superseded: prior_run.is_some_and(|p| p.key_sheets.superseded),
         ..Default::default()
     };
     crate::keysheet::refresh_pending(&mut key_sheets);
@@ -1069,7 +1094,16 @@ pub fn grade_into(
     progress(&Progress::Stage("scoring"));
     let t_sc = Instant::now();
     let mut exam_exceptions = Vec::new();
-    let mut key = resolve_key(def, &mut booklets, &mut exam_exceptions, &key_sheets)?;
+    let own_items = prior_run
+        .and_then(|p| p.key.as_ref())
+        .is_some_and(|k| !k.shared_items);
+    let mut key = resolve_key(
+        def,
+        &mut booklets,
+        &mut exam_exceptions,
+        &key_sheets,
+        own_items,
+    )?;
     if let Some(p) = prior_run {
         let next = store
             .as_ref()
@@ -1083,7 +1117,7 @@ pub fn grade_into(
             &mut exam_exceptions,
             &source_infos,
             &pages,
-        );
+        )?;
     }
     // Never scored from an unconfirmed key-sheet key: the run is held (SCO-003 BLOCKER).
     if key_sheets.pending {
@@ -1109,19 +1143,18 @@ pub fn grade_into(
     // ---- Review queue (an appended batch carries the earlier run's decisions over).
     let labels = def.option_labels();
     let digits: Vec<String> = (0..10).map(|d| d.to_string()).collect();
-    if let Some(p) = prior_run {
-        crate::append::mark_conflicts(p, &mut session);
-    }
+    let fresh = prior_run.map(|p| crate::append::mark_conflicts(p, &mut session));
     session.review.items = build_queue(&session, &labels, &digits);
-    if let Some(p) = prior_run {
-        let (_, ids) = crate::append::carry_review(p, &mut session);
+    crate::review::propose_decided(&mut session);
+    if let (Some(p), Some(fresh)) = (prior_run, fresh) {
+        let (_, ids) = crate::append::carry_review(p, &mut session, &fresh);
         // Earlier review events stay in the history, sealed (their decisions now belong to
-        // this run's items).
+        // this run's items; 0 for one that is no question any more).
         session.review.history = p.review.history.clone();
         for r in &mut session.review.history {
-            r.item = ids.get(&r.item).copied().unwrap_or(r.item);
+            r.item = ids.get(&r.item).copied().unwrap_or(0);
             for c in &mut r.changes {
-                c.item = ids.get(&c.item).copied().unwrap_or(c.item);
+                c.item = ids.get(&c.item).copied().unwrap_or(0);
             }
         }
         session.review.sealed = session.review.history.len();
@@ -1307,8 +1340,8 @@ fn abstentions(r: &PageRead) -> usize {
 }
 
 /// Two reads of one sheet agree (§7.4): every answer auto-accepted in both has the same
-/// response, and the student-ID columns and the bubbled form agree wherever both read them
-/// confidently. Abstentions never disagree.
+/// response, the student-ID columns and the bubbled form agree wherever both read them
+/// confidently, and both are printed for the same version. Abstentions never disagree.
 fn reads_agree(a: &PageRead, b: &PageRead) -> bool {
     let by_q: BTreeMap<u16, &omr_model::QuestionOutcome> =
         a.questions.iter().map(|q| (q.question, q)).collect();
@@ -1333,7 +1366,7 @@ fn reads_agree(a: &PageRead, b: &PageRead) -> bool {
         (Some(x), Some(y)) => !(x.confident && y.confident) || x.response == y.response,
         _ => true,
     };
-    answers && id && form
+    answers && id && form && a.code_form == b.code_form
 }
 
 /// Copies of one sheet (in canonical order) grouped by agreement: each group is one reading
@@ -1387,7 +1420,8 @@ fn collate(
     let multi_page = rec.page_count() > 1;
     let page_no = |pages: &[PageState], i: usize| pages[i].read.as_ref().map_or(1, |r| r.page_no);
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut held: Vec<(usize, u32)> = Vec::new();
+    // (page held out, the number it shares, the page graded instead).
+    let mut held: Vec<(usize, u32, usize)> = Vec::new();
     // (superseded page, the page graded instead).
     let mut superseded: Vec<(usize, usize)> = Vec::new();
     let mut by_serial: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -1440,6 +1474,12 @@ fn collate(
         }
     }
     for (s, idx) in by_serial {
+        // Older builds (v0.1.0-preview.4 and before) print the sheets of two versions with the
+        // same numbers: they are two students' sheets, so only the pages of one are graded.
+        let form = |i: usize| pages[i].read.as_ref().and_then(|r| r.code_form);
+        let first = idx[0];
+        let (idx, other): (Vec<_>, Vec<_>) = idx.iter().partition(|&&i| form(i) == form(first));
+        held.extend(other.into_iter().map(|i: usize| (i, s, first)));
         let mut by_page: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
         for i in idx {
             by_page.entry(page_no(pages, i)).or_default().push(i);
@@ -1453,7 +1493,7 @@ fn collate(
             // Copies that disagree with the graded one are held out (never a second booklet
             // with the same serial).
             for (r, sup) in reading {
-                held.extend(std::iter::once(r).chain(sup).map(|i| (i, s)));
+                held.extend(std::iter::once(r).chain(sup).map(|i| (i, s, kept)));
             }
         }
         g.sort_unstable();
@@ -1494,25 +1534,44 @@ fn collate(
     }
     // Canonical order: by the first page (pages are in content order).
     groups.sort_by_key(|g| g[0]);
-    for &(i, serial) in &held {
+    let version = |p: &PageState| {
+        let f = p.read.as_ref()?.code_form?;
+        labels.get(usize::from(f.0).checked_sub(1)?).cloned()
+    };
+    for &(i, serial, kept) in &held {
+        let (reason, detail) = match (version(&pages[i]), version(&pages[kept])) {
+            (Some(this), Some(graded)) if this != graded => (
+                TWO_SHEETS,
+                format!(
+                    "sheet {serial} of version {this} and sheet {serial} of version {graded} have \
+                     one number, so only the one of version {graded} is graded, this one is held \
+                     out: grade the scans again, those of each version as an exam of its own (omr \
+                     grade --reuse-exam-id)"
+                ),
+            ),
+            _ => (
+                "marks_differ",
+                format!(
+                    "booklet {serial} page {} was scanned again and the marks differ; another \
+                     copy is graded, this one is held out (keep it as not exam material, or \
+                     rescan and grade again without the wrong copy)",
+                    page_no(pages, i)
+                ),
+            ),
+        };
         let p = &mut pages[i];
         p.status = PageStatus::Unattributed;
         let id = p.page_id.clone();
         if let Some(r) = p.read.as_mut() {
             r.exceptions.push(
                 Exception::must("COL-004", Severity::Error, Scope::Booklet)
-                    .with_sub_reason("marks_differ")
+                    .with_sub_reason(reason)
                     .with_target(Target {
                         page: Some(id),
                         booklet: Some(serial),
                         ..Target::default()
                     })
-                    .with_detail(format!(
-                        "booklet {serial} page {} was scanned again and the marks differ; the \
-                         first copy is graded, this one is held out (keep it as not exam \
-                         material, or rescan and grade again without the wrong copy)",
-                        r.page_no
-                    )),
+                    .with_detail(detail),
             );
         }
     }
@@ -1747,6 +1806,9 @@ fn serial_hint(code_serial: &Option<u32>) -> Option<u32> {
     code_serial.filter(|&s| s > 0)
 }
 
+/// COL-004 sub-reason: one number on two sheets, of two versions. Each is another student's.
+pub const TWO_SHEETS: &str = "tracker_collision";
+
 /// Sub-reason of the batch CAP-003 WARN that says a batch holds phone photos (§8.10).
 pub const PHONE_UNCALIBRATED: &str = "phone_uncalibrated";
 
@@ -1873,13 +1935,13 @@ fn identify(
         Some(r) => omr_identity::assign_batch(&items, r, &prior, &policy),
         None => omr_identity::assign_rosterless(&items),
     };
-    let by_id: BTreeMap<String, usize> = booklets
+    let by_id: BTreeMap<String, (usize, String)> = booklets
         .iter()
         .enumerate()
-        .map(|(i, b)| (b.booklet_id.clone(), i))
+        .map(|(i, b)| (b.booklet_id.clone(), (i, b.label())))
         .collect();
     for a in &outcome.booklets {
-        let Some(&bi) = by_id.get(&a.booklet) else {
+        let Some(&(bi, _)) = by_id.get(&a.booklet) else {
             continue;
         };
         let b = &mut booklets[bi];
@@ -1902,6 +1964,12 @@ fn identify(
                 if &dk.0 == k {
                     let mut e = e.clone();
                     e.target.booklet = Some(b.serial);
+                    // The engine lists the booklets by their IDs: a reviewer knows their labels.
+                    if let Some((said, ids)) = e.detail.rsplit_once(": ") {
+                        let label = |id| by_id.get(id).map_or(id, |(_, l)| l.as_str());
+                        let names: Vec<&str> = ids.split(", ").map(label).collect();
+                        e.detail = format!("{said}: {}", names.join(", "));
+                    }
                     exceptions.push(e);
                 }
             }
@@ -2006,12 +2074,14 @@ pub fn provided_key(
 /// The key in force, form inference and the related exceptions (§10.3). Versions read from
 /// key sheets that are not confirmed take the key sheets' rows (§10.1; held, never scored until
 /// the instructor confirms them); form inference of undeclared booklets uses them as a
-/// proposal only (refreshed at confirmation).
+/// proposal only (refreshed at confirmation). `own_items`: the exam was graded with items of
+/// their own for the versions, and keeps them.
 fn resolve_key(
     def: &ExamDefinition,
     booklets: &mut [Booklet],
     exam_exceptions: &mut Vec<Exception>,
     key_sheets: &crate::model::KeySheets,
+    own_items: bool,
 ) -> Result<Option<EffectiveKey>, AppError> {
     let n = usize::from(def.questions);
     let (points, form_points) = EffectiveKey::points_from(def);
@@ -2042,10 +2112,14 @@ fn resolve_key(
     };
     // Identical versions (the same key, points and mapping on every one, §10.3): a booklet
     // that declares no version is scored under the shared key and counted (SCO-005
-    // `identical_forms`, INFO), never queued. Not while key sheets wait for confirmation, which
-    // may still make the versions differ, and not in definitions saved before the backstops.
-    let identical =
-        def.hold_undeclared_versions && !k.inferred && k.shared_items && !key_sheets.pending;
+    // `identical_forms`, INFO), never queued. Not while key sheets wait for confirmation, or
+    // in an exam whose versions have items of their own: they may still differ, by the next
+    // key. And not in definitions saved before the backstops.
+    let identical = def.hold_undeclared_versions
+        && !k.inferred
+        && k.shared_items
+        && !key_sheets.pending
+        && !own_items;
     let inf = infer::infer_forms(booklets, &k.forms, n, def.options);
     for (b, inf) in booklets.iter_mut().zip(inf) {
         b.inference = inf.clone();

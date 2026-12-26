@@ -25,18 +25,18 @@
 mod common;
 
 use common::*;
-use omr_app::model::{PageStatus, ResponseStatus};
+use omr_app::model::{PageStatus, ResponseStatus, Session};
 use omr_app::review::{Lane, ReviewReason};
 use omr_app::{
-    Action, Decision, ExamDefinition, ExamProject, FormKey, IdSchemeChoice, ItemKind, KeySource,
-    RosterStudent, TemplateChoice,
+    Action, Decision, ExamDefinition, ExamProject, FormKey, IdSchemeChoice, ItemKind, ItemState,
+    KeySource, ReviewItem, RosterStudent, TemplateChoice,
 };
 use omr_forms::legacy::LegacyField;
 use omr_forms::{ExamKey, Template, TemplateSpec};
 use omr_imaging::GrayImage;
 use omr_model::{CancelMode, ExamId, Response, Severity};
 use omr_scoring::AssessmentStatus;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const N: u16 = 29;
@@ -448,7 +448,7 @@ fn a_scan_this_user_may_not_read_is_said_in_words() {
         e.to_string(),
         format!(
             "input: key sheet {}: {why}; check the path or rescan the key sheet",
-            refused.display()
+            omr_app::export::mask_numbers(&refused.display().to_string())
         )
     );
 }
@@ -1513,26 +1513,855 @@ fn a_cleaner_rescan_in_a_later_batch_never_silently_replaces_a_reviewers_decisio
     resolve_with_truth(&mut p, id, Decision::Option(light));
     let r = p.add_scans(&[day2], &options(&out, 2), &|_| {}).unwrap();
     assert_eq!(r.conflicts, 1, "{r:?}");
-    let bi = p
-        .session
-        .booklets
-        .iter()
-        .position(|b| b.student() == Some(student(1).as_str()))
-        .unwrap();
-    assert_eq!(source_of(&p, bi), "b-s01-rescan.png");
-    let qs = &p.session.booklets[bi].questions[3];
-    assert_eq!(
-        (qs.status, &qs.current),
-        (ResponseStatus::Pending, &Response::Single(light))
-    );
-    assert!(
-        p.queue(Some(Lane::Marks))
+    let rescanned = |p: &ExamProject| {
+        let bi = (p.session.booklets.iter())
+            .position(|b| b.student() == Some(student(1).as_str()))
+            .unwrap();
+        assert_eq!(source_of(p, bi), "b-s01-rescan.png");
+        bi
+    };
+    let kept_and_asked = |p: &ExamProject| {
+        let bi = rescanned(p);
+        let qs = &p.session.booklets[bi].questions[3];
+        assert_eq!(
+            (qs.status, &qs.current),
+            (ResponseStatus::Pending, &Response::Single(light))
+        );
+        assert_eq!(result(p, bi).0, AssessmentStatus::Provisional);
+        incremental_equals_rebuild(p);
+        p.store().unwrap().verify().unwrap();
+        let q = p.queue(Some(Lane::Marks));
+        let asked = q
             .iter()
-            .any(|i| i.code == "SYS-032" && i.booklet == Some(bi))
+            .find(|i| i.code == "SYS-032" && i.booklet == Some(bi));
+        let asked = asked.expect("the answer is asked about");
+        let read = char::from(b'A' + answers(1)[3].unwrap());
+        let says = format!("the re-run reads {read};");
+        assert!(asked.detail.starts_with(&says), "{}", asked.detail);
+        assert_eq!(asked.suggestion, Some(Decision::Option(light)));
+        asked.id
+    };
+    let asked = kept_and_asked(&p);
+    // Answered as a group only with the answers that this run reads alike.
+    let mut s = p.session.clone();
+    let group = |s: &Session| {
+        let (bi, labels) = (rescanned(&p), s.definition.option_labels());
+        let ex = &s.booklets[bi].questions[3].recognized.exceptions;
+        let e = ex.iter().find(|e| e.code == "SYS-032").unwrap();
+        omr_app::review::mark_item(s, bi, 3, e, &labels).group_key
+    };
+    let read_alike = group(&s);
+    let asked = s.review.items.iter().find(|i| i.id == asked);
+    assert_eq!(asked.map(|i| i.group_key), Some(read_alike));
+    s.booklets[rescanned(&p)].questions[3].recognized.response = Response::Blank;
+    assert_ne!(group(&s), read_alike);
+    // The log says that the answer stands where the new scan reads otherwise.
+    let log = p.store().unwrap().reader().all_corrections().unwrap();
+    let (kept, read) = (log.last().unwrap(), answers(1)[3].unwrap());
+    assert_eq!(
+        (&kept.old, &kept.new, &*kept.reason_code),
+        (
+            &Response::Single(read),
+            &Response::Single(light),
+            "RESCAN_REPLACED"
+        )
     );
-    assert_eq!(result(&p, bi).0, AssessmentStatus::Provisional);
-    incremental_equals_rebuild(&p);
-    p.store().unwrap().verify().unwrap();
+    let mut p = reopened(p);
+    // An older build left the question with what its run reads as the proposal.
+    let old = p.session.review.items.iter_mut();
+    for i in old.filter(|i| i.code == "SYS-032") {
+        i.suggestion = Some(Decision::Option(answers(1)[3].unwrap()));
+    }
+    p.save().unwrap();
+    let mut p = reopened(p);
+    kept_and_asked(&p);
+    // More scans before anyone answers: the reviewer's answer is still kept and asked about.
+    let (day3, day4) = (dir.path().join("day3"), dir.path().join("day4"));
+    write_sheet(&day3, 4, false);
+    p.add_scans(&[day3], &options(&out, 2), &|_| {}).unwrap();
+    let id = kept_and_asked(&p);
+    // So it is when an answer that an older build recorded is undone.
+    let asked = p.session.review.item_mut(id).unwrap();
+    asked.suggestion = Some(Decision::Option(answers(1)[3].unwrap()));
+    resolve_with_truth(&mut p, id, Decision::Option(light));
+    let mut p = reopened(p);
+    p.undo().unwrap();
+    assert_eq!(kept_and_asked(&p), id);
+    // Answered, it stands through the next scans and is not asked again.
+    resolve_with_truth(&mut p, id, Decision::Option(light));
+    write_sheet(&day4, 5, false);
+    let r = p.add_scans(&[day4], &options(&out, 2), &|_| {}).unwrap();
+    assert_eq!((r.carried_over, r.conflicts), (1, 0), "{r:?}");
+    let p = reopened(p);
+    let qs = &p.session.booklets[rescanned(&p)].questions[3];
+    assert_eq!(qs.current, Response::Single(light));
+    assert!(p.queue(None).is_empty());
+}
+
+/// Closes the exam and opens it again, as it was left.
+fn reopened(p: ExamProject) -> ExamProject {
+    let (root, booklets) = (p.root().unwrap(), p.session.booklets.clone());
+    p.close().unwrap();
+    let q = ExamProject::open(&root, "principal:test").unwrap();
+    assert_eq!(q.session.booklets, booklets);
+    q
+}
+
+/// Sheet `k` with student `number`'s number, its last digit left out when `blank`.
+fn numbered(k: u16, number: u16, blank: bool) -> Marks {
+    let mut m = Marks::new(&answers(k), &student(number), Some((k % 2) as u8));
+    if blank {
+        m.id[9].clear();
+    }
+    m
+}
+
+/// Writes sheets (file name, marks, seed of the scan) to a folder.
+fn put(dir: &Path, sheets: &[(&str, Marks, u64)]) {
+    for (name, m, seed) in sheets {
+        write(dir, name, &png(&sheet(&iau(), m, *seed)));
+    }
+}
+
+fn students(ks: &[u16]) -> Vec<RosterStudent> {
+    let on = |k: &u16| RosterStudent {
+        id: student(*k),
+        name: format!("Student {k}"),
+        name_ar: String::new(),
+        section: "101".into(),
+        numeric_cell: false,
+    };
+    ks.iter().map(on).collect()
+}
+
+/// Grades the scans in `day1` of `dir`.
+fn graded(def: &ExamDefinition, dir: &Path) -> ExamProject {
+    grade(def, &[dir.join("day1")], &dir.join("out"), 2)
+}
+
+/// Adds the scans of a day (day 1 again is one more run, without a new scan). Returns the
+/// decisions carried over and the ones asked about again.
+fn add(p: &mut ExamProject, dir: &Path, day: &str) -> (usize, usize) {
+    let o = options(&dir.join("out"), 2);
+    let r = p.add_scans(&[dir.join(day)], &o, &|_| {}).unwrap();
+    (r.carried_over, r.conflicts)
+}
+
+/// Answers the open question about a sheet's student: student `k`, or none.
+fn give(p: &mut ExamProject, sheet: &str, k: Option<u16>) {
+    let queue = p.queue(Some(Lane::Identity));
+    let mut of_sheet = queue
+        .iter()
+        .filter(|i| source_of(p, i.booklet.unwrap()) == sheet);
+    let id = of_sheet.next().expect("the sheet is asked about").id;
+    let a = Action::Resolve {
+        decision: k.map_or(Decision::NotOnRoster, |k| Decision::Student(student(k))),
+        accepted_suggestion: false,
+        note: String::new(),
+    };
+    let why = ReviewReason::code("ID_CORRECTION");
+    p.apply_with_reason(id, a, Some(why)).unwrap();
+}
+
+/// The sheets whose student is asked about, with the question's code. A sheet that keeps its
+/// student has one such question; it proposes the student, who is the first candidate, once. One
+/// who is not on the roster is neither proposed nor a candidate: that answer would be refused.
+#[track_caller]
+fn assert_asked(p: &ExamProject, want: &[(&str, &str)]) {
+    let asked: BTreeSet<_> = (p.queue(Some(Lane::Identity)).iter())
+        .map(|i| (source_of(p, i.booklet.unwrap()), i.code.clone()))
+        .collect();
+    let want = want.iter().map(|(s, c)| (s.to_string(), c.to_string()));
+    assert_eq!(asked, want.collect());
+    let queue = p.queue(Some(Lane::Identity));
+    for i in &queue {
+        assert!(!i.detail.contains("bk-"), "{}", i.detail);
+        // One answer for a group never changes a student that was decided otherwise, nor settles
+        // a sheet that is asked about for another reason.
+        let mut again = queue.iter().filter(|o| o.code == "SYS-032");
+        let whose = |o: &ReviewItem| p.session.booklets[o.booklet.unwrap()].student();
+        let same = |o: &ReviewItem| (whose(o), &o.detail) == (whose(i), &i.detail);
+        assert!(i.code != "SYS-032" || again.all(|o| o.group_key != i.group_key || same(o)));
+    }
+    for i in queue.iter().filter(|i| i.code == "SYS-032") {
+        let id = &p.session.booklets[i.booklet.unwrap()].identity;
+        let questions = id.exceptions.iter().filter(|e| e.code == "SYS-032");
+        assert_eq!(questions.count(), 1);
+        let kept = id.student.clone();
+        let listed = |s: &String| id.candidates.iter().filter(|c| c.0 == *s).count();
+        let on = |s: &String| {
+            let roster = p.session.definition.roster.as_ref();
+            roster.is_none_or(|r| r.iter().any(|r| r.id == *s))
+        };
+        if kept.as_ref().is_some_and(|s| !on(s)) {
+            assert_eq!(kept.as_ref().map(listed), Some(0), "{:?}", id.candidates);
+            assert_eq!(i.suggestion, None);
+            assert!(i.detail.contains("is not on the roster"), "{}", i.detail);
+            continue;
+        }
+        assert_eq!(kept.as_ref().map_or(1, listed), 1, "{:?}", id.candidates);
+        let first = id.candidates.first().map(|c| c.0.clone());
+        assert!(kept.is_none() || kept == first, "{:?}", id.candidates);
+        let proposal = kept.map_or(Decision::NotOnRoster, Decision::Student);
+        assert_eq!(i.suggestion.as_ref(), Some(&proposal));
+    }
+}
+
+#[test]
+fn a_student_given_by_hand_whose_own_sheet_comes_later_is_asked_about_on_both_sheets() {
+    // Day 1: a reviewer gives sheet 2, whose number is not whole, student 5, and one of two
+    // sheets with number 1 is settled. Day 2 brings student 5's own sheet: two sheets never
+    // count for one student unasked, and either can keep the student.
+    let light = |mut m: Marks| {
+        m.light.push(bubble(&iau(), LegacyField::Answers, 0, 4));
+        m
+    };
+    let day1 = [
+        ("s01.png", numbered(1, 1, false), 301),
+        ("s01-same.png", light(numbered(3, 1, false)), 303),
+        ("s02.png", light(numbered(2, 2, true)), 302),
+    ];
+    let day3 = [
+        ("s01-same-again.png", numbered(3, 1, false), 403),
+        ("s05-more.png", numbered(9, 5, false), 309),
+    ];
+    for own_keeps in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        put(&dir.join("day1"), &day1);
+        put(&dir.join("day2"), &[("s05.png", marks(5), 305)]);
+        put(&dir.join("day3"), &day3);
+        let mut p = graded(&definition(), dir);
+        let mut marks = p.queue(Some(Lane::Marks)).into_iter();
+        let mark = marks.find(|i| source_of(&p, i.booklet.unwrap()) == "s02.png");
+        let mark = mark.unwrap().id;
+        resolve_with_truth(&mut p, mark, Decision::Option(answers(2)[0].unwrap()));
+        give(&mut p, "s02.png", Some(5));
+        give(&mut p, "s01.png", Some(1));
+        // Both are asked about, also when more scans come before anyone answers.
+        let same = ("s01-same.png", "IDN-005");
+        for day in ["day2", "day1"] {
+            assert_eq!(add(&mut p, dir, day), (2, 1), "{day}");
+            assert_asked(&p, &[same, ("s02.png", "SYS-032"), ("s05.png", "IDN-005")]);
+            // Each question names the other sheet.
+            let named = |sheet: &str| {
+                let q = p.queue(Some(Lane::Identity));
+                let mut q = q.iter().map(|i| (i.booklet.unwrap(), &i.detail));
+                let (bi, why) = q.find(|(bi, _)| source_of(&p, *bi) == sheet).unwrap();
+                (p.session.booklets[bi].label(), why.clone())
+            };
+            let ((given, why), (own, own_why)) = (named("s02.png"), named("s05.png"));
+            assert!(
+                why.contains(&own) && own_why.contains(&given),
+                "{why}; {own_why}"
+            );
+            for b in &p.session.booklets {
+                if b.student() == Some(student(5).as_str()) {
+                    assert_eq!(b.identity.status, omr_identity::IdentityStatus::Review);
+                }
+            }
+            // They are asked about already: the release waits for the answers only.
+            let why = p.session.release_blocked().unwrap();
+            assert!(!why.contains("count for one student"), "{why}");
+        }
+        // Answered for one of the two, only the other is asked about again; for both, neither is.
+        let mut both = [("s02.png", "SYS-032"), ("s05.png", "IDN-005")];
+        if own_keeps {
+            both.reverse();
+        }
+        let [keeps, other] = both;
+        give(&mut p, keeps.0, Some(5));
+        add(&mut p, dir, "day1");
+        assert_asked(&p, &[same, other]);
+        give(&mut p, other.0, None);
+        give(&mut p, same.0, None);
+        add(&mut p, dir, "day1");
+        assert_asked(&p, &[]);
+        // One more sheet of the student, or a cleaner scan of the sheet that did not get the
+        // student, is a new question on both sheets, and can have the student.
+        add(&mut p, dir, "day3");
+        let (more, again) = (
+            ("s05-more.png", "IDN-005"),
+            ("s01-same-again.png", "SYS-032"),
+        );
+        let given = [(keeps.0, "SYS-032"), ("s01.png", "SYS-032")];
+        assert_asked(&p, &[more, again, given[0], given[1]]);
+        // An older build left them as one group.
+        let old = p.session.review.items.iter_mut();
+        old.filter(|i| i.code == "SYS-032")
+            .for_each(|i| i.group_key = 0);
+        p.save().unwrap();
+        let mut p = reopened(p);
+        assert_asked(&p, &[more, again, given[0], given[1]]);
+        give(&mut p, more.0, Some(5));
+        give(&mut p, keeps.0, None);
+        give(&mut p, again.0, Some(1));
+        give(&mut p, "s01.png", None);
+        let root = p.root().unwrap();
+        p.close().unwrap();
+        let p = ExamProject::open(&root, "principal:test").unwrap();
+        for (bi, b) in p.session.booklets.iter().enumerate() {
+            let sheet = source_of(&p, bi);
+            let whose = match sheet.as_str() {
+                "s01-same-again.png" => Some(student(1)),
+                "s05-more.png" => Some(student(5)),
+                _ => None,
+            };
+            assert_eq!(b.student(), whose.as_deref(), "{sheet}");
+        }
+    }
+}
+
+#[test]
+fn a_student_given_by_hand_is_asked_about_again_while_another_sheet_can_have_them() {
+    let exam = |sheets: &[(&str, Marks, u64)], roster: &[u16]| {
+        let tmp = tempfile::tempdir().unwrap();
+        put(&tmp.path().join("day1"), sheets);
+        let mut def = definition();
+        def.roster = (!roster.is_empty()).then(|| students(roster));
+        let p = graded(&def, tmp.path());
+        (tmp, p)
+    };
+    let two_and_blank = [
+        ("s01.png", numbered(1, 1, false), 301),
+        ("s01-same.png", numbered(3, 1, false), 303),
+        ("s02.png", numbered(2, 2, true), 302),
+    ];
+    // Two open sheets have the number: as long as sheet 2 keeps the student, neither can.
+    let (tmp, mut p) = exam(&two_and_blank, &[]);
+    give(&mut p, "s02.png", Some(1));
+    add(&mut p, tmp.path(), "day1");
+    let two = [("s01.png", "IDN-005"), ("s01-same.png", "IDN-005")];
+    assert_asked(&p, &[two[0], two[1], ("s02.png", "SYS-032")]);
+    give(&mut p, "s01.png", Some(1));
+    // Both are settled as nobody's: no question.
+    let (tmp, mut p) = exam(&two_and_blank, &[]);
+    give(&mut p, "s01.png", None);
+    give(&mut p, "s01-same.png", None);
+    give(&mut p, "s02.png", Some(1));
+    add(&mut p, tmp.path(), "day1");
+    assert_asked(&p, &[]);
+    // Either of the two is given to student 5, the other to student 1. When student 5's own
+    // sheet comes, the question is about student 5 only, run after run.
+    for (five, one) in [("s01-same.png", "s01.png"), ("s01.png", "s01-same.png")] {
+        let (tmp, mut p) = exam(&two_and_blank[..2], &[]);
+        give(&mut p, five, Some(5));
+        give(&mut p, one, Some(1));
+        put(&tmp.path().join("day2"), &[("s05.png", marks(5), 305)]);
+        for day in ["day2", "day1"] {
+            add(&mut p, tmp.path(), day);
+            assert_asked(&p, &[(five, "SYS-032"), ("s05.png", "IDN-005")]);
+        }
+        // Marked to be scanned again, it stays marked when one more sheet of student 5 comes.
+        let again = |p: &ExamProject| {
+            let q = p.queue(None);
+            let i = q.iter().find(|i| i.code == "SYS-032").unwrap();
+            (i.id, i.state)
+        };
+        // Another student needs a reason; the refusal shows no whole student number.
+        let other = Action::Resolve {
+            decision: Decision::Student(student(2)),
+            accepted_suggestion: false,
+            note: String::new(),
+        };
+        let e = p.apply(again(&p).0, other).unwrap_err().to_string();
+        let shown = [2, 5].map(|k| e.contains(&student(k)));
+        assert!(e.contains("give a reason") && shown == [false; 2], "{e}");
+        p.apply(again(&p).0, Action::AddToRescan).unwrap();
+        let more = ("s05-more.png", numbered(9, 5, false), 309);
+        put(&tmp.path().join("day3"), &[more]);
+        add(&mut p, tmp.path(), "day3");
+        assert_eq!(again(&p).1, ItemState::Rescan);
+    }
+    // Only the student is asked about again: that the sheet is blank stays accepted.
+    let mut blank = numbered(6, 6, true);
+    blank.answers.fill(Vec::new());
+    let (tmp, mut p) = exam(&[("s06.png", blank, 306)], &[]);
+    let is_blank = |p: &ExamProject| {
+        let q = p.queue(None);
+        q.iter().find(|i| i.code == "MRK-015").map(|i| i.id)
+    };
+    let accept = Action::Resolve {
+        decision: Decision::Acknowledge,
+        accepted_suggestion: true,
+        note: String::new(),
+    };
+    p.apply(is_blank(&p).unwrap(), accept).unwrap();
+    give(&mut p, "s06.png", Some(5));
+    put(&tmp.path().join("day2"), &[("s05.png", marks(5), 305)]);
+    add(&mut p, tmp.path(), "day2");
+    assert_asked(&p, &[("s06.png", "SYS-032"), ("s05.png", "IDN-005")]);
+    assert_eq!(is_blank(&p), None);
+    // The sheet that got the student is scanned again, cleaner, and another sheet has the number
+    // too: the question says so and names both.
+    let mut light = numbered(1, 1, false);
+    light.light.push(bubble(&iau(), LegacyField::Answers, 0, 4));
+    let sheets = [
+        ("s01.png", light, 301),
+        ("s01-same.png", numbered(3, 1, false), 303),
+    ];
+    let (tmp, mut p) = exam(&sheets, &[1]);
+    give(&mut p, "s01.png", Some(1));
+    give(&mut p, "s01-same.png", None);
+    let cleaner = [("s01-again.png", numbered(1, 1, false), 401)];
+    put(&tmp.path().join("day2"), &cleaner);
+    add(&mut p, tmp.path(), "day2");
+    assert_asked(&p, &[("s01-again.png", "SYS-032")]);
+    let why = p.queue(Some(Lane::Identity))[0].detail.clone();
+    for sheet in ["s01-again.png", "s01-same.png"] {
+        let mut b = (0..p.session.booklets.len()).filter(|&b| source_of(&p, b) == sheet);
+        let label = p.session.booklets[b.next().unwrap()].label();
+        assert!(
+            why.contains(&label) && why.contains("asks whose this booklet is"),
+            "{why}"
+        );
+    }
+    // Sheet 2's last digit is marked twice, 2 and 5, and the student's own sheet is there. With
+    // only student 5 on the roster sheet 2 is given to them; the next roster reads it as
+    // student 2's.
+    let next_roster = |p: &mut ExamProject, dir: &Path| {
+        let o = options(&dir.join("out"), 2);
+        p.set_roster(students(&[2, 4, 5]), &o, &|_| {}).unwrap();
+    };
+    let mut twice = marks(2);
+    twice.id[9].push(5);
+    let sheets = [("s02.png", twice, 302), ("s05.png", marks(5), 305)];
+    let (tmp, mut p) = exam(&sheets, &[5]);
+    give(&mut p, "s02.png", Some(5));
+    next_roster(&mut p, tmp.path());
+    assert_asked(&p, &[("s02.png", "SYS-032"), ("s05.png", "IDN-005")]);
+    // Student 2 is not on the first roster and sheet 2 is given to student 5. The next roster
+    // has student 2, so the sheet is asked about, and meanwhile sheet 4 gets student 5 by hand.
+    let sheets = [
+        ("s02.png", marks(2), 302),
+        ("s04.png", numbered(4, 4, true), 304),
+    ];
+    let (tmp, mut p) = exam(&sheets, &[5]);
+    give(&mut p, "s02.png", Some(5));
+    next_roster(&mut p, tmp.path());
+    give(&mut p, "s04.png", Some(5));
+    add(&mut p, tmp.path(), "day1");
+    let both = [("s02.png", "SYS-032"), ("s04.png", "SYS-032")];
+    assert_asked(&p, &both);
+    // Student 5 leaves the roster: neither sheet can keep them, and both questions say so.
+    let o = options(&tmp.path().join("out"), 2);
+    p.set_roster(students(&[2, 4]), &o, &|_| {}).unwrap();
+    assert_asked(&p, &both);
+    // Given to nobody, it is asked about too, and the question says so.
+    let (tmp, mut p) = exam(&sheets[..1], &[5]);
+    give(&mut p, "s02.png", None);
+    next_roster(&mut p, tmp.path());
+    assert_asked(&p, &[("s02.png", "SYS-032")]);
+    let why = &p.queue(Some(Lane::Identity))[0].detail;
+    assert!(why.contains("and a reviewer gave it none"), "{why}");
+    // So it is when this answer was already the second one, when two sheets have the number, and
+    // when the number is a digit off. Regression: the answer from before the student was on the
+    // roster settled it, and the student was released as absent.
+    let (tmp, mut p) = exam(&sheets[..1], &[5]);
+    give(&mut p, "s02.png", Some(5));
+    put(&tmp.path().join("day2"), &[("s05.png", marks(5), 305)]);
+    add(&mut p, tmp.path(), "day2");
+    give(&mut p, "s02.png", None);
+    give(&mut p, "s05.png", Some(5));
+    next_roster(&mut p, tmp.path());
+    assert_asked(&p, &[("s02.png", "SYS-032")]);
+    let mut off = marks(2);
+    off.id[8] = vec![1];
+    for (number, same) in [(marks(2), numbered(4, 2, false)), (off, marks(4))] {
+        let sheets = [("s02.png", number, 302), ("s02-same.png", same, 304)];
+        let (tmp, mut p) = exam(&sheets, &[5]);
+        for (sheet, _, _) in &sheets {
+            give(&mut p, sheet, None);
+        }
+        next_roster(&mut p, tmp.path());
+        assert_asked(&p, &[("s02.png", "SYS-032"), ("s02-same.png", "SYS-032")]);
+        // Answered again, it is settled.
+        for (sheet, _, _) in &sheets {
+            give(&mut p, sheet, None);
+        }
+        add(&mut p, tmp.path(), "day1");
+        assert_asked(&p, &[]);
+    }
+    // A number typed in an exam without a roster stands when the roster that comes has it; the
+    // sheet, its last digit empty, could be any of the three students'. One that the roster does
+    // not have is kept and asked about.
+    for (typed, asked) in [(5, None), (7, Some(("s05.png", "SYS-032")))] {
+        let (tmp, mut p) = exam(&[("s05.png", numbered(5, 5, true), 305)], &[]);
+        give(&mut p, "s05.png", Some(typed));
+        next_roster(&mut p, tmp.path());
+        assert_asked(&p, asked.as_slice());
+        let whose = p.session.booklets[0].student();
+        assert_eq!(whose, Some(student(typed).as_str()));
+    }
+}
+
+/// The next roster asks again about the decisions it changes: a student it does not have, a sheet
+/// that was nobody's before students joined, and one that carries the number of a student who
+/// joined. Regression: that student, or the one whose number was corrected, was released as absent.
+/// While those questions are open, nothing else is asked about again.
+#[test]
+fn a_decision_the_next_roster_changes_is_asked_about_again() {
+    // Sheets by their number, its last digit left out or not, and the student given; the roster
+    // before and after; how many are asked about, from the first.
+    type Sheets = &'static [(u16, bool, Option<u16>)];
+    const NO_NUMBER: u16 = 99;
+    let cases: [(Sheets, &[u16], &[u16], usize); 14] = [
+        // Student 2's number is corrected to 12 on the list, or the student is taken off it, or
+        // two students are.
+        (&[(2, true, Some(2))], &[1, 2], &[1, 12], 1),
+        (&[(2, true, Some(2))], &[1, 2], &[1], 1),
+        (
+            &[(1, true, Some(1)), (2, true, Some(2))],
+            &[1, 2, 4],
+            &[4],
+            2,
+        ),
+        // Student 2 joins, and three sheets carry the number.
+        (&[(2, false, None); 3], &[1, 4, 5], &[1, 2, 4, 5], 3),
+        // Student 9 joins, and the sheet could be that student's as well as student 1's.
+        (&[(2, true, None)], &[1, 4, 5], &[1, 4, 5, 9], 1),
+        // Of two sheets that are nobody's, one carries the number of student 2, who joins.
+        (
+            &[(2, false, None), (3, false, None)],
+            &[1, 4, 5],
+            &[1, 2, 4, 5],
+            2,
+        ),
+        // The first roster has student 3, whose number could be a national ID's, and both sheets
+        // with it went to other students.
+        (
+            &[(3, false, Some(5)), (3, false, Some(7))],
+            &[],
+            &[3, 5, 7],
+            2,
+        ),
+        // Of two sheets with the number, one went to student 2.
+        (&[(2, false, Some(5)), (2, false, Some(2))], &[], &[2, 5], 1),
+        // The sheet went to the only student a digit off; one who joins is as near.
+        (&[(4, false, Some(5))], &[5], &[5, 7], 1),
+        // So is a seventh to a number without its last digit, though only five are listed.
+        (
+            &[(2, true, Some(5))],
+            &[1, 2, 3, 4, 5, 6],
+            &[1, 2, 3, 4, 5, 6, 7],
+            1,
+        ),
+        // A sheet without a number says nothing about who joins, and while it is asked about as
+        // nobody's, student 3 stays the other sheet's.
+        (&[(NO_NUMBER, false, Some(5))], &[5], &[1, 5], 0),
+        (
+            &[(NO_NUMBER, false, None), (2, true, Some(3))],
+            &[1, 3, 5],
+            &[1, 3, 5, 12],
+            1,
+        ),
+        // Student 12 joins, whom neither the sheet's number nor the run points to.
+        (&[(3, false, Some(5))], &[5], &[5, 12], 0),
+        // Nobody joins.
+        (&[(2, false, None)], &[1, 4, 5], &[1, 4], 0),
+    ];
+    for (sheets, before, after, asked) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let names = ["s0.png", "s1.png", "s2.png"];
+        for (i, (number, blank, _)) in (1..).zip(sheets) {
+            let mut sheet = numbered(i, *number, *blank);
+            if *number == NO_NUMBER {
+                sheet.id.iter_mut().for_each(Vec::clear);
+            }
+            let name = names[usize::from(i) - 1];
+            put(
+                &tmp.path().join("day1"),
+                &[(name, sheet, 300 + u64::from(i))],
+            );
+        }
+        let mut def = definition();
+        def.roster = (!before.is_empty()).then(|| students(before));
+        let mut p = graded(&def, tmp.path());
+        for (name, (_, _, given)) in names.iter().zip(sheets) {
+            give(&mut p, name, *given);
+        }
+        assert_asked(&p, &[]);
+        let o = options(&tmp.path().join("out"), 2);
+        for run in 1..3 {
+            p.set_roster(students(after), &o, &|_| {}).unwrap();
+            println!("{sheets:?}: {before:?}, then {after:?}, run {run}");
+            assert_asked(&p, &names.map(|n| (n, "SYS-032"))[..asked]);
+        }
+    }
+}
+
+/// Regression: without a roster, a number typed in groups on the command line passed for another
+/// student's, and two sheets counted for one student; so did any text that is no number. A
+/// roster's number is typed as it stands there.
+#[test]
+fn a_number_typed_in_groups_is_the_same_student() {
+    let tmp = tempfile::tempdir().unwrap();
+    let day1 = [
+        ("s02.png", numbered(2, 2, true), 302),
+        ("s05.png", marks(5), 305),
+    ];
+    put(&tmp.path().join("day1"), &day1);
+    let mut p = graded(&definition(), tmp.path());
+    let id = p.queue(Some(Lane::Identity))[0].id;
+    let (taken, no_number) = ("is already the student of", "is not a student number");
+    for (typed, why_not) in [
+        ("2210345805", taken),
+        ("2210 3458 05", taken),
+        ("2210-345-805", taken),
+        ("2210\u{2013}345\u{2013}805", no_number),
+        ("-", no_number),
+    ] {
+        let a = Action::Resolve {
+            decision: Decision::Student(typed.into()),
+            accepted_suggestion: false,
+            note: String::new(),
+        };
+        let why = ReviewReason::code("ID_CORRECTION");
+        let e = p
+            .apply_with_reason(id, a, Some(why))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(why_not), "{typed}: {e}");
+    }
+    let mut on = students(&[7]);
+    on[0].id = "2210-345-807".into();
+    let o = options(&tmp.path().join("out"), 2);
+    p.set_roster(on, &o, &|_| {}).unwrap();
+    let a = Action::Resolve {
+        decision: Decision::Student("2210-345-807".into()),
+        accepted_suggestion: false,
+        note: String::new(),
+    };
+    let why = ReviewReason::code("ID_CORRECTION");
+    let id = p.queue(Some(Lane::Identity))[0].id;
+    p.apply_with_reason(id, a, Some(why)).unwrap();
+}
+
+#[test]
+fn of_two_scans_that_are_one_sheet_now_the_student_given_to_either_counts() {
+    // Two scans with number 1 differ at question 6: one gets the student, the other nobody. A
+    // third, in doubt there, agrees with both, so all three are one sheet, the student's. It has
+    // another section than the roster: a note, which is no doubt.
+    let doubt = |q: u16| (q, (answers(1)[usize::from(q)].unwrap() + 2) % 5);
+    let scan = |light: &[(u16, u8)], seed: u64, first: bool| {
+        let mut m = marks(1);
+        if seed == 302 {
+            m.answers[5] = vec![doubt(5).1];
+        }
+        let section = [(0, 2), (1, 0), (2, 2)];
+        m.extra
+            .extend(section.map(|(c, d)| bubble(&iau(), LegacyField::Section, c, d)));
+        let light = light.iter();
+        m.light
+            .extend(light.map(|&(q, o)| bubble(&iau(), LegacyField::Answers, q, o)));
+        placed(&png(&sheet(&iau(), &m, seed)), first)
+    };
+    for (whose, nobodys) in [("one.png", "two.png"), ("two.png", "one.png")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, two) = (tmp.path(), [doubt(0), doubt(3)]);
+        write(&dir.join("day1"), "one.png", &scan(&two, 301, false));
+        write(&dir.join("day1"), "two.png", &scan(&two, 302, false));
+        write(
+            &dir.join("day2"),
+            "three.png",
+            &scan(&[doubt(5)], 303, true),
+        );
+        let mut def = definition();
+        def.roster = Some(students(&[1]));
+        let mut p = graded(&def, dir);
+        assert_eq!(p.session.booklets.len(), 2);
+        give(&mut p, whose, Some(1));
+        give(&mut p, nobodys, None);
+        add(&mut p, dir, "day2");
+        assert_asked(&p, &[]);
+        let [b] = &p.session.booklets[..] else {
+            panic!("one sheet");
+        };
+        assert_eq!(b.student(), Some(&*student(1)), "{whose}");
+        let note = b
+            .identity
+            .exceptions
+            .iter()
+            .map(|e| e.sub_reason.as_deref());
+        assert_eq!(note.collect::<Vec<_>>(), [Some("cross_section")]);
+    }
+}
+
+#[test]
+fn of_two_scans_that_are_one_sheet_now_other_decisions_are_asked_about_again() {
+    // Two scans differ at question 6; their number is one digit off student 1's. One of them is
+    // given student 1, the other nobody, and each another answer at question 4; so is a cleaner
+    // copy of the second, where it is asked about. A scan in doubt at question 6 agrees with both,
+    // so all are one sheet: the answers about the copy that is graded, the second's, do not settle
+    // it. Regression: the student was dropped when it was this copy that had them.
+    let other = |q: u16| (answers(1)[usize::from(q)].unwrap() + 2) % 5;
+    let scan = |second: bool, light: u16, seed: u64, first: bool| {
+        let mut m = marks(1);
+        m.id[8] = vec![1];
+        if second {
+            m.answers[5] = vec![other(5)];
+        }
+        if light < N {
+            let o = other(light);
+            m.light.push(bubble(&iau(), LegacyField::Answers, light, o));
+        }
+        placed(&png(&sheet(&iau(), &m, seed)), first)
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (day, name, scan) in [
+        ("day1", "one.png", scan(false, 3, 301, false)),
+        ("day1", "two.png", scan(true, 3, 302, false)),
+        ("day2", "two-clean.png", scan(true, N, 402, false)),
+        ("day3", "three.png", scan(false, 5, 303, true)),
+    ] {
+        write(&dir.join(day), name, &scan);
+    }
+    let q4 = |p: &ExamProject, scan: &str| {
+        let q = p.queue(Some(Lane::Marks));
+        let mut q = q.iter().filter(|i| i.question == Some(3));
+        let i = q.find(|i| source_of(p, i.booklet.unwrap()) == scan);
+        i.map(|i| (i.id, i.detail.clone())).expect("asked about")
+    };
+    let mut def = definition();
+    def.roster = Some(students(&[1]));
+    let shown = Decision::Option(answers(1)[3].unwrap());
+    // The question says what this run reads, which it reads for certain.
+    let read = shown.text(&def.option_labels(), &def.forms);
+    let says = format!("the re-run reads {read};");
+    let unlike = Decision::Option(other(3));
+    for (one, two, as_shown) in [(Some(1), None, "one.png"), (None, Some(1), "two.png")] {
+        let mut p = graded(&def, dir);
+        for scan in ["one.png", "two.png"] {
+            let id = q4(&p, scan).0;
+            let answer = if scan == as_shown { &shown } else { &unlike };
+            resolve_with_truth(&mut p, id, answer.clone());
+        }
+        give(&mut p, "one.png", one);
+        give(&mut p, "two.png", two);
+        add(&mut p, dir, "day2");
+        if as_shown == "one.png" {
+            let again = q4(&p, "two-clean.png").0;
+            resolve_with_truth(&mut p, again, unlike.clone());
+        }
+        give(&mut p, "two-clean.png", two);
+        for day in ["day3", "day1"] {
+            add(&mut p, dir, day);
+            let [b] = &p.session.booklets[..] else {
+                panic!("one sheet");
+            };
+            assert_eq!(b.student(), Some(&*student(1)));
+            assert_asked(&p, &[("two-clean.png", "SYS-032")]);
+            let why = q4(&p, "two-clean.png").1;
+            assert!(why.starts_with(&says), "{why}");
+        }
+        let id = q4(&p, "two-clean.png").0;
+        resolve_with_truth(&mut p, id, shown.clone());
+        give(&mut p, "two-clean.png", Some(1));
+        add(&mut p, dir, "day1");
+        assert!(p.queue(None).is_empty());
+        p.close().unwrap();
+        std::fs::remove_dir_all(dir.join("out")).unwrap();
+    }
+}
+
+#[test]
+fn a_mark_on_an_option_the_exam_does_not_use_is_read_for_certain() {
+    // The exam uses A to D, and the sheet marks E at question 8, which is decided as blank.
+    let mut def = legacy_def("Four options", N, &["A"], KeySource::Inferred);
+    def.options = 4;
+    let mut marked: Vec<_> = (0..N).map(|q| Some((q % 4) as u8)).collect();
+    marked[7] = Some(4);
+    let m = Marks::new(&marked, &student(1), Some(0));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (day, seed, first) in [("day1", 301, false), ("day2", 302, true)] {
+        let scan = placed(&png(&sheet(&iau(), &m, seed)), first);
+        write(&dir.join(day), &format!("{day}.png"), &scan);
+    }
+    let mut p = graded(&def, dir);
+    let id = p.queue(Some(Lane::Marks))[0].id;
+    resolve_with_truth(&mut p, id, Decision::Blank);
+    add(&mut p, dir, "day2");
+    let why = &p.queue(Some(Lane::Marks))[0].detail;
+    assert!(
+        why.contains("the re-run reads") && !why.contains("not for certain"),
+        "{why}"
+    );
+}
+
+/// Regression: two marks that a reviewer had decided were proposed again when a cleaner scan came,
+/// one of them on an option the exam does not use. Accepting the proposal was refused.
+#[test]
+fn an_option_the_exam_does_not_use_is_never_proposed() {
+    let mut def = legacy_def("Four options", N, &["A"], KeySource::Inferred);
+    def.options = 4;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let all: Vec<_> = (0..N).map(|q| Some((q % 4) as u8)).collect();
+    let mut two = Marks::new(&all, &student(1), Some(0));
+    put(&dir.join("day2"), &[("clean.png", two.clone(), 302)]);
+    two.light.push(bubble(&iau(), LegacyField::Answers, 4, 4));
+    put(&dir.join("day1"), &[("two.png", two, 301)]);
+    let mut p = graded(&def, dir);
+    let id = p.queue(Some(Lane::Marks))[0].id;
+    resolve_with_truth(&mut p, id, Decision::Multi(Vec::new()));
+    add(&mut p, dir, "day2");
+    let asked = p.queue(Some(Lane::Marks));
+    assert_eq!((asked.len(), asked[0].code.as_str()), (1, "SYS-032"));
+    assert_eq!(asked[0].suggestion, None);
+    let id = asked[0].id;
+    let said = p.review_item_vm(id).unwrap().summary;
+    assert!(
+        said.ends_with("A reviewer decided multi A+5; this run reads A."),
+        "{said}"
+    );
+    resolve_with_truth(&mut p, id, Decision::Multi(Vec::new()));
+    let answer = &p.session.booklets[0].questions[4].current;
+    assert_eq!(*answer, Response::Multi(vec![0, 4]), "as it was decided");
+}
+
+#[test]
+fn an_exam_with_a_student_twice_or_a_sheet_without_one_is_not_released() {
+    let day1 = [
+        ("s01.png", marks(1), 301),
+        ("s02.png", numbered(2, 2, true), 302),
+    ];
+    let asks_both = [("s01.png", "IDN-005"), ("s02.png", "SYS-032")];
+    for (whose, says, asks) in [
+        (Some(student(1)), "count for one student", &asks_both[..]),
+        (None, "has no student", &[("s02.png", "IDN-004")]),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        put(&dir.join("day1"), &day1);
+        let mut p = graded(&definition(), dir);
+        give(&mut p, "s02.png", Some(2));
+        p.judge_flags().unwrap();
+        assert_eq!(p.session.release_blocked(), None);
+        // As a run of an older build could leave it: sheet 2 has the student of sheet 1, whom a
+        // reviewer gave it, or none, and nobody was asked.
+        let s2 = (0..2).find(|&b| source_of(&p, b) == "s02.png").unwrap();
+        let mut s = p.session.clone();
+        s.booklets[s2].identity.student = None;
+        assert_eq!(s.release_blocked(), None, "a reviewer gave it none");
+        let sheet = &mut p.session.booklets[s2];
+        sheet.identity.student = whose.clone();
+        sheet.identity.confirmed = whose.is_some();
+        let label = sheet.label();
+        if whose.is_none() {
+            p.session.review.items.clear();
+        }
+        let why = p.session.release_blocked().expect("release blocked");
+        assert!(why.contains(&label) && why.contains(says), "{why}");
+        // Adding its scans again, as the reason says, asks.
+        let KeySource::Provided { forms } = provided_key() else {
+            unreachable!()
+        };
+        p.replace_key(forms, None, None).unwrap();
+        add(&mut p, dir, "day1");
+        assert_asked(&p, asks);
+    }
 }
 
 #[test]
@@ -1763,6 +2592,304 @@ fn own_definition() -> ExamDefinition {
     d.exam_id = d.derived_exam_id();
     d.validate().unwrap();
     d
+}
+
+/// The same exam on sheets of two pages, without a key.
+fn own_two_pages() -> (TemplateSpec, ExamDefinition) {
+    let (mut spec, mut def) = (own_spec(), own_definition());
+    spec.questions = 140;
+    let forms = def.forms.clone();
+    let template = TemplateChoice::Generated(Box::new(spec.clone()));
+    let two = ExamDefinition::new("Two pages", template, 140, 4, forms, CancelMode::EraseOnly);
+    (def.template, def.questions, def.points) = (two.template, two.questions, two.points);
+    def.key = KeySource::Inferred;
+    (spec, def)
+}
+
+/// The scanned pages of own-form sheet `k` of version `form` (1 = A): every answer is A, but the
+/// questions in `marked` have the first option filled and the others lightly.
+fn own_pages(
+    spec: TemplateSpec,
+    (form, k): (u16, u32),
+    id: String,
+    marked: &[(usize, &[u8])],
+    seed: u64,
+) -> Vec<Vec<u8>> {
+    use omr_model::MarkClass::{Filled, LightFill};
+    let answers = vec![Response::Single(0); usize::from(spec.questions)];
+    let t = Template::build(spec).unwrap();
+    let clean = omr_sim::MarkRates::clean();
+    let mut s = omr_sim::SheetScript::from_responses(
+        &t,
+        form,
+        k,
+        Some(id),
+        &answers,
+        &clean,
+        &mut rng(u64::from(k)),
+    );
+    let mark = |option: u8, light: bool| omr_sim::script::BubbleMark {
+        option,
+        class: if light { LightFill } else { Filled },
+        darkness: if light { 0.3 } else { 0.85 },
+        coverage: if light { 0.8 } else { 0.97 },
+        instrument: omr_sim::Instrument::Pencil,
+    };
+    for (q, options) in marked {
+        let marks = options.iter().enumerate().map(|(i, &o)| mark(o, i > 0));
+        s.questions[*q].marks = marks.collect();
+    }
+    let pages = omr_sim::Simulator::new(&t, &ExamKey::from_bytes(OWN_KEY), 200)
+        .simulate(&s, omr_sim::Profile::Standard, &mut rng(seed))
+        .unwrap();
+    pages.iter().map(|p| png(&to_gray(&p.image))).collect()
+}
+
+/// A scan of the one-page own-form sheet `k` (of student `k` on the roster), marked `q4` at
+/// question 4 and `q11` at question 11 ([`own_pages`]). The last digit of the student's number is
+/// left out when `blank`. The file comes first or last ([`placed`]).
+fn own_scan(k: u32, q4: &[u8], q11: u8, blank: bool, seed: u64, first: bool) -> Vec<u8> {
+    let mut id = own_roster()[k as usize].clone();
+    if blank {
+        id.pop();
+    }
+    placed(
+        &own_pages(own_spec(), (1, k), id, &[(3, q4), (10, &[q11])], seed)[0],
+        first,
+    )
+}
+
+/// `scan` first or last in the order of the exam's scans, which is by their content (a reader
+/// skips the tail).
+fn placed(scan: &[u8], first: bool) -> Vec<u8> {
+    let mut tails = (0u32..).map(|n| [scan, &n.to_le_bytes()].concat());
+    let placed = |b: &Vec<u8>| match omr_store::jcs::sha384_hex(b).as_bytes()[0] {
+        b'0' | b'1' => first,
+        b'e' | b'f' => !first,
+        _ => false,
+    };
+    tails.find(placed).unwrap()
+}
+
+#[test]
+fn a_first_page_that_comes_later_keeps_the_answers_decided_on_the_second() {
+    // A booklet is known by its first page, and a decided answer by its own: the first page of
+    // this two-page form was left behind and comes on day 2.
+    let (spec, def) = own_two_pages();
+    let (id, q) = (own_roster()[1].clone(), 138);
+    let pages = own_pages(spec, (1, 1), id, &[(q, &[0, 2])], 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write(&dir.join("day1"), "second.png", &pages[1]);
+    write(&dir.join("day2"), "first.png", &pages[0]);
+    let mut p = graded(&def, dir);
+    let queue = p.queue(Some(Lane::Marks));
+    let mut doubts = queue.iter().filter(|i| i.question == Some(q as u16));
+    let doubt = doubts.next().unwrap().id;
+    resolve_with_truth(&mut p, doubt, Decision::Option(2));
+    let answer = |p: &ExamProject| {
+        let b = &p.session.booklets[0];
+        (b.pages.len(), b.questions[q].current.clone())
+    };
+    assert_eq!(answer(&p), (1, Response::Single(2)));
+    assert_eq!(add(&mut p, dir, "day2"), (1, 0));
+    assert_eq!(answer(&p), (2, Response::Single(2)));
+}
+
+#[test]
+fn sheets_of_two_versions_with_one_number_are_never_mixed() {
+    // As older builds printed them: sheet 3 of version A is student 1's, whose number is not
+    // whole, and sheet 3 of version B is student 2's.
+    let (spec, def) = own_two_pages();
+    let (whole, two) = (own_roster()[1].clone(), own_roster()[2].clone());
+    let number = whole[..8].to_string();
+    let a = own_pages(spec.clone(), (1, 3), number, &[(3, &[0, 2])], 1);
+    let b = own_pages(spec, (2, 3), two.clone(), &[], 2);
+    let tmp = tempfile::tempdir().unwrap();
+    let (mixed, dir) = (tmp.path().join("mixed"), tmp.path().join("days"));
+    // The first page of one sheet and the second of the other come first: one sheet is graded,
+    // with its own pages.
+    for (name, scan, first) in [
+        ("a1.png", &a[0], true),
+        ("a2.png", &a[1], false),
+        ("b1.png", &b[0], false),
+        ("b2.png", &b[1], true),
+    ] {
+        write(&mixed.join("day1"), name, &placed(scan, first));
+    }
+    let pages = |p: &ExamProject| {
+        let [sheet] = &p.session.booklets[..] else {
+            panic!("one sheet");
+        };
+        let name = |i: &usize| p.session.sources[p.session.pages[*i].source].name.clone();
+        sheet.pages.iter().map(name).collect::<Vec<_>>()
+    };
+    let graded_pages = pages(&graded(&def, &mixed));
+    let whole_sheets = [["a1.png", "a2.png"], ["b1.png", "b2.png"]];
+    assert!(
+        whole_sheets.iter().any(|s| graded_pages == s),
+        "{graded_pages:?}"
+    );
+    // B's sheet comes later and takes the place of A's: what was decided about A's is not put on
+    // it.
+    for (day, name, scan, first) in [
+        ("day1", "a1.png", &a[0], false),
+        ("day1", "a2.png", &a[1], false),
+        ("day2", "b1.png", &b[0], true),
+        ("day2", "b2.png", &b[1], true),
+    ] {
+        write(&dir.join(day), name, &placed(scan, first));
+    }
+    let mut p = graded(&def, &dir);
+    let mark = p.queue(Some(Lane::Marks))[0].id;
+    resolve_with_truth(&mut p, mark, Decision::Option(2));
+    let whose = p.queue(Some(Lane::Identity))[0].id;
+    resolve_with_truth(&mut p, whose, Decision::Student(whole));
+    assert_eq!(add(&mut p, &dir, "day2"), (0, 0));
+    assert_eq!(pages(&p), whole_sheets[1]);
+    let sheet = &p.session.booklets[0];
+    assert_eq!(sheet.student(), Some(&*two));
+    assert_eq!(sheet.questions[3].current, Response::Single(0));
+}
+
+#[test]
+fn a_student_given_by_hand_is_asked_about_when_the_doubt_goes_away() {
+    // Two own-form sheets carry student 1's number, and a reviewer gives the first to student 7.
+    // Another scan of the second shows student 2's: the first alone reads as student 1's now,
+    // and does not go back to them unasked.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let own = |k: usize| own_roster()[k].clone();
+    let second = own_pages(own_spec(), (1, 2), own(1), &[(10, &[1])], 2);
+    for (day, name, scan) in [
+        ("day1", "s1.png", own_scan(1, &[0], 0, false, 1, false)),
+        ("day1", "s2.png", placed(&second[0], false)),
+        ("day2", "s2-again.png", own_scan(2, &[0], 1, false, 3, true)),
+    ] {
+        write(&dir.join(day), name, &scan);
+    }
+    // The student of sheet `k` and the questions about it.
+    let sheet = |p: &ExamProject, k: u32| {
+        let mut b = p.session.booklets.iter();
+        let bi = b.position(|b| b.serial == k).unwrap();
+        let queue = p.queue(None);
+        let asked = queue.iter().filter(|i| i.booklet == Some(bi));
+        let asked: Vec<_> = asked.map(|i| (i.code.clone(), i.id)).collect();
+        (p.session.booklets[bi].student().map(str::to_string), asked)
+    };
+    let mut p = graded(&own_definition(), dir);
+    let (code, id) = sheet(&p, 1).1.remove(0);
+    assert_eq!(code, "IDN-005");
+    resolve_with_truth(&mut p, id, Decision::Student(own(7)));
+    add(&mut p, dir, "day2");
+    let (student, asked) = sheet(&p, 1);
+    assert_eq!((student, asked.len()), (Some(own(7)), 1));
+    assert_eq!(asked[0].0, "SYS-032");
+    assert_eq!(sheet(&p, 2), (Some(own(2)), Vec::new()));
+}
+
+#[test]
+fn a_later_copy_of_an_own_form_never_silently_replaces_a_reviewers_decision() {
+    // Copies of one own-form page whose marks differ: the first in content order is graded and
+    // the others are held out (COL-004), so a later scan can take the place of the one a
+    // reviewer decided about.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let days: [&[(&str, Vec<u8>)]; 4] = [
+        &[
+            ("s1.png", own_scan(1, &[0, 2], 0, false, 1, false)),
+            ("s2.png", own_scan(2, &[0, 2], 0, false, 2, false)),
+            ("s3.png", own_scan(3, &[0], 0, true, 3, false)),
+            ("s4.png", own_scan(4, &[0], 0, false, 4, false)),
+        ],
+        &[("s4-again.png", own_scan(4, &[0], 0, false, 14, true))],
+        &[
+            ("s1-clean.png", own_scan(1, &[0], 0, false, 21, false)),
+            ("s2-other.png", own_scan(2, &[0, 2], 1, false, 22, true)),
+            ("s3-other.png", own_scan(3, &[0], 1, true, 23, true)),
+        ],
+        &[
+            ("s1-other.png", own_scan(1, &[1, 2], 1, false, 31, true)),
+            ("s2-clean.png", own_scan(2, &[0], 1, false, 32, false)),
+        ],
+    ];
+    for (d, scans) in days.iter().enumerate() {
+        for (name, bytes) in *scans {
+            write(&dir.join(format!("day{}", d + 1)), name, bytes);
+        }
+    }
+    let of = |p: &ExamProject, k: u32| {
+        let mut b = p.session.booklets.iter();
+        b.position(|b| b.serial == k).unwrap()
+    };
+    // The scan sheet `k` is graded from, its answer to question 4, its student and what is asked.
+    let sheet = |p: &ExamProject, k: u32| {
+        let bi = of(p, k);
+        let b = &p.session.booklets[bi];
+        let q = p.queue(None);
+        let asked = q.iter().filter(|i| i.booklet == Some(bi));
+        (
+            source_of(p, bi),
+            b.questions[3].current.clone(),
+            b.student().map(str::to_string),
+            asked.map(|i| i.code.clone()).collect::<Vec<_>>(),
+        )
+    };
+    let own = |k: u32| Some(own_roster()[k as usize].clone());
+    let counts = |scan: &str, q4: &[u8], student: Option<String>, asked: &[&str]| {
+        let asked = asked.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let q4 = match q4 {
+            [one] => Response::Single(*one),
+            marks => Response::Multi(marks.into()),
+        };
+        (scan.to_string(), q4, student, asked)
+    };
+    let decide = |p: &mut ExamProject, k: u32, d: Decision| {
+        let bi = of(p, k);
+        let q = p.queue(None);
+        let id = q.iter().find(|i| i.booklet == Some(bi)).unwrap().id;
+        resolve_with_truth(p, id, d);
+    };
+    let mut p = graded(&own_definition(), dir);
+    // Sheet 1 as a clean scan reads it, sheet 2 otherwise, and sheet 3 to another student.
+    decide(&mut p, 1, Decision::Option(0));
+    decide(&mut p, 2, Decision::Multi(vec![0, 2]));
+    decide(&mut p, 3, Decision::Student(own(7).unwrap()));
+    // A clean rescan that changes nothing but the order of the sheets is accepted.
+    assert_eq!(add(&mut p, dir, "day2"), (3, 0));
+    assert_eq!(sheet(&p, 4), counts("s4-again.png", &[0], own(4), &[]));
+    // Read as decided there is no question. Another scan, as doubtful as the first, is asked
+    // about, and what the reviewer decided is kept, also over one more run of the same scans.
+    let asked: &[&str] = &["SYS-032"];
+    for more in ["day3", "day1"] {
+        add(&mut p, dir, more);
+        assert_eq!(sheet(&p, 1), counts("s1-clean.png", &[0], own(1), &[]));
+        assert_eq!(sheet(&p, 2), counts("s2-other.png", &[0, 2], own(2), asked));
+        assert_eq!(sheet(&p, 3), counts("s3-other.png", &[0], own(7), asked));
+    }
+    // The history names no other sheet for a decision whose question is gone.
+    for (decided, k) in p.history_vm().iter().zip(["0001", "0002", "0003"]) {
+        assert!(["", k].contains(&&*decided.serial), "{decided:?}");
+    }
+    // So it is on the next scans, also after a scan that read it as decided.
+    add(&mut p, dir, "day4");
+    let kept = |p: &ExamProject, asked: &[&str]| {
+        assert_eq!(sheet(p, 1), counts("s1-other.png", &[0], own(1), asked));
+        assert_eq!(sheet(p, 2), counts("s2-clean.png", &[0, 2], own(2), asked));
+        assert_eq!(sheet(p, 3), counts("s3-other.png", &[0], own(7), asked));
+    };
+    kept(&p, asked);
+    // Answered (a multi without its marks takes the proposal's), it stands, and the exam opens
+    // again as it was saved.
+    decide(&mut p, 1, Decision::Option(0));
+    decide(&mut p, 2, Decision::Multi(vec![]));
+    decide(&mut p, 3, Decision::Student(own(7).unwrap()));
+    add(&mut p, dir, "day1");
+    kept(&p, &[]);
+    let (root, booklets) = (p.root().unwrap(), p.session.booklets.clone());
+    p.close().unwrap();
+    let p = ExamProject::open(&root, "principal:test").unwrap();
+    assert_eq!(p.session.booklets, booklets);
 }
 
 /// Peak resident memory of this process in KiB (Linux `/proc/self/status`), after resetting

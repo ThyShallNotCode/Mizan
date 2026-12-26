@@ -1555,6 +1555,7 @@ impl DemoBackend {
                         let what = decision_word(s.decision, bubbles);
                         let src = match &s.source {
                             SuggestionSource::Engine => "engine".to_string(),
+                            SuggestionSource::Reviewer(_) => "decided before".to_string(),
                             SuggestionSource::Rule(r) => format!("rule, {r}"),
                             SuggestionSource::Ai { model } => format!("AI, {model}"),
                         };

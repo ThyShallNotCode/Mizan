@@ -385,8 +385,9 @@ omr grade scans/cs211-midterm/ --template iau-ccsit-v1 --questions 30 --infer-ke
     --out "$HOME/OMR Exams/cs211-midterm-1"
 ```
 
-Each version's key is then inferred from the most common confident answers. Every output is marked
-INFERRED and is not releasable while the key is inferred. When the real key arrives, replace it
+Each version's key is then inferred from the most common confident answers, again each time you add
+scans, but an entry you change (`omr key set`) stays yours. Every output is marked INFERRED and is
+not releasable while the key is inferred. When the real key arrives, replace it
 (in the desktop app, Setup › Replace key…):
 
 ```sh
@@ -432,11 +433,13 @@ the key reads the same as a key sheet. Check each one. If one is a student's, gr
 the real key sheet (`--key-sheet key-A.pdf --key-sheet-marker none`) so that the student is
 graded.
 
-A correction made after confirming (`omr key set`) stays your decision when the key sheet is
-scanned again later (shown as "decided by you" in the next summary).
+A correction (`omr key set`) stays your decision when the key sheet is scanned again later, and so
+does one made before the exam gets its key sheets (shown as "decided by you" in the next summary).
 
 Key sheets you get after grading join the exam the same audited way:
 `omr key replace --project … --from-key-sheets key-A.pdf key-B.pdf`, then `omr key confirm`.
+The files must hold key sheets only: one with a student's sheet in it is refused, and so are scans
+that are all blank. The exam stays as it was.
 `omr key read key-A.pdf key-B.pdf --template iau-ccsit-v1 --questions 30 --out key/` only previews
 them: it writes `key/key.csv` and `key/key_summary.html` and records nothing.
 
@@ -515,7 +518,10 @@ student number whose answers are another sheet's is paired last and flagged.
 ### Later batches and the university's own sheets
 
 For another section or another day, `omr add more-scans/ --project <exam folder>` grades the exam
-again with every scan, keeping your review decisions.
+again with every scan, keeping your review decisions. An answer or a student you decided that the
+new scans read otherwise stands and is listed in the review once more, for you to confirm or
+change. A version you gave a sheet stands too, and is asked about only when the new scan leaves the
+version in doubt.
 
 For the university's own sheets, run `omr templates --example-spec > spec.json`, edit it, then run
 `omr sheet render --spec spec.json --out sheets.pdf --copies 120`. The exam's secret key file is

@@ -89,6 +89,10 @@ const PHRASES: &[(&str, &str)] = &[
     ),
     ("(omr key replace --key key.csv)", "(Replace key… in Setup)"),
     (
+        "in a key file (omr key replace)",
+        "in a key file (Replace key… in Setup)",
+    ),
+    (
         "no key yet (omr key set / omr key replace)",
         "no key yet (give one with Replace key…)",
     ),
@@ -111,6 +115,14 @@ const PHRASES: &[(&str, &str)] = &[
     (
         "grade it again with this key (omr grade --key)",
         "grade the scans again as a new exam with this key (New exam)",
+    ),
+    (
+        "grade the exam again with these key sheets (omr grade --key-sheet)",
+        "grade the scans again as a new exam with these key sheets (New exam)",
+    ),
+    (
+        "as an exam of its own (omr grade --reuse-exam-id)",
+        "as an exam of its own (New exam)",
     ),
     (
         "; correct one entry with omr key set",
@@ -181,9 +193,9 @@ const PHRASES: &[(&str, &str)] = &[
     ),
     (
         "the new key gives the forms different answers or points, but the exam was graded with \
-         one item set shared by every form",
+         one item set shared by every form; give a change for every form",
         "the new key gives the versions different answers or points, but the exam was graded \
-         with one item set shared by every version",
+         with one item set shared by every version; give a change for every version",
     ),
     (
         "which the exam does not declare (forms {*})",
@@ -502,6 +514,7 @@ pub fn title(code: &str) -> String {
         "IDN-003" => "Version conflict",
         "SCO-005" => "Version not identified",
         "COL-004" => "Same sheet number, different marks",
+        "SYS-032" => "A decision to confirm again",
         "MRK-016" => "Calibration fallback (small batch)",
         _ => {
             return omr_model::exceptions::lookup(code)
@@ -1194,8 +1207,20 @@ mod tests {
          replace)",
         "the exam has no key yet; supply the whole key first (omr key replace --key key.csv)",
         "the new key gives the forms different answers or points, but the exam was graded with \
-         one item set shared by every form; grade the exam again with this key (omr grade \
-         --key)",
+         one item set shared by every form; give a change for every form in a key file (omr key \
+         replace), or grade the exam again with this key (omr grade --key)",
+        "the new key gives questions other points than the exam was graded with, and the points \
+         of a graded exam do not change; grade the exam again with this key (omr grade --key)",
+        "the exam was graded with one key for every version, and a page read as a key sheet \
+         would give one version an answer of its own: late.pdf page 7 (version A, question 1). \
+         The exam stays as it was. If the page is a student's sheet (a student number of only 0 \
+         or only 9 marks a key sheet), take it out and add the scans again; a change for every \
+         version goes on a key sheet for each version or in a key file (omr key replace); if the \
+         versions do have different answers, grade the exam again with these key sheets (omr \
+         grade --key-sheet)",
+        "sheet 3 of version B and sheet 3 of version A have one number, so only the one of \
+         version A is graded, this one is held out: grade the scans again, those of each version \
+         as an exam of its own (omr grade --reuse-exam-id)",
         "the key from the key sheets is already confirmed (or a key file replaced it); correct \
          one entry with omr key set",
         "a key file replaced this exam's key sheets, so more key sheets would not be used: give \
@@ -1246,7 +1271,7 @@ mod tests {
         "no Blackboard file: grades are pushed only when released (omr release), with a \
          supplied key (not inferred), a roster and a score run; supply them (omr key replace, \
          --roster) and release first",
-        "B overrides the engine's proposal (C): give a reason code (§13.4), e.g. KEY_ERROR, \
+        "B overrides the proposal (C): give a reason code (§13.4), e.g. KEY_ERROR, \
          OTHER (CLI: --reason CODE [--note TEXT])",
         "keeping the key of item 12, a probable mis-key (SCO-001), needs a reason code and a \
          note saying why (§12.2), e.g. --reason ADJUDICATION --note \"checked with the \
@@ -1640,9 +1665,9 @@ mod tests {
             "C:/exams/cs211: no graded exam here",
         );
         says(
-            "B overrides the engine's proposal (C): give a reason code (§13.4), e.g. KEY_ERROR, \
+            "B overrides the proposal (C): give a reason code (§13.4), e.g. KEY_ERROR, \
              OTHER (CLI: --reason CODE [--note TEXT])",
-            "B overrides the engine's proposal (C): choose a reason for it",
+            "B overrides the proposal (C): choose a reason for it",
         );
         // a flag the phrases do not know is said as words, never shown as typed
         says("unknown --cancel-mode value", "unknown cancel mode value");
@@ -1774,10 +1799,10 @@ mod tests {
              0.80 to 1.10 (another exam's sheet, or a photocopy)",
         ),
         (
-            "booklet 12 page 1 was scanned again and the marks differ; the first copy is graded, \
+            "booklet 12 page 1 was scanned again and the marks differ; another copy is graded, \
              this one is held out (keep it as not exam material, or rescan and grade again \
              without the wrong copy)",
-            "booklet 12 page 1 was scanned again and the marks differ; the first copy is graded, \
+            "booklet 12 page 1 was scanned again and the marks differ; another copy is graded, \
              this one is held out: if it is the wrong copy, choose Acknowledge to leave it out; \
              if it is the right one, grade the scans again without the wrong copy's file, as a \
              new exam (New exam…)",

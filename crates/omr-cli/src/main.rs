@@ -1805,12 +1805,20 @@ fn cmd_review(cmd: ReviewCmd) -> Result<(), CliError> {
                         it.question
                             .map_or_else(String::new, |q| format!("Q{}", q + 1)),
                         shown(it.suggestion.as_ref().map_or_else(String::new, |d| format!(
-                            "suggest {}",
+                            "{} {}",
+                            if p.session.asked_again(it) {
+                                "decided"
+                            } else {
+                                "suggest"
+                            },
                             d.text(&labels, &p.session.definition.forms)
                         )))
                     );
-                    // Page-level items carry the file, the reason and what to do (R10).
-                    if it.kind == omr_app::ItemKind::Notice && it.page.is_some() {
+                    // Page-level items carry the file, the reason and what to do (R10); a
+                    // decision asked about again says why.
+                    if it.kind == omr_app::ItemKind::Notice && it.page.is_some()
+                        || it.code == "SYS-032"
+                    {
                         println!("       {}", shown(it.detail.clone()));
                     }
                 }
@@ -1842,7 +1850,13 @@ fn cmd_review(cmd: ReviewCmd) -> Result<(), CliError> {
             let reason = reason_of(reason.as_deref(), note.as_deref());
             if undo {
                 match p.undo()? {
-                    Some(id) => println!("undid the latest event; item {id} re-opened"),
+                    Some(id) if p.session.review.item(id).is_some_and(|i| i.is_open()) => {
+                        println!("undid the latest event; item {id} re-opened");
+                    }
+                    Some(id) => println!(
+                        "undid the latest event; the key has changed since, so item {id} is not \
+                         open now"
+                    ),
                     None => println!("nothing to undo"),
                 }
             } else {

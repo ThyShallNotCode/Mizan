@@ -907,6 +907,12 @@ impl ExamDefinition {
             .is_some_and(|o| o.mapping.iter().any(|m| !m.form.is_empty()))
     }
 
+    /// Whether the roster has the student with this number; without a roster, anyone is.
+    pub(crate) fn on_roster(&self, student: &str) -> bool {
+        let has = |r: &RosterStudent| omr_identity::normalize_id(&r.id) == student;
+        self.roster.as_ref().is_none_or(|r| r.iter().any(has))
+    }
+
     /// Option labels of the sheet.
     pub fn option_labels(&self) -> Vec<String> {
         match &self.template {

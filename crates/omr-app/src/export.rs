@@ -6,7 +6,7 @@
 use crate::AppError;
 use crate::app::ExamProject;
 use crate::keys::Platform;
-use crate::model::{FormSource, PageStatus, ResponseStatus};
+use crate::model::{PageStatus, ResponseStatus};
 use crate::review::Lane;
 use omr_model::{Response, Severity};
 use omr_report::text::points;
@@ -1081,20 +1081,12 @@ fn write_exports(p: &ExamProject, dir: &Path) -> Result<ExportSummary, AppError>
             &students(p),
         )
         .map_err(rep)?;
-        // A sheet scored under the key every version shares declares no version: its form
-        // cell is empty ("version not declared"), never the first version's letter.
-        let shared: std::collections::BTreeSet<u32> = s
-            .booklets
-            .iter()
-            .filter(|b| b.form_source == FormSource::Shared)
-            .map(|b| b.serial)
-            .collect();
-        for r in table
-            .rows
-            .iter_mut()
-            .filter(|r| shared.contains(&r.booklet))
-        {
-            r.form.clear();
+        // The version by the exam's own name for it (B in an exam of version B alone). A sheet
+        // scored under the key every version shares declares none: its form cell is empty
+        // ("version not declared"), never the first version's letter.
+        for (row, &bi) in sc.rows.iter().enumerate() {
+            let version = s.booklets[bi].version(&def.forms).unwrap_or_default();
+            table.rows[row].form = version.into();
         }
         // A student the roster does not name: the number read on the sheet, as the identity
         // keeps it (a national ID or a phone number masked), so that the grade the sheet earned
