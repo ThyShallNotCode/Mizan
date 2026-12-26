@@ -200,8 +200,12 @@ enum SheetCmd {
         /// Output PDF.
         #[arg(long)]
         out: PathBuf,
-        /// Copies per form (serials 1…N), 1 to 10000.
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        /// Copies of each version, 1 to 10000; each sheet has its own number.
+        ///
+        /// For more sheets later, render again with more copies and print only the added ones,
+        /// the last of each version: two sheets with one number are taken for one sheet scanned
+        /// twice.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_COPIES)))]
         copies: u32,
         /// Where a new exam's key is written (default: the private key folder).
         ///
@@ -318,7 +322,8 @@ struct GradeArgs {
     quiet: bool,
     /// Grade own sheets of an exam already graded into another folder.
     ///
-    /// The same exam again, on purpose.
+    /// The same exam again, on purpose, or one version alone when the sheets of two versions
+    /// have the same numbers.
     #[arg(long)]
     reuse_exam_id: bool,
 }
@@ -1106,6 +1111,24 @@ fn write_exam_key(
     })
 }
 
+/// The most copies of one version, and how far the sheet numbers of two versions are apart.
+const MAX_COPIES: u32 = 10_000;
+
+/// The pages to print: `copies` sheets of each version, every sheet with a number of its own
+/// (§6.7), which stays the same when more copies, or another version, are printed later.
+fn sheets<'a>(t: &'a Template, key: &'a ExamKey, copies: u32) -> Vec<SheetInstance<'a>> {
+    let mut out = Vec::new();
+    for f in 1..=t.spec().forms {
+        for c in 1..=copies {
+            let serial = BookletSerial(u32::from(f - 1) * MAX_COPIES + c);
+            for p in 1..=t.page_count() {
+                out.push(SheetInstance::new(t, key, FormCode(f), PageNo(p)).with_serial(serial));
+            }
+        }
+    }
+    out
+}
+
 fn cmd_render(
     spec: &Path,
     out: &Path,
@@ -1143,17 +1166,7 @@ fn cmd_render(
         .ok_or_else(|| AppError::Definition("exam_key_hex must be 64 hex characters".into()))?;
     let key = ExamKey::from_bytes(kb);
     let t = Template::build(spec).map_err(|e| AppError::Definition(format!("sheet spec: {e}")))?;
-    let mut inst = Vec::new();
-    for f in 1..=t.spec().forms {
-        for c in 1..=copies {
-            for p in 1..=t.page_count() {
-                inst.push(
-                    SheetInstance::new(&t, &key, FormCode(f), PageNo(p))
-                        .with_serial(BookletSerial(c)),
-                );
-            }
-        }
-    }
+    let inst = sheets(&t, &key, copies);
     let pdf = omr_forms::render::sheets_pdf(&inst, &t.spec().title)
         .map_err(|e| AppError::Internal(format!("render: {e}")))?;
     // The sheets are made: a new exam's key file is written before them, so that no sheet is
@@ -1553,7 +1566,8 @@ fn cmd_grade(g: GradeArgs) -> Result<(), CliError> {
             "the sheets of exam {} were already graded into {}: add these scans to that exam \
              (`omr add --project {}`), or render new sheets from a spec without a key for a new \
              exam (`omr sheet render`). Pass --reuse-exam-id only to grade the same exam again \
-             on purpose",
+             on purpose, or one version alone when the sheets of two versions have the same \
+             numbers",
             def.exam_id,
             other.display(),
             shell_arg(&other)
@@ -3108,6 +3122,35 @@ mod tests {
         }
         help_faults(&cli, "omr", &mut faults);
         assert!(faults.is_empty(), "{}", faults.join("\n"));
+    }
+
+    /// Every sheet printed for an exam has a number of its own, whatever its version, and keeps it
+    /// when more copies or another version are printed: a number on two sheets reads as one sheet
+    /// scanned twice.
+    #[test]
+    fn every_printed_sheet_has_its_own_number() {
+        // The version and the pages of each number.
+        let printed = |forms: u16, copies: u32| {
+            let exam = omr_model::ExamId(uuid::Uuid::from_u128(1));
+            let mut spec = TemplateSpec::standard(exam, 140, 4, CancelMode::EraseOnly);
+            spec.forms = forms;
+            let t = Template::build(spec).unwrap();
+            let key = ExamKey::from_bytes([7; 32]);
+            let mut by_number = std::collections::BTreeMap::<u32, Vec<(u16, u16)>>::new();
+            for i in sheets(&t, &key, copies) {
+                let pages = by_number.entry(i.serial.0).or_default();
+                pages.push((i.form.0, i.page.0));
+            }
+            by_number
+        };
+        let first = printed(2, 4);
+        let whole = |form| (1..=2).map(|page| (form, page)).collect::<Vec<_>>();
+        let sheets = (1..=4).map(|n| (n, whole(1)));
+        let sheets = sheets.chain((10_001..=10_004).map(|n| (n, whole(2))));
+        assert_eq!(first, sheets.collect());
+        for later in [printed(2, 9), printed(3, 4)] {
+            assert!(first.iter().all(|(n, pages)| later[n] == *pages));
+        }
     }
 
     /// A progress line says the share of the pages done and, until the last, about how long the

@@ -527,7 +527,17 @@ For the university's own sheets, run `omr templates --example-spec > spec.json`,
 `omr sheet render --spec spec.json --out sheets.pdf --copies 120`. The exam's secret key file is
 written to your private key folder (see [Where exams are kept](#where-exams-are-kept)), not beside
 the PDF. Grade with `--spec <that key file>` instead of `--template`, and leave `--cancel-mode`
-out: the marking convention comes from the spec.
+out: the marking convention comes from the spec. Every sheet has its own number: version A counts
+from 1, version B from 10001 (the foot of the sheet prints it as a code). For more sheets later,
+render again with `--spec <that key file>` and more copies, and print only the added ones, the last
+of each version.
+
+Sheets of two versions printed by v0.1.0-preview.4 or before share their numbers. Grade the scans of
+each version as an exam of its own, the second one with `--reuse-exam-id`. If the two versions are
+mixed in one file, take any key sheets out of it and grade it twice: with `--forms A` and version
+A's key alone, then with `--forms B` and version B's. The review then lists each sheet of the other
+version for you to acknowledge. Give each exam a roster of its own version's students, or the
+others are listed as absent.
 
 </details>
 
