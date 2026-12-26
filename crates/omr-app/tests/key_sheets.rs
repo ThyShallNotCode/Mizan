@@ -948,7 +948,8 @@ fn a_key_correction_after_confirmation_survives_a_rescan_of_the_key_sheet() {
 /// A question voided, or given a second answer, before the exam gets its key sheets stays so: the
 /// summary shows it as decided. An entry that was emptied is the key sheet's to give, and a key
 /// file that comes in between is the whole key. Regression: the key sheets' answers replaced what
-/// was changed, and nothing said so.
+/// was changed, and nothing said so; an emptied entry stayed empty, as decided, when only the other
+/// version had a key sheet yet.
 #[test]
 fn a_key_change_before_the_key_sheets_come_stands() {
     let tmp = tempfile::tempdir().unwrap();
@@ -980,6 +981,15 @@ fn a_key_change_before_the_key_sheets_come_stands() {
         let key = &p.session.key.as_ref().unwrap().forms[0];
         assert_eq!([3, 6, 8].map(|q: usize| key[q - 1].text()), want);
         p.close().unwrap();
+    }
+    let out = tmp.path().join("one-by-one");
+    let mut p = grade(&def, &s.students, &out, 2);
+    for sheet in s.keys.chunks(1) {
+        p.add_key_sheets(sheet, &options(&out, 2), &|_| {}).unwrap();
+        p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+        let b8 = p.session.key.as_ref().unwrap().forms[1][7].text();
+        assert_eq!(b8, forms[1].answers[7]);
+        p.set_key(1, 8, "").unwrap();
     }
 }
 
@@ -1019,6 +1029,15 @@ fn a_change_to_a_guessed_key_stands_in_later_runs() {
     assert_eq!(entries(&p, &[3, 6, 8]), ["*", "A|B", &of_sheet]);
     let fixed = char::from(b'A' + (key(0, 1) + 1) % 5).to_string();
     p.set_key(0, 2, &fixed).unwrap();
+    // Version B's key is still a guess: an entry that was emptied is guessed again, or its key
+    // sheet's to give. Regression: it stayed empty, as decided, once version A had a key sheet.
+    let b5 = |p: &ExamProject| p.session.key.as_ref().unwrap().forms[1][4].text();
+    let guess = b5(&p);
+    p.set_key(1, 5, "").unwrap();
+    p.add_scans(&s.students[..5], &options(&out, 2), &|_| {})
+        .unwrap();
+    assert!(!guess.is_empty() && b5(&p) == guess);
+    p.set_key(1, 5, "").unwrap();
     // As confirmed from another reading of the sheet than the next run's.
     let confirmed = KeyCell::Options(vec![(key(0, 9) + 1) % 5]);
     p.session.key.as_mut().unwrap().forms[0][9] = confirmed.clone();
@@ -1029,6 +1048,7 @@ fn a_change_to_a_guessed_key_stands_in_later_runs() {
     assert!(!p.session.key.as_ref().unwrap().inferred);
     let stand = [&fixed, "*", "A|B", &of_sheet, &confirmed.text()];
     assert_eq!(entries(&p, &[2, 3, 6, 8, 10]), stand);
+    assert_eq!(b5(&p), char::from(b'A' + key(1, 4)).to_string());
 }
 
 /// A student's sheet named as a key sheet of a graded exam, here with the exam's key sheets, is
@@ -1277,12 +1297,11 @@ fn key_sheets_added_to_a_graded_exam_keep_its_items() {
     let late = sheet(&iau(), &Marks::new(&answers, "2210450099", Some(1)), 20);
     let late = write(&dir.join("late"), "s9.png", &png(&late));
     // With a key sheet for each version, or for version B alone:
-    for (i, sheets) in [&sheets[..], &sheets[1..]].into_iter().enumerate() {
+    for (i, given) in [&sheets[..], &sheets[1..]].into_iter().enumerate() {
         let out = dir.join(format!("blank-{i}"));
         let mut p = grade(&def, &s.students, &out, 2);
         // A row still to be decided does not tell them apart; its answer can.
-        p.add_key_sheets(sheets, &options(&out, 2), &|_| {})
-            .unwrap();
+        p.add_key_sheets(given, &options(&out, 2), &|_| {}).unwrap();
         let row = |answer: u8| {
             vec![KeyRowDecision {
                 form: 1,
@@ -1311,6 +1330,13 @@ fn key_sheets_added_to_a_graded_exam_keep_its_items() {
             k.shared_items && k.forms.iter().all(|f| f[q].text().is_empty())
         };
         assert!(emptied(&p, 7));
+        // Also when version A's key sheet comes after version B's.
+        if i == 1 {
+            p.add_key_sheets(&sheets[..1], &options(&out, 2), &|_| {})
+                .unwrap();
+            p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+            assert!(emptied(&p, 7));
+        }
         // The same once a key file has replaced the key sheets. Regression: the exam then took no
         // more scans.
         p.replace_key(one.clone(), None, None).unwrap();

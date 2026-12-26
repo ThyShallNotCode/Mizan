@@ -4203,13 +4203,14 @@ impl Opened {
         made
     }
 
-    /// The exam's key entry for (form, 0-based question) now, as `B`, `A|C`, `*` or empty;
-    /// `INFERRED` keys are marked so.
+    /// The exam's key entry for (form, 0-based question) now, as `B`, `A|C`, `*` or empty; one that
+    /// is a guess is marked so.
     fn current_entry(&self, form: usize, q: usize) -> Option<String> {
         let k = self.p.session.key.as_ref()?;
         let cells = k.forms.get(if k.shared_items { 0 } else { form })?;
         let t = cells.get(q)?.text();
-        Some(if k.inferred && !t.is_empty() {
+        let guess = k.inferred && !self.p.session.key_sheets.is_confirmed(form);
+        Some(if guess && !t.is_empty() {
             format!("{t} (inferred)")
         } else {
             t

@@ -533,11 +533,11 @@ render again with `--spec <that key file>` and more copies, and print only the a
 of each version.
 
 Sheets of two versions printed by v0.1.0-preview.4 or before share their numbers. Grade the scans of
-each version as an exam of its own, the second one with `--reuse-exam-id`. If the two versions are
-mixed in one file, take any key sheets out of it and grade it twice: with `--forms A` and version
-A's key alone, then with `--forms B` and version B's. The review then lists each sheet of the other
-version for you to acknowledge. Give each exam a roster of its own version's students, or the
-others are listed as absent.
+each version as an exam of its own, each with `--reuse-exam-id` and a folder of its own. If the two
+versions are mixed in one file, take any key sheets out of it and grade it twice: with `--forms A`
+and version A's key alone, then with `--forms B` and version B's. The review then lists each sheet
+of the other version for you to acknowledge. Give each exam a roster of its own version's students,
+or the others are listed as absent.
 
 </details>
 

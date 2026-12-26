@@ -604,13 +604,17 @@ pub fn hold_exception(def: &ExamDefinition, ks: &KeySheets) -> Exception {
 
 /// The instructor's own changes to the exam's key, which no later run or key sheet undoes: the
 /// recorded decisions when it has key sheets or its key is inferred, else the entries that differ
-/// from its key file. An entry emptied while it has no key sheets is none: the next run, or the
-/// key sheet, may give its answer.
+/// from its key file. An emptied entry is one only where a version with a key sheet has it too, as
+/// with one key for every version: elsewhere the next run, or the key sheet, may give the answer.
 pub fn changes(s: &Session) -> Vec<KeyRowDecision> {
     let ks = &s.key_sheets;
     let (false, Some(key), KeySource::Provided { forms }) = (ks.any(), &s.key, &s.definition.key)
     else {
-        let stands = |d: &&KeyRowDecision| ks.any() || ks.decision(d.form, d.question) != Some("");
+        let sheets = ks.forms();
+        let stands = |d: &&KeyRowDecision| {
+            let emptied = |f: &usize| ks.decision(*f, d.question) == Some("");
+            !emptied(&d.form) || sheets.iter().any(emptied)
+        };
         return ks.decisions.iter().filter(stands).cloned().collect();
     };
     let Ok(file) = crate::pipeline::provided_key(&s.definition, forms, 1) else {

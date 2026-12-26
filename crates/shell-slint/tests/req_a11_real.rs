@@ -3575,6 +3575,17 @@ fn req_a11_real_setup_asks_only_for_the_key_sheet_a_version_still_needs() {
         let exam = app.default_exam().expect("exam");
         app.confirm_key_sheets(&exam, Some(0), &[])
             .expect("version A");
+        if guess {
+            // beside another reading of its key sheet, version A's answers are no guess
+            let other = synth::write_key_sheets(&spec, &dir.path().join("other"), true);
+            app.read_key_sheets(&exam, &other[..1]).expect("read");
+            let rows = &app.key_sheets(&exam).expect("read").versions[0].rows;
+            let now: Vec<&String> = rows.iter().filter_map(|r| r.key_file.as_ref()).collect();
+            assert!(
+                !now.is_empty() && now.iter().all(|k| k.len() == 1),
+                "{now:?}"
+            );
+        }
         app.read_key_sheets(&exam, &keys[read..=read])
             .expect("read");
         let others = app.key_sheets(&exam).expect("read").other_versions;
