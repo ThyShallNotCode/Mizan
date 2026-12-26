@@ -43,7 +43,8 @@ export enum ButtonKind { primary, secondary, ghost, danger }
 export global Theme {
     // Theme switches, set by the shell.
     in-out property <bool> dark: false;
-    // When true, every token duration is 0 ms (OS "reduce motion").
+    // When true, every token duration is 0 ms. Set from the saved Reduce motion setting; on
+    // Windows the toolkit also stops animations when the system asks for less motion.
     in-out property <bool> reduce-motion: false;
 
     // ---- typography
@@ -82,8 +83,8 @@ export global Theme {
     out property <length> radius-xs: 3px;  // keycaps, tiny tags
     out property <length> radius-sm: 4px;  // chips (square), bars
     out property <length> radius-md: 6px;  // buttons, inputs
-    out property <length> radius-lg: 8px;  // cards, tiles
-    out property <length> radius-xl: 12px; // drawers, dialogs
+    out property <length> radius-lg: 8px;  // cards, tiles, floating bars and cards, dialogs
+    out property <length> radius-xl: 12px; // not used: the docked drawer is square
     out property <length> radius-full: 999px;
 
     // ---- sizes
@@ -103,11 +104,12 @@ export global Theme {
     out property <length> icon-lg: 24px;
     out property <length> focus-width: 2px;
     out property <length> focus-offset: 2px;
+    out property <length> scroll-lane: 14px; // the scroll bar's lane: list content keeps out of it
 
     // ---- motion
-    out property <duration> duration-fast: self.reduce-motion ? 0ms : 120ms;  // hover, press
-    out property <duration> duration-base: self.reduce-motion ? 0ms : 180ms;  // selection, toggles
-    out property <duration> duration-slow: self.reduce-motion ? 0ms : 260ms;  // drawers, progress
+    out property <duration> duration-fast: self.reduce-motion ? 0ms : 120ms;  // hover-in and release on buttons; a switch knob's colour
+    out property <duration> duration-base: self.reduce-motion ? 0ms : 180ms;  // a switch moved by the pointer; a floating surface fading in
+    out property <duration> duration-slow: self.reduce-motion ? 0ms : 260ms;  // a bar's new value
 
     // ---- elevation (drop shadows)
     out property <length> shadow-1-blur: 8px;
@@ -169,6 +171,7 @@ export global Theme {
     out property <color> warning-soft: self.dark ? #3A2C12 : #FAEBD3;
     out property <color> error: self.dark ? #F08A7E : #B3261E;
     out property <color> error-hover: self.dark ? #F4A398 : #962019;
+    out property <color> error-pressed: self.dark ? #D9746A : #7A1A14;
     out property <color> error-soft: self.dark ? #3E1F1C : #F7E0DC;
     out property <color> on-error: self.dark ? #2A0B08 : #FFFFFF;
     out property <color> info: self.dark ? #9DB4DA : #3D5A80;
@@ -247,6 +250,19 @@ export global Theme {
             : slot == 6 ? self.series-6
             : self.ink-3;
     }
+}
+
+// Easing for the few animations Mizan keeps (DESIGN.md §6). Not re-exported by app.slint:
+// an exported easing has no Rust getter and warns at build time.
+export global Motion {
+    out property <easing> ease-enter: cubic-bezier(0.23, 1, 0.32, 1); // appearing; a value settling
+    out property <easing> ease-move: cubic-bezier(0.77, 0, 0.175, 1); // moving on screen
+    out property <easing> ease-state: ease;                           // a colour change
+    out property <easing> ease-progress: linear;                      // a run's progress
+    // false after any key press or a screen reader's action on a button, an icon button or a
+    // switch, true again after a pointer click on one: every animation the pointer starts
+    // checks it, so nothing a key or a screen reader does animates, even under a resting pointer
+    in-out property <bool> by-pointer: true;
 }
 
 // ---------------------------------------------------------------- primitives
@@ -333,29 +349,32 @@ export component SeverityGlyph inherits Rectangle {
     }
 }
 
-// Keyboard hint, e.g. "Enter", "Ctrl+M". `inverse` for use on primary fills.
+// Keyboard hint, e.g. "Enter", "Ctrl+M". `inverse` for use on primary fills; `dimmed` on a
+// disabled control; `arabic` for an Arabic letter, which the mono face lacks.
 export component Keycap inherits Rectangle {
     in property <string> text;
     in property <bool> inverse;
+    in property <bool> dimmed;
+    in property <bool> arabic;
     width: max(18px, cap-label.preferred-width + 10px);
     height: 18px;
     border-radius: Theme.radius-xs;
-    background: self.inverse ? transparent : Theme.surface-raised;
+    background: self.inverse || self.dimmed ? transparent : Theme.surface-raised;
     border-width: 1px;
-    border-color: self.inverse ? Theme.on-primary : Theme.border-strong;
+    border-color: self.dimmed ? Theme.ink-disabled : self.inverse ? Theme.on-primary : Theme.border-strong;
     drop-shadow-offset-y: 1px;
     drop-shadow-blur: 0px;
-    drop-shadow-color: self.inverse ? transparent : Theme.border;
+    drop-shadow-color: self.inverse || self.dimmed ? transparent : Theme.border;
     accessible-role: AccessibleRole.none;
     HorizontalLayout {
         padding-left: 5px;
         padding-right: 5px;
         cap-label := Text {
             text: root.text;
-            font-family: Theme.font-mono;
+            font-family: root.arabic ? Theme.font-arabic : Theme.font-mono;
             font-size: Theme.text-2xs;
             font-weight: Theme.weight-medium;
-            color: root.inverse ? Theme.on-primary : Theme.ink-2;
+            color: root.dimmed ? Theme.ink-disabled : root.inverse ? Theme.on-primary : Theme.ink-2;
             vertical-alignment: center;
             horizontal-alignment: center;
             accessible-role: AccessibleRole.none; // the key is in the parent's description
@@ -390,18 +409,26 @@ export component Button inherits Rectangle {
     border-radius: Theme.radius-md;
     background: !self.enabled ? Theme.surface-sunken
         : self.kind == ButtonKind.primary ? (ta.pressed ? Theme.primary-pressed : ta.has-hover ? Theme.primary-hover : Theme.primary)
-        : self.kind == ButtonKind.danger ? (ta.has-hover ? Theme.error-hover : Theme.error)
+        : self.kind == ButtonKind.danger ? (ta.pressed ? Theme.error-pressed : ta.has-hover ? Theme.error-hover : Theme.error)
         : self.kind == ButtonKind.ghost ? (ta.pressed ? Theme.surface-pressed : ta.has-hover ? Theme.surface-hover : transparent)
         : (ta.pressed ? Theme.surface-pressed : ta.has-hover ? Theme.surface-hover : Theme.surface);
     border-width: self.kind == ButtonKind.secondary ? 1px : 0px;
-    border-color: Theme.border-strong;
-    animate background { duration: Theme.duration-fast; }
+    border-color: root.enabled ? Theme.border-strong : Theme.border;
+    // the pointer's hover-in and release fade; a press, hover-out, a new theme and anything a
+    // key does show at once
+    animate background {
+        duration: Motion.by-pointer && root.enabled && ta.has-hover && !ta.pressed ? Theme.duration-fast : 0ms;
+        easing: Motion.ease-state;
+    }
 
     accessible-role: AccessibleRole.button;
     accessible-enabled: root.enabled;
     accessible-label: root.text;
     accessible-description: root.key-hint;
     accessible-action-default => {
+        // a screen reader's action is no pointer: nothing it does animates, as after a key (a
+        // bar or card it opens shows at once)
+        Motion.by-pointer = false;
         if (root.enabled) {
             root.clicked();
         }
@@ -411,6 +438,7 @@ export component Button inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => {
+            Motion.by-pointer = true;
             fs.focus();
             root.clicked();
         }
@@ -422,7 +450,10 @@ export component Button inherits Rectangle {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
@@ -458,7 +489,8 @@ export component Button inherits Rectangle {
             alignment: center;
             Keycap {
                 text: root.key-hint;
-                inverse: root.filled;
+                inverse: root.filled && root.enabled;
+                dimmed: !root.enabled;
             }
         }
     }
@@ -491,23 +523,36 @@ export component IconButton inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     in property <bool> enabled: true;
+    in property <bool> hover-fades: true; // ThemeToggle sets false: its fill switches with the theme
     callback clicked();
+    // `button.focus()` focuses its key scope, as a Button's does (a card that opens hands the
+    // focus to its close button)
+    forward-focus: fs;
     width: Theme.control-height;
     height: Theme.control-height;
     border-radius: Theme.radius-md;
-    background: self.active ? Theme.primary-soft : ta.has-hover ? Theme.surface-hover : transparent;
-    animate background { duration: Theme.duration-fast; }
+    background: ta.pressed ? Theme.surface-pressed : self.active ? Theme.primary-soft
+        : ta.has-hover ? Theme.surface-hover : transparent;
+    // as a Button's: the pointer's hover-in and release fade, all else shows at once
+    animate background {
+        duration: root.hover-fades && Motion.by-pointer && root.enabled && ta.has-hover && !ta.pressed ? Theme.duration-fast : 0ms;
+        easing: Motion.ease-state;
+    }
     accessible-role: AccessibleRole.button;
     accessible-enabled: root.enabled;
     accessible-label: root.label;
     accessible-action-default => {
+        // as a Button's: a screen reader's action is no pointer
+        Motion.by-pointer = false;
         if (root.enabled) {
             root.clicked();
         }
     }
     ta := TouchArea {
         enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => {
+            Motion.by-pointer = true;
             fs.focus();
             root.clicked();
         }
@@ -518,7 +563,10 @@ export component IconButton inherits Rectangle {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
@@ -533,6 +581,27 @@ export component IconButton inherits Rectangle {
     FocusRing {
         active: fs.has-focus;
     }
+    // the label, once the pointer has rested on the button for the toolkit's fixed half second
+    // (nothing animates), drawn in the theme's colours. Last child: one declared before the
+    // TouchArea never sees the pointer.
+    Tooltip {
+        Rectangle {
+            background: Theme.ink;
+            border-radius: Theme.radius-sm;
+            HorizontalLayout {
+                padding-left: Theme.space-sm;
+                padding-right: Theme.space-sm;
+                padding-top: Theme.space-xs;
+                padding-bottom: Theme.space-xs;
+                Text {
+                    text: root.label;
+                    color: Theme.ink-inverse;
+                    font-size: Theme.text-xs;
+                    accessible-role: AccessibleRole.none; // the button carries the label
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- chips, pills, tags
@@ -542,18 +611,19 @@ export component Chip inherits Rectangle {
     in property <string> text;
     in property <string> count;
     in property <bool> selected;
+    in property <bool> toggle: true; // false: an action, a plain button with no pressed state
     out property <bool> has-focus: fs.has-focus;
     callback clicked();
     height: 28px;
     width: max(Theme.target-min, chip-layout.preferred-width);
     border-radius: self.height / 2;
-    background: self.selected ? Theme.ink : ta.has-hover ? Theme.surface-hover : Theme.surface;
+    background: self.selected ? Theme.ink : ta.pressed ? Theme.surface-pressed
+        : ta.has-hover ? Theme.surface-hover : Theme.surface;
     border-width: 1px;
     border-color: self.selected ? Theme.ink : Theme.border-strong;
-    animate background { duration: Theme.duration-fast; }
     accessible-role: AccessibleRole.button;
-    accessible-checkable: true;
-    accessible-checked: root.selected;
+    accessible-checkable: root.toggle;
+    accessible-checked: root.toggle && root.selected;
     accessible-label: root.count == "" ? root.text : root.text + ", " + root.count;
     accessible-action-default => {
         root.clicked();
@@ -569,7 +639,10 @@ export component Chip inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
@@ -675,7 +748,7 @@ export component Tag inherits Rectangle {
     }
 }
 
-// Mark-state glyph used in option chips and legends (same shapes as the overlays).
+// Mark-state glyph used in option chips and legends (the same kinds of shape as the overlays).
 export component MarkGlyph inherits Rectangle {
     in property <MarkState> mark: MarkState.selected;
     in property <length> size: 14px;
@@ -687,12 +760,13 @@ export component MarkGlyph inherits Rectangle {
         height: 100%;
         viewbox-width: 100;
         viewbox-height: 100;
+        fill: root.mark == MarkState.blank ? root.tint : transparent;
         stroke: root.tint;
-        stroke-width: 1.6px;
+        stroke-width: root.mark == MarkState.blank ? 0px : 1.6px;
         commands: root.mark == MarkState.selected ? "M 10 50 A 40 40 0 1 1 90 50 A 40 40 0 1 1 10 50 Z M 30 52 L 44 66 L 72 36"
             : root.mark == MarkState.ambiguous ? "M 50.00 10.00 A 40 40 0 0 1 62.36 11.96 M 70.00 15.36 A 40 40 0 0 1 79.73 23.23 M 84.64 30.00 A 40 40 0 0 1 89.13 41.68 M 90.00 50.00 A 40 40 0 0 1 88.04 62.36 M 84.64 70.00 A 40 40 0 0 1 76.77 79.73 M 70.00 84.64 A 40 40 0 0 1 58.32 89.13 M 50.00 90.00 A 40 40 0 0 1 37.64 88.04 M 30.00 84.64 A 40 40 0 0 1 20.27 76.77 M 15.36 70.00 A 40 40 0 0 1 10.87 58.32 M 10.00 50.00 A 40 40 0 0 1 11.96 37.64 M 15.36 30.00 A 40 40 0 0 1 23.23 20.27 M 30.00 15.36 A 40 40 0 0 1 41.68 10.87"
             : root.mark == MarkState.unreadable ? "M 14 14 L 86 14 L 86 86 L 14 86 Z M 14 38 L 38 14 M 14 62 L 62 14 M 14 86 L 86 14 M 38 86 L 86 38 M 62 86 L 86 62"
-            : "M 50.00 10.00 A 40 40 0 0 1 51.40 10.02 M 70.00 15.36 A 40 40 0 0 1 71.20 16.08 M 84.64 30.00 A 40 40 0 0 1 85.32 31.22 M 90.00 50.00 A 40 40 0 0 1 89.98 51.40 M 84.64 70.00 A 40 40 0 0 1 83.92 71.20 M 70.00 84.64 A 40 40 0 0 1 68.78 85.32 M 50.00 90.00 A 40 40 0 0 1 48.60 89.98 M 30.00 84.64 A 40 40 0 0 1 28.80 83.92 M 15.36 70.00 A 40 40 0 0 1 14.68 68.78 M 10.00 50.00 A 40 40 0 0 1 10.02 48.60 M 15.36 30.00 A 40 40 0 0 1 16.08 28.80 M 30.00 15.36 A 40 40 0 0 1 31.22 14.68";
+            : "M 80 50 A 10 10 0 1 0 100 50 A 10 10 0 1 0 80 50 Z M 68.28 78.28 A 10 10 0 1 0 88.28 78.28 A 10 10 0 1 0 68.28 78.28 Z M 40 90 A 10 10 0 1 0 60 90 A 10 10 0 1 0 40 90 Z M 11.72 78.28 A 10 10 0 1 0 31.72 78.28 A 10 10 0 1 0 11.72 78.28 Z M 0 50 A 10 10 0 1 0 20 50 A 10 10 0 1 0 0 50 Z M 11.72 21.72 A 10 10 0 1 0 31.72 21.72 A 10 10 0 1 0 11.72 21.72 Z M 40 10 A 10 10 0 1 0 60 10 A 10 10 0 1 0 40 10 Z M 68.28 21.72 A 10 10 0 1 0 88.28 21.72 A 10 10 0 1 0 68.28 21.72 Z";
     }
 }
 
@@ -701,21 +775,24 @@ export component MarkGlyph inherits Rectangle {
 // `selected` marks the reviewer's current choice (filled + check badge).
 export component OptionChip inherits Rectangle {
     in property <string> label;       // "A".."E", or "Blank" / "Multi" / "Unreadable"
-    in property <string> key-hint;    // "A", "Backspace", "Ctrl+M", "Ctrl+U"
+    in property <string> key-hint;    // "A", "Bksp", "Ctrl+M", "Ctrl+U"
     in property <bool> selected;
     in property <bool> suggested;
     in property <bool> special;       // true for Blank / Multi / Unreadable
     in property <MarkState> glyph: MarkState.blank;
+    in property <bool> has-glyph: true; // false for Not on roster / Duplicate: no mark names them
+    in property <bool> arabic;          // an Arabic label set: letter and key in the Arabic face
+    out property <bool> has-focus: fs.has-focus;
     callback clicked();
 
-    min-width: self.special ? 92px : 52px;
+    min-width: max(self.special ? 84px : 52px, chip-content.preferred-width);
     min-height: self.special ? 52px : 60px;
     max-height: self.min-height;
     border-radius: Theme.radius-lg;
-    background: self.selected ? Theme.primary : ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
+    background: self.selected ? (ta.pressed ? Theme.primary-pressed : Theme.primary)
+        : ta.pressed ? Theme.surface-pressed : ta.has-hover ? Theme.surface-hover : Theme.surface-raised;
     border-width: self.selected ? 0px : 1px;
     border-color: self.suggested ? Theme.accent : Theme.border-strong;
-    animate background { duration: Theme.duration-fast; }
     accessible-role: AccessibleRole.button;
     accessible-checkable: true;
     accessible-checked: root.selected;
@@ -736,21 +813,26 @@ export component OptionChip inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
         }
     }
 
-    VerticalLayout {
+    chip-content := VerticalLayout {
         padding: Theme.space-sm;
-        spacing: Theme.space-xs;
+        // the Arabic face's line is taller by the gap between letter and key: it takes the gap,
+        // and the key keeps its place
+        spacing: root.arabic ? 0px : Theme.space-xs;
         alignment: center;
         HorizontalLayout {
             alignment: center;
             spacing: Theme.space-xs + Theme.space-2xs;
-            if root.special: VerticalLayout {
+            if root.special && root.has-glyph: VerticalLayout {
                 alignment: center;
                 MarkGlyph {
                     mark: root.glyph;
@@ -760,6 +842,7 @@ export component OptionChip inherits Rectangle {
             }
             Text {
                 text: root.label;
+                font-family: root.arabic ? Theme.font-arabic : Theme.font-sans;
                 font-size: root.special ? Theme.text-sm : Theme.text-xl;
                 font-weight: Theme.weight-semibold;
                 color: root.selected ? Theme.on-primary : Theme.ink;
@@ -773,22 +856,24 @@ export component OptionChip inherits Rectangle {
             Keycap {
                 text: root.key-hint;
                 inverse: root.selected;
+                arabic: root.arabic;
             }
         }
     }
 
-    // engine suggestion: gold bar along the bottom edge
+    // engine suggestion: gold bar along the bottom edge; on the hover and pressed fills the gold
+    // is the darker text gold, the lighter one being too faint there
     if root.suggested && !root.selected: Rectangle {
         x: Theme.space-sm;
         y: root.height - 4px;
         width: root.width - 2 * Theme.space-sm;
         height: 3px;
         border-radius: 1.5px;
-        background: Theme.accent;
+        background: ta.pressed || ta.has-hover ? Theme.accent-ink : Theme.accent;
     }
 
     // selection badge
-    if root.selected: Rectangle {
+    if root.selected: badge := Rectangle {
         x: root.width - 12px;
         y: -6px;
         width: 18px;
@@ -865,6 +950,24 @@ export component Card inherits Rectangle {
     }
 }
 
+// A bar or card that floats over a screen: one chrome for all of them. It fades in when the
+// pointer opened it; a key opens it at once. It always closes at once.
+export component FloatingSurface inherits Rectangle {
+    in property <bool> fades: Motion.by-pointer;
+    background: Theme.surface-raised;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.border-strong;
+    drop-shadow-blur: Theme.shadow-2-blur;
+    drop-shadow-offset-y: Theme.shadow-2-offset;
+    drop-shadow-color: Theme.shadow-2-color;
+    opacity: root.fades ? 0 : 1;
+    animate opacity { duration: Theme.duration-base; easing: Motion.ease-enter; }
+    init => {
+        self.opacity = 1;
+    }
+}
+
 // KPI tile: small caps label, large value, optional unit and caption.
 export component StatTile inherits Rectangle {
     in property <string> label;
@@ -872,6 +975,8 @@ export component StatTile inherits Rectangle {
     in property <string> unit;
     in property <string> caption;
     in property <Tone> caption-tone: Tone.neutral;
+    // the caption wraps onto more lines instead of ending in an ellipsis
+    in property <bool> wrap-caption;
     min-width: 160px;
     background: Theme.surface;
     border-radius: Theme.radius-lg;
@@ -919,7 +1024,8 @@ export component StatTile inherits Rectangle {
             text: root.caption;
             font-size: Theme.text-xs;
             color: Theme.tone-fg(root.caption-tone);
-            overflow: elide;
+            wrap: root.wrap-caption ? word-wrap : no-wrap;
+            overflow: root.wrap-caption ? TextOverflow.clip : TextOverflow.elide;
             accessible-role: AccessibleRole.none;
         }
     }
@@ -968,8 +1074,7 @@ export component NavItem inherits Rectangle {
     callback clicked();
     width: Theme.nav-rail-width;
     height: 60px;
-    background: self.active ? Theme.nav-active-bg : ta.has-hover ? Theme.nav-hover-bg : transparent;
-    animate background { duration: Theme.duration-fast; }
+    background: self.active || ta.pressed ? Theme.nav-active-bg : ta.has-hover ? Theme.nav-hover-bg : transparent;
     accessible-role: AccessibleRole.tab;
     accessible-label: root.badge == "" ? root.label : root.label + ", " + root.badge + " open";
     // Tabs expose the current page as "selected" (as Slint's own TabWidget does), not "checked".
@@ -989,7 +1094,10 @@ export component NavItem inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.clicked();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.clicked();
+                }
                 return accept;
             }
             return reject;
@@ -1036,7 +1144,7 @@ export component NavItem inherits Rectangle {
         badge-text := Text {
             text: root.badge;
             font-family: Theme.font-mono;
-            font-size: 10px;
+            font-size: Theme.text-2xs;
             font-weight: Theme.weight-semibold;
             color: #1C2430;
             horizontal-alignment: center;
@@ -1090,10 +1198,15 @@ export component StatusBar inherits Rectangle {
 
 // Breadcrumb trail "MATH 101 / Midterm 1 / Term 1448-1"; the last part shown is current. An
 // empty part (an exam without a course code, no exam open) is left out with its separator, so
-// a trail never ends in "/".
+// a trail never ends in "/". In a bar too narrow for the whole trail the first part shown, the
+// course or else the exam, gives way first: it ends in "…", down to 72 px. The second part
+// shown gives way next, down to 72 px too.
 export component Breadcrumb inherits HorizontalLayout {
     in property <[string]> parts;
-    // the last part shown (a trail has at most four parts; a part past the end reads "")
+    // the first, the second and the last part shown (a trail has at most four parts; a part
+    // past the end reads ""; a trail of one part has no second: 4, past every part)
+    property <int> first: root.parts[0] != "" ? 0 : root.parts[1] != "" ? 1 : root.parts[2] != "" ? 2 : 3;
+    property <int> second: root.first < 1 && root.parts[1] != "" ? 1 : root.first < 2 && root.parts[2] != "" ? 2 : root.first < 3 && root.parts[3] != "" ? 3 : 4;
     property <int> last: root.parts[3] != "" ? 3 : root.parts[2] != "" ? 2 : root.parts[1] != "" ? 1 : 0;
     for part[i] in root.parts: HorizontalLayout {
         spacing: Theme.space-sm;
@@ -1107,8 +1220,17 @@ export component Breadcrumb inherits HorizontalLayout {
             font-weight: i == root.last ? Theme.weight-semibold : Theme.weight-regular;
             color: i == root.last ? Theme.ink : Theme.ink-2;
             vertical-alignment: center;
+            // only the first and the second part shown shrink, each to 72 px at the least (a
+            // shorter name keeps its width). A bar too narrow shares the cut by weight among
+            // what can shrink, and a button with a key hint weighs 1, so the first part weighs a
+            // million and the second a thousand: the first takes the cut until it is down to
+            // 72 px, then the second, and the bar's controls keep their widths until both are
+            overflow: i == root.first || i == root.second ? TextOverflow.elide : TextOverflow.clip;
+            horizontal-stretch: i == root.first ? 1000000 : i == root.second ? 1000 : 0;
+            // (an empty text still measures a few pixels wide)
+            min-width: part == "" ? 0px : i == root.first || i == root.second ? min(72px, self.preferred-width) : self.preferred-width;
         }
-        if i < root.last: Text {
+        if part != "" && i < root.last: Text {
             text: "/";
             font-size: Theme.text-sm;
             color: Theme.ink-3;
@@ -1147,6 +1269,13 @@ export component SearchField inherits Rectangle {
         input.focus();
         if (select) {
             input.select-all();
+        }
+    }
+    // the whole field takes a click: on the glyph, the hint or the padding too
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => {
+            input.focus();
         }
     }
     HorizontalLayout {
@@ -1223,18 +1352,21 @@ export component ProgressBar inherits Rectangle {
     in property <float> value;        // 0..1
     in property <Tone> tone: Tone.primary;
     in property <length> thickness: 6px;
+    in property <bool> animated: true; // false where the value moves with every key
     height: self.thickness;
     border-radius: self.thickness / 2;
     background: Theme.track;
     accessible-role: AccessibleRole.progress-indicator;
-    accessible-value: round(clamp(root.value, 0, 1) * 100) + "%";
+    accessible-value: round(clamp(root.value, 0, 1) * 100) + " %";
+    // the value the fill shows: a new value moves it at an even pace; a resize does not animate
+    property <float> shown: clamp(root.value, 0, 1);
+    animate shown { duration: root.animated ? Theme.duration-slow : 0ms; easing: Motion.ease-progress; }
     Rectangle {
         x: 0;
-        width: parent.width * clamp(root.value, 0, 1);
+        width: parent.width * root.shown;
         height: parent.height;
         border-radius: parent.border-radius;
         background: root.tone == Tone.neutral ? Theme.ink-2 : Theme.tone-fg(root.tone);
-        animate width { duration: Theme.duration-slow; easing: ease-out; }
     }
 }
 
@@ -1247,11 +1379,17 @@ export component MeterBar inherits Rectangle {
     in property <float> ci-high: -1;
     in property <color> fill: Theme.series-1;
     in property <string> value-text;
+    // the place for the value text, right of the track
+    in property <length> value-width: 40px;
     in property <length> thickness: 8px;
+    in property <bool> animated: true; // false where the value moves with every key
     height: 20px;
     accessible-role: AccessibleRole.progress-indicator;
     accessible-value: root.value-text;
-    property <length> track-width: self.width - 48px;
+    property <length> track-width: self.width - root.value-width - Theme.space-sm;
+    // the value the fill shows: a new value settles into place; a resize does not animate
+    property <float> shown: clamp(root.value, 0, 1);
+    animate shown { duration: root.animated ? Theme.duration-slow : 0ms; easing: Motion.ease-enter; }
     // track
     Rectangle {
         x: 0;
@@ -1265,11 +1403,10 @@ export component MeterBar inherits Rectangle {
     Rectangle {
         x: 0;
         y: (parent.height - root.thickness) / 2;
-        width: root.track-width * clamp(root.value, 0, 1);
+        width: root.track-width * root.shown;
         height: root.thickness;
         border-radius: root.thickness / 2;
         background: root.fill;
-        animate width { duration: Theme.duration-slow; easing: ease-out; }
     }
     // CI whisker
     if root.ci-low >= 0 && root.ci-high >= 0: Rectangle {
@@ -1301,7 +1438,7 @@ export component MeterBar inherits Rectangle {
     }
     Text {
         x: root.track-width + Theme.space-sm;
-        width: 40px;
+        width: root.value-width;
         height: parent.height;
         text: root.value-text;
         font-family: Theme.font-mono;
@@ -1401,9 +1538,9 @@ export component GroupHeader inherits Rectangle {
     in property <bool> expanded: true;
     callback toggled();
     height: 32px;
-    background: Theme.surface-sunken;
+    background: ta.pressed ? Theme.surface-pressed : Theme.surface-sunken;
     accessible-role: AccessibleRole.button;
-    accessible-label: root.code + " " + root.title + ", " + root.count + " items";
+    accessible-label: root.code + " " + root.title + ", " + root.count + (root.count == "1" ? " item" : " items");
     accessible-expandable: true;
     accessible-expanded: root.expanded;
     accessible-action-default => {
@@ -1426,7 +1563,10 @@ export component GroupHeader inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             if (event.text == " " || event.text == Key.Return) {
-                root.toggled();
+                // held, the key presses once: the system repeats it while it stays down
+                if (!event.repeat) {
+                    root.toggled();
+                }
                 return accept;
             }
             return reject;
@@ -1434,7 +1574,7 @@ export component GroupHeader inherits Rectangle {
     }
     HorizontalLayout {
         padding-left: Theme.space-lg;
-        padding-right: Theme.space-md;
+        padding-right: Theme.scroll-lane;
         spacing: Theme.space-sm;
         VerticalLayout {
             alignment: center;
@@ -1556,24 +1696,28 @@ export component TableRow inherits Rectangle {
     // row with another item by the release, and `picked` names the item that was pressed.
     in property <string> key;
     callback picked(string);
+    // A row that only shows figures (the grade distribution's counts): it takes no click, does
+    // not light up under the pointer and is not offered as a row to select.
+    in property <bool> inert;
     property <string> pressed-key;
     min-height: self.header ? Theme.row-height-compact + 4px : self.row-height;
-    background: self.header ? Theme.surface-sunken : self.selected ? Theme.primary-soft : ta.has-hover ? Theme.surface-hover : transparent;
+    background: self.header ? Theme.surface-sunken : self.selected || ta.pressed ? Theme.primary-soft
+        : ta.has-hover ? Theme.surface-hover : transparent;
     // Slint requires a constant accessible-role (a `header ? none : list-item` binding fails to
     // compile unless every instance sets `header` to a literal), so header rows are list items
     // too; they are never selectable and have no default action.
     accessible-role: AccessibleRole.list-item;
     // Row selection is "selected", not "checked" (a row is not a checkbox).
-    accessible-item-selectable: !self.header;
+    accessible-item-selectable: !self.header && !self.inert;
     accessible-item-selected: self.selected;
     accessible-action-default => {
-        if (!root.header) {
+        if (!root.header && !root.inert) {
             root.clicked();
             root.picked(root.key);
         }
     }
     ta := TouchArea {
-        enabled: !root.header;
+        enabled: !root.header && !root.inert;
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) {
                 root.pressed-key = root.key;
@@ -1669,7 +1813,7 @@ export component BubbleOverlay inherits Rectangle {
             text: root.mark == MarkState.ambiguous ? "?" : root.mark == MarkState.unreadable ? "!" : "–";
             color: Theme.mark-badge-fg(root.mark);
             accessible-role: AccessibleRole.none; // the overlay's label names the state
-            font-size: max(10px, root.width * 0.24);
+            font-size: max(11px, root.width * 0.24);
             font-weight: Theme.weight-semibold;
             horizontal-alignment: center;
             vertical-alignment: center;

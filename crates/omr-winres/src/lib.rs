@@ -40,8 +40,26 @@ pub fn embed(info: &Info) {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let version = parse_version(&env::var("CARGO_PKG_VERSION").unwrap_or_default());
-    let resources = resources(ICON, version, info).expect("omr-winres: assets/mizan.ico");
+    // The build's name, which the release workflow sets (omr-app's `build` module compiles in
+    // the same variables): cargo runs this again when one of them changes.
+    let named = |name: &str| {
+        println!("cargo:rerun-if-env-changed={name}");
+        env::var(name).ok()
+    };
+    let (version, commit, kind) = (
+        named("MIZAN_BUILD_VERSION"),
+        named("MIZAN_BUILD_COMMIT"),
+        named("MIZAN_BUILD_KIND"),
+    );
+    let package = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let product = product_version(
+        &package,
+        version.as_deref(),
+        commit.as_deref(),
+        kind.as_deref(),
+    );
+    let numbers = file_version(version.as_deref().unwrap_or(&package), &package);
+    let resources = resources(ICON, numbers, &product, info).expect("omr-winres: assets/mizan.ico");
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let (file, bytes) = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         ("mizan.res", res_file(&resources))
@@ -68,9 +86,64 @@ pub fn parse_version(v: &str) -> [u16; 4] {
     out
 }
 
+/// The version numbers of a build named `version` (the version its downloads are named with):
+/// its three numbers and the number its pre-release ends with, "0.1.0-preview.5" → [0, 1, 0, 5].
+/// A name that is no version, such as "ci-8fca75d" for a build without a tag, gives the numbers
+/// of `package`, the workspace's version.
+pub fn file_version(version: &str, package: &str) -> [u16; 4] {
+    let numbers = |v: &str| -> Option<[u16; 4]> {
+        let (core, pre) = v.trim().split_once('-').unwrap_or((v.trim(), ""));
+        let mut parts = core.split('.');
+        let mut out = [0u16; 4];
+        for slot in &mut out[..3] {
+            *slot = parts.next()?.parse().ok()?;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+        out[3] = pre.rsplit('.').next()?.parse().unwrap_or(0);
+        Some(out)
+    };
+    numbers(version)
+        .or_else(|| numbers(package))
+        .unwrap_or_else(|| parse_version(package))
+}
+
+/// The product version of the build that `MIZAN_BUILD_VERSION`, `MIZAN_BUILD_COMMIT` and
+/// `MIZAN_BUILD_KIND` name, as `omr --version` says it after the program's name: the version,
+/// then "test build" for a test build and the commit, or "built from source" when it names no
+/// commit ("0.1.0-preview.5 (test build, 8fca75d)", "0.1.0 (built from source)"). An empty
+/// value names nothing; with no version, the build has `package`'s.
+pub fn product_version(
+    package: &str,
+    version: Option<&str>,
+    commit: Option<&str>,
+    kind: Option<&str>,
+) -> String {
+    fn given(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let mut notes = Vec::new();
+    if given(kind) == Some("test") {
+        notes.push("test build");
+    }
+    notes.push(given(commit).map_or("built from source", |c| c.get(..7).unwrap_or(c)));
+    format!(
+        "{} ({})",
+        given(version).unwrap_or(package),
+        notes.join(", ")
+    )
+}
+
 /// The icon images (one RT_ICON each), the icon group (RT_GROUP_ICON 1, the executable's icon)
-/// and the version resource (RT_VERSION 1).
-pub fn resources(ico: &[u8], version: [u16; 4], info: &Info) -> Result<Vec<Resource>, String> {
+/// and the version resource (RT_VERSION 1), whose file version is `version` and whose product
+/// version reads `product`.
+pub fn resources(
+    ico: &[u8],
+    version: [u16; 4],
+    product: &str,
+    info: &Info,
+) -> Result<Vec<Resource>, String> {
     let rd16 = |o: usize| -> Result<u16, String> {
         ico.get(o..o + 2)
             .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -121,7 +194,7 @@ pub fn resources(ico: &[u8], version: [u16; 4], info: &Info) -> Result<Vec<Resou
         kind: RT_VERSION,
         id: 1,
         lang: LANG_EN_US,
-        data: version_info(version, info),
+        data: version_info(version, product, info),
     });
     Ok(out)
 }
@@ -161,7 +234,7 @@ fn string(key: &str, value: &str) -> Vec<u8> {
     block(key, &w, (w.len() / 2) as u16, true, &[])
 }
 
-fn version_info(v: [u16; 4], info: &Info) -> Vec<u8> {
+fn version_info(v: [u16; 4], product: &str, info: &Info) -> Vec<u8> {
     let ms = (u32::from(v[0]) << 16) | u32::from(v[1]);
     let ls = (u32::from(v[2]) << 16) | u32::from(v[3]);
     let mut fixed = Vec::new();
@@ -196,7 +269,7 @@ fn version_info(v: [u16; 4], info: &Info) -> Vec<u8> {
             string("InternalName", info.original_filename),
             string("OriginalFilename", info.original_filename),
             string("ProductName", "Mizan"),
-            string("ProductVersion", &text),
+            string("ProductVersion", product),
         ],
     );
     let strings = block("StringFileInfo", &[], 0, true, &[table]);
@@ -369,6 +442,9 @@ mod tests {
         original_filename: "omr-desktop.exe",
     };
 
+    /// The product version of a build from source.
+    const SOURCE: &str = "0.1.0 (built from source)";
+
     fn rd16(b: &[u8], o: usize) -> u16 {
         u16::from_le_bytes([b[o], b[o + 1]])
     }
@@ -410,7 +486,7 @@ mod tests {
 
     #[test]
     fn the_group_names_every_image_and_the_version_is_parsed() {
-        let r = resources(ICON, parse_version("0.1.0"), &INFO).unwrap();
+        let r = resources(ICON, parse_version("0.1.0"), SOURCE, &INFO).unwrap();
         let icons = r.iter().filter(|x| x.kind == RT_ICON).count();
         let group = r.iter().find(|x| x.kind == RT_GROUP_ICON).unwrap();
         assert_eq!(group.id, 1, "the executable's icon is the lowest group id");
@@ -432,7 +508,7 @@ mod tests {
 
     #[test]
     fn the_res_file_is_a_sequence_of_aligned_entries() {
-        let r = resources(ICON, [0, 1, 0, 0], &INFO).unwrap();
+        let r = resources(ICON, [0, 1, 0, 0], SOURCE, &INFO).unwrap();
         let res = res_file(&r);
         let mut at = 0;
         let mut seen = Vec::new();
@@ -452,7 +528,7 @@ mod tests {
 
     #[test]
     fn the_coff_object_has_one_relocated_rsrc_section() {
-        let r = resources(ICON, [0, 1, 0, 0], &INFO).unwrap();
+        let r = resources(ICON, [0, 1, 0, 0], SOURCE, &INFO).unwrap();
         let o = coff_object(&r, Machine::X64);
         assert_eq!(rd16(&o, 0), 0x8664);
         assert_eq!(rd16(&o, 2), 1, "one section");
@@ -486,9 +562,76 @@ mod tests {
 
     #[test]
     fn a_broken_icon_is_refused() {
-        assert!(resources(b"not an icon", [0; 4], &INFO).is_err());
+        assert!(resources(b"not an icon", [0; 4], SOURCE, &INFO).is_err());
         let mut truncated = ICON[..64].to_vec();
         truncated[6 + 8] = 0xFF; // first image size far past the end
-        assert!(resources(&truncated, [0; 4], &INFO).is_err());
+        assert!(resources(&truncated, [0; 4], SOURCE, &INFO).is_err());
+    }
+
+    /// The text of the string `key` in the version resource `v`.
+    fn string_value(v: &[u8], key: &str) -> String {
+        let k = utf16z(key);
+        let at = (0..v.len() - k.len())
+            .step_by(2)
+            .find(|&i| v[i..].starts_with(&k))
+            .unwrap_or_else(|| panic!("no {key} in the version resource"));
+        // the block's wValueLength, in characters with the closing NUL, then the value after the
+        // key, 4-aligned
+        let units = rd16(v, at - 4) as usize;
+        let start = (at + k.len() + 3) & !3;
+        let text: Vec<u16> = v[start..start + 2 * units]
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16(&text[..units - 1]).unwrap()
+    }
+
+    /// A build that the release workflow names carries its name in the version resource: the
+    /// product version reads as `omr --version` says it, and the file version's fourth number is
+    /// the preview's, so Explorer tells the previews of one version apart.
+    #[test]
+    fn the_version_resource_names_the_build() {
+        let product = product_version(
+            "0.1.0",
+            Some("0.1.0-preview.5"),
+            Some("8fca75d6e3b2c1a09f8e7d6c5b4a39281706f5e4"),
+            Some("test"),
+        );
+        assert_eq!(product, "0.1.0-preview.5 (test build, 8fca75d)");
+        let numbers = file_version("0.1.0-preview.5", "0.1.0");
+        assert_eq!(numbers, [0, 1, 0, 5]);
+        let r = resources(ICON, numbers, &product, &INFO).unwrap();
+        let v = &r.iter().find(|x| x.kind == RT_VERSION).unwrap().data;
+        assert_eq!(rd32(v, 40), 0xFEEF_04BD, "VS_FIXEDFILEINFO");
+        // the file and the product version, each 0.1 then 0.5
+        for at in [48, 56] {
+            assert_eq!((rd32(v, at), rd32(v, at + 4)), (1, 5));
+        }
+        assert_eq!(string_value(v, "ProductVersion"), product);
+        assert_eq!(string_value(v, "FileVersion"), "0.1.0.5");
+        assert_eq!(string_value(v, "FileDescription"), "Mizan");
+        assert_eq!(string_value(v, "ProductName"), "Mizan");
+    }
+
+    /// A build the release workflow does not name (a developer's, one from a source archive)
+    /// says it was built from source, with the workspace's version; an empty value names nothing
+    /// and only "test" makes a test build. A name that is no version ("ci-8fca75d", a build
+    /// without a tag) keeps the workspace's numbers.
+    #[test]
+    fn a_build_without_a_name_was_built_from_source() {
+        for (version, commit, kind) in [(None, None, None), (Some(""), Some(" "), Some(""))] {
+            assert_eq!(product_version("0.1.0", version, commit, kind), SOURCE);
+        }
+        assert_eq!(
+            product_version("0.1.0", Some("0.1.0"), Some("8fca75d"), Some("release")),
+            "0.1.0 (8fca75d)"
+        );
+        assert_eq!(
+            product_version("0.1.0", Some("ci-8fca75d"), Some("8fca75d"), Some("test")),
+            "ci-8fca75d (test build, 8fca75d)"
+        );
+        assert_eq!(file_version("0.1.0", "0.1.0"), [0, 1, 0, 0]);
+        assert_eq!(file_version("ci-8fca75d", "0.1.0"), [0, 1, 0, 0]);
+        assert_eq!(file_version("1.22.333-preview.4", "0.1.0"), [1, 22, 333, 4]);
     }
 }

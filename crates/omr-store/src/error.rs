@@ -28,10 +28,14 @@ pub enum StoreError {
         /// Minimum version.
         required: String,
     },
-    /// The project schema is newer than this app (SYS-016): open read-only.
-    #[error("project schema version {found} is newer than this app ({supported}); read-only")]
+    /// The project was saved by a newer version of the app (SYS-016): its format or its schema
+    /// is newer than this app's. It is not opened at all, not even read-only.
+    #[error(
+        "this exam was saved by a newer version of Mizan (project format {found}; this version \
+         reads up to {supported})"
+    )]
     SchemaTooNew {
-        /// `user_version` found.
+        /// The format major, or the schema's `user_version`, found.
         found: i64,
         /// Newest version this app knows.
         supported: i64,
@@ -57,6 +61,10 @@ pub enum StoreError {
     /// A write conflicts with an immutable or append-only row.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// An earlier write of the open group failed, so nothing of the group is kept
+    /// ([`crate::Project::begin_group`]): the project is opened again to go on.
+    #[error("an earlier change could not be saved")]
+    GroupLost,
     /// Input rejected by a store rule (reason codes, PII in payloads, bad identifiers).
     #[error("invalid: {0}")]
     Invalid(String),
@@ -116,5 +124,18 @@ mod tests {
             .unwrap();
         assert_eq!(e.code, "SYS-015");
         assert!(StoreError::NotFound("x".into()).exception().is_none());
+    }
+
+    /// A project a newer version saved is refused, and said so in words: it is not opened
+    /// read-only.
+    #[test]
+    fn a_newer_versions_project_is_said_so() {
+        let t = StoreError::SchemaTooNew {
+            found: 99,
+            supported: 1,
+        }
+        .to_string();
+        assert!(t.contains("saved by a newer version of Mizan"), "{t}");
+        assert!(!t.contains("read-only"), "{t}");
     }
 }

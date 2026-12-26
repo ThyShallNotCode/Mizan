@@ -16,8 +16,10 @@
 mod common;
 
 use common::*;
+use omr_app::exam::{KeyFilePoints, read_clo_csv};
 use omr_app::keysheet::{RowStatus, read_key_sheets, summary_html};
-use omr_app::model::{KeyRowDecision, PageStatus, ResponseStatus};
+use omr_app::model::{KeyCell, KeyRowDecision, PageStatus, ResponseStatus};
+use omr_app::store::StoreWriter;
 use omr_app::{ExamProject, FormKey, ItemKind, KeySource};
 use omr_forms::legacy::LegacyField;
 use omr_imaging::GrayImage;
@@ -109,6 +111,11 @@ fn file_key() -> KeySource {
             })
             .collect(),
     }
+}
+
+/// The whole exam as its snapshot holds it, to compare.
+fn state(p: &ExamProject) -> String {
+    serde_json::to_string(&p.session).unwrap()
 }
 
 const DECISION_FILES: &[&str] = &[
@@ -458,7 +465,37 @@ fn a_named_key_sheet_without_a_marker_is_refused_never_read() {
             .iter()
             .any(|i| i.kind == ItemKind::Notice && i.code == "SCO-003")
     );
+    // Now that the key is a file's, a sheet that comes later with only 0 as its number is a
+    // student's. Regression: it was left out as a key sheet, and nothing said so.
+    let zeros = sheet(&e, &Marks::new(&answers, "0000000000", Some(0)), 33);
+    let late = write(&tmp.path().join("later"), "s1.png", &png(&zeros));
+    p.add_scans(&[late], &options(&out, 1), &|_| {}).unwrap();
+    assert_eq!(p.session.booklets.len(), 2);
+    assert!(p.queue(None).iter().any(|i| i.kind == ItemKind::Identity));
     p.close().unwrap();
+}
+
+/// A confirmation an older build left half saved (recorded, its exam not saved) is given again.
+#[test]
+fn a_confirmation_that_was_not_saved_is_given_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = stack(&tmp.path().join("scans"));
+    s.students.append(&mut s.keys);
+    let def = legacy_def("Final", N, &["A", "B"], KeySource::None);
+    let out = tmp.path().join("exam");
+    let p = grade(&def, &s.students, &out, 2);
+    let held = p.session.key_sheets.hold_rows.clone();
+    assert!(!held.is_empty());
+    p.close().unwrap();
+    let package = out.join("project.omrproj");
+    let mut st = StoreWriter::open(&package, "principal:test").unwrap();
+    let why = omr_store::Reason::code("ADJUDICATION");
+    st.resolve(&held, &why, "key_sheet_confirmed").unwrap();
+    st.keep().unwrap();
+    st.close().unwrap();
+    let mut p = ExamProject::open(&package, "principal:test").unwrap();
+    let r = p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    assert!(!r.held);
 }
 
 #[test]
@@ -539,6 +576,14 @@ fn a_key_sheet_with_a_blank_version_is_never_graded_as_a_student() {
         } else {
             assert!(k.usable() && k.form == Some(0), "{:?}", k.refusal);
         }
+        p.close().unwrap();
+        // Coming with later scans, it is taken in with them.
+        let k = inputs.remove(2);
+        let out = tmp.path().join("later");
+        let mut p = grade(&def, &inputs, &out, 2);
+        p.add_scans(&[k], &options(&out, 2), &|_| {}).unwrap();
+        assert_eq!(p.session.booklets.len(), 4);
+        assert_eq!(p.session.key_sheets.sheets.len(), 1);
         p.close().unwrap();
     }
 }
@@ -859,7 +904,7 @@ fn a_key_summary_row_crop_shows_its_own_printed_question_number() {
 /// confirmed (`omr key set`, an audited new key version) stays the instructor's decision when
 /// the key sheet is scanned again in a later batch, which drops the confirmation: the next
 /// summary shows the row as decided and the re-confirmed key keeps the correction (it reverted
-/// silently to the sheet's reading).
+/// silently to the sheet's reading). An entry emptied stays empty, and so holds the release.
 #[test]
 fn a_key_correction_after_confirmation_survives_a_rescan_of_the_key_sheet() {
     let tmp = tempfile::tempdir().unwrap();
@@ -873,6 +918,7 @@ fn a_key_correction_after_confirmation_survives_a_rescan_of_the_key_sheet() {
     let fixed = char::from(b'A' + (key(0, 1) + 1) % 5).to_string();
     p.set_key(0, 2, &fixed).unwrap();
     assert_eq!(p.session.key.as_ref().unwrap().version, 2);
+    p.set_key(0, 5, "").unwrap();
     // The key sheet of version A scanned again, in a later batch.
     let e = iau();
     let rescan = write(
@@ -885,14 +931,171 @@ fn a_key_correction_after_confirmation_survives_a_rescan_of_the_key_sheet() {
     assert!(p.session.key_unconfirmed(), "a new key sheet waits again");
     let sum = p.key_sheet_summary(false).unwrap();
     let a = sum.versions.iter().find(|v| v.version == "A").unwrap();
-    let row = &a.rows[1];
-    assert_eq!(row.status, RowStatus::Decided);
-    assert_eq!(row.answer, fixed);
-    assert!(row.highlight);
+    for (row, answer) in [(&a.rows[1], fixed.as_str()), (&a.rows[4], "")] {
+        assert_eq!(row.status, RowStatus::Decided);
+        assert_eq!(row.answer, answer);
+        assert!(row.highlight);
+    }
     let r = p.confirm_key_sheets(None, Vec::new(), None).unwrap();
-    assert_eq!(r.key_version, Some(3));
-    assert_eq!(p.session.key.as_ref().unwrap().forms[0][1].text(), fixed);
+    assert_eq!(r.key_version, Some(4));
+    let key = &p.session.key.as_ref().unwrap().forms[0];
+    assert_eq!([1, 4].map(|q| key[q].text()), [fixed, String::new()]);
+    let held = p.session.release_blocked().unwrap();
+    assert!(held.contains("no key for A-Q5"), "{held}");
     p.close().unwrap();
+}
+
+/// A question voided, or given a second answer, before the exam gets its key sheets stays so: the
+/// summary shows it as decided. An entry that was emptied is the key sheet's to give, and a key
+/// file that comes in between is the whole key. Regression: the key sheets' answers replaced what
+/// was changed, and nothing said so; an emptied entry stayed empty, as decided, when only the other
+/// version had a key sheet yet.
+#[test]
+fn a_key_change_before_the_key_sheets_come_stands() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = stack(&tmp.path().join("scans"));
+    let def = legacy_def("Final", N, &["A", "B"], file_key());
+    let KeySource::Provided { forms } = file_key() else {
+        unreachable!()
+    };
+    let of_file = [3, 6, 8].map(|q| forms[0].answers[q - 1].clone());
+    for (file_after, decided, want) in [
+        (false, vec![3, 6], ["*", "A|B", of_file[2].as_str()]),
+        (true, vec![], of_file.each_ref().map(String::as_str)),
+    ] {
+        let out = tmp.path().join(format!("exam-{file_after}"));
+        let mut p = grade(&def, &s.students, &out, 2);
+        for (q, answer) in [(3, "*"), (6, "A|B"), (8, "")] {
+            p.set_key(0, q, answer).unwrap();
+        }
+        if file_after {
+            p.replace_key(forms.clone(), None, None).unwrap();
+        }
+        p.add_key_sheets(&s.keys, &options(&out, 2), &|_| {})
+            .unwrap();
+        let sum = p.key_sheet_summary(false).unwrap();
+        let rows = sum.versions.iter().flat_map(|v| &v.rows);
+        let shown = rows.filter(|r| r.status == RowStatus::Decided);
+        assert_eq!(shown.map(|r| r.question).collect::<Vec<_>>(), decided);
+        p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+        let key = &p.session.key.as_ref().unwrap().forms[0];
+        assert_eq!([3, 6, 8].map(|q: usize| key[q - 1].text()), want);
+        p.close().unwrap();
+    }
+    let out = tmp.path().join("one-by-one");
+    let mut p = grade(&def, &s.students, &out, 2);
+    for sheet in s.keys.chunks(1) {
+        p.add_key_sheets(sheet, &options(&out, 2), &|_| {}).unwrap();
+        p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+        let b8 = p.session.key.as_ref().unwrap().forms[1][7].text();
+        assert_eq!(b8, forms[1].answers[7]);
+        p.set_key(1, 8, "").unwrap();
+    }
+}
+
+/// A key guessed from the answers is guessed again in every run, and what the instructor changed
+/// or confirmed in it is not. Regression: the next run put the guess back, or the key sheet's
+/// reading once the other version's key sheet came, and the exam could be released with it.
+#[test]
+fn a_change_to_a_guessed_key_stands_in_later_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = stack(&tmp.path().join("scans"));
+    let def = legacy_def("Final", N, &["A", "B"], KeySource::Inferred);
+    let out = tmp.path().join("exam");
+    let mut p = grade(&def, &s.students[..5], &out, 2);
+    let guess = p.session.key.as_ref().unwrap().forms[0][7].text();
+    for (q, answer) in [(3, "*"), (6, "A|B"), (8, "")] {
+        p.set_key(0, q, answer).unwrap();
+    }
+    let entries = |p: &ExamProject, questions: &[usize]| {
+        let key = &p.session.key.as_ref().unwrap().forms[0];
+        let texts = questions.iter().map(|q| key[q - 1].text());
+        texts.collect::<Vec<_>>()
+    };
+    // An entry that was emptied is guessed again. A run that changes nothing is no new version.
+    for run in 0..3 {
+        let before = p.session.key.clone();
+        p.add_scans(&s.students[..5], &options(&out, 2), &|_| {})
+            .unwrap();
+        assert_eq!(entries(&p, &[3, 6, 8]), ["*", "A|B", &guess]);
+        assert!(run == 0 || p.session.key == before);
+    }
+    // Version A gets its key sheet, and one of its answers is corrected.
+    p.set_key(0, 8, "").unwrap();
+    p.add_key_sheets(&s.keys[..1], &options(&out, 2), &|_| {})
+        .unwrap();
+    p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    let of_sheet = char::from(b'A' + key(0, 7)).to_string();
+    assert_eq!(entries(&p, &[3, 6, 8]), ["*", "A|B", &of_sheet]);
+    let fixed = char::from(b'A' + (key(0, 1) + 1) % 5).to_string();
+    p.set_key(0, 2, &fixed).unwrap();
+    // Version B's key is still a guess: an entry that was emptied is guessed again, or its key
+    // sheet's to give. Regression: it stayed empty, as decided, once version A had a key sheet.
+    let b5 = |p: &ExamProject| p.session.key.as_ref().unwrap().forms[1][4].text();
+    let guess = b5(&p);
+    p.set_key(1, 5, "").unwrap();
+    p.add_scans(&s.students[..5], &options(&out, 2), &|_| {})
+        .unwrap();
+    assert!(!guess.is_empty() && b5(&p) == guess);
+    p.set_key(1, 5, "").unwrap();
+    // As confirmed from another reading of the sheet than the next run's.
+    let confirmed = KeyCell::Options(vec![(key(0, 9) + 1) % 5]);
+    p.session.key.as_mut().unwrap().forms[0][9] = confirmed.clone();
+    // Then version B gets its own, and the key is no guess any more.
+    p.add_key_sheets(&s.keys[1..], &options(&out, 2), &|_| {})
+        .unwrap();
+    p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    assert!(!p.session.key.as_ref().unwrap().inferred);
+    let stand = [&fixed, "*", "A|B", &of_sheet, &confirmed.text()];
+    assert_eq!(entries(&p, &[2, 3, 6, 8, 10]), stand);
+    assert_eq!(b5(&p), char::from(b'A' + key(1, 4)).to_string());
+}
+
+/// A student's sheet named as a key sheet of a graded exam, here with the exam's key sheets, is
+/// refused, and the exam stays as it was. Regression: the sheet was taken out for good. The key
+/// file that the held exam then asked for left its student absent, and nothing said why. So is a
+/// key sheet scanned face down: nothing said that the key in force was still the old one.
+#[test]
+fn a_students_sheet_named_as_a_key_sheet_stays_the_students() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = stack(&tmp.path().join("scans"));
+    let def = legacy_def("Final", N, &["A", "B"], file_key());
+    let out = tmp.path().join("exam");
+    let mut p = grade(&def, &s.students, &out, 2);
+    let before = state(&p);
+    let back = blank_page(1654, 2339, 3);
+    let blank = ["blank.png", "copy.png"].map(|n| write(&tmp.path().join("scans"), n, &png(&back)));
+    for (named, why) in [
+        (
+            [&s.keys[..], &s.students[..1]].concat(),
+            ["student-0.png page 1: ", "not a key sheet"],
+        ),
+        (
+            blank.to_vec(),
+            ["every page of the files named", "is blank"],
+        ),
+    ] {
+        let e = p
+            .add_key_sheets(&named, &options(&out, 2), &|_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(why.iter().all(|w| e.contains(w)), "{e}");
+        assert!(e.ends_with("The exam stays as it was"), "{e}");
+        assert!(!e.contains("2210450000"), "{e}");
+        assert_eq!(state(&p), before);
+    }
+    // A blank page beside a key sheet can be its back: it is taken, and the summary names it.
+    let front = sheet(&iau(), &key_marks(0, '0'), 9);
+    let sides = [&front, &back].map(|side| PdfImage::jpeg(side, 200.0));
+    let both = write(&tmp.path().join("scans"), "both.pdf", &pdf(&sides));
+    p.add_key_sheets(&[both], &options(&out, 2), &|_| {})
+        .unwrap();
+    let notes = p.key_sheet_summary(false).unwrap().notes;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("both.pdf page 2 is blank"))
+    );
 }
 
 /// Verification round (Remark import, per-version points): versions whose key sheets give
@@ -948,6 +1151,276 @@ fn confirmed_key_sheets_keep_each_versions_points() {
     p.close().unwrap();
 }
 
+/// A graded exam keeps its items and their points (§14.3). Regression: a key they cannot take was
+/// refused by the store only after the exam had taken it, and what was not saved yet was lost.
+#[test]
+fn a_key_file_with_other_points_is_refused_before_anything_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = stack(&tmp.path().join("scans"));
+    let out = tmp.path().join("exam");
+    let def = legacy_def("Final", N, &["A", "B"], file_key());
+    let mut p = grade(&def, &s.students, &out, 2);
+    let KeySource::Provided { forms } = file_key() else {
+        unreachable!()
+    };
+    let mut all = vec!["1".to_string(); usize::from(N)];
+    all[0] = "2".into();
+    let points = KeyFilePoints {
+        all: Some(all),
+        ..Default::default()
+    };
+    for waits in [false, true] {
+        if waits {
+            p.add_key_sheets(&s.keys, &options(&out, 2), &|_| {})
+                .unwrap();
+        }
+        let before = state(&p);
+        let e = p
+            .replace_key_points(forms.clone(), Some(&points), None)
+            .unwrap_err();
+        assert!(e.to_string().contains("other points than"), "{e}");
+        assert!(state(&p) == before && !p.lost(), "waits: {waits}");
+    }
+    p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    p.close().unwrap();
+}
+
+/// A learning-outcome file may name the only version of an exam, or stop doing so later. The exam
+/// takes a corrected key all the same, from a file and from a key sheet. Regression: it was refused
+/// as a key that tells versions apart, and a key sheet waiting for its confirmation held the exam
+/// for good.
+#[test]
+fn an_exam_of_one_version_takes_a_new_key_whatever_its_clo_file_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let s = stack(&dir.join("scans"));
+    let of_a: Vec<PathBuf> = [0, 2, 4].map(|k| s.students[k].clone()).into();
+    let clo = |form: &str| format!("clo,domain,title,questions,form\nCLO1,K,Recall,1-29,{form}\n");
+    let KeySource::Provided { mut forms } = file_key() else {
+        unreachable!()
+    };
+    forms.truncate(1);
+    let given = KeySource::Provided {
+        forms: forms.clone(),
+    };
+    // The corrected key takes one right answer from student 0; the key sheet gives it back.
+    forms[0].answers[1] = char::from(b'A' + (key(0, 1) + 1) % 5).to_string();
+    let right = hand_score(0, 0) as i128;
+    let raw = |p: &ExamProject| {
+        let sc = p.scoring.as_ref().unwrap();
+        let run = sc.run.as_ref().unwrap();
+        let of = |b: &omr_app::model::Booklet| b.student() == Some("2210450000");
+        let bi = p.session.booklets.iter().position(of).unwrap();
+        run.students[sc.row_of[bi].unwrap()].raw
+    };
+    for (i, (key, graded, later)) in [
+        (given.clone(), "A", "A"),
+        (given.clone(), "A", ""),
+        (given.clone(), "", "A"),
+        (KeySource::Inferred, "A", "A"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut def = legacy_def("Final", N, &["A"], key);
+        def.outcomes = Some(read_clo_csv(clo(graded).as_bytes(), N).unwrap());
+        let out = dir.join(format!("exam-{i}"));
+        let mut p = grade(&def, &of_a, &out, 2);
+        p.replace_outcomes(clo(later).as_bytes(), "clo.csv")
+            .unwrap();
+        p.replace_key(forms.clone(), None, None)
+            .unwrap_or_else(|e| panic!("exam {i}: {e}"));
+        assert_eq!(raw(&p), omr_scoring::exact(right - 1, 1), "exam {i}");
+        p.add_key_sheets(&s.keys[..1], &options(&out, 2), &|_| {})
+            .unwrap();
+        p.confirm_key_sheets(None, Vec::new(), None)
+            .unwrap_or_else(|e| panic!("exam {i}: {e}"));
+        let root = p.root().unwrap();
+        p.close().unwrap();
+        let p = ExamProject::open(&root, "principal:test").unwrap();
+        assert_eq!(raw(&p), omr_scoring::exact(right, 1), "exam {i}");
+    }
+}
+
+/// Versions graded with one key share their items for good, and versions graded with a key each
+/// keep their own. Regression: key sheets that said otherwise were taken, could then never be
+/// confirmed, and held the exam.
+#[test]
+fn key_sheets_added_to_a_graded_exam_keep_its_items() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let s = stack(&dir.join("scans"));
+    let e = iau();
+    // A key sheet for each version with one key, `shift` options after version A's.
+    let one_key = |blank: Option<u16>, shift: u8, name: &str| -> Vec<PathBuf> {
+        (0..2u8)
+            .map(|v| {
+                let of_a = |q| (v == 0 || blank != Some(q)).then(|| (key(0, q) + shift) % 5);
+                let answers: Vec<Option<u8>> = (0..N).map(of_a).collect();
+                let id = ["0", "9"][usize::from(v)].repeat(10);
+                let img = sheet(&e, &Marks::new(&answers, &id, Some(v)), 7 + u64::from(v));
+                write(&dir.join(name), &format!("key-{v}.png"), &png(&img))
+            })
+            .collect()
+    };
+    let KeySource::Provided { mut forms } = file_key() else {
+        unreachable!()
+    };
+    let own_keys = forms.clone();
+    forms[1].answers = forms[0].answers.clone();
+
+    // One key for both versions: a sheet that gives version B another answer is refused by name,
+    // with version A's sheet or alone, and the exam stays as it was.
+    let one = forms.clone();
+    let def = legacy_def("Final", N, &["A", "B"], KeySource::Provided { forms });
+    let out = dir.join("one");
+    let mut p = grade(&def, &s.students, &out, 2);
+    let before = state(&p);
+    for sheets in [&s.keys[..], &s.keys[1..]] {
+        let e = p
+            .add_key_sheets(sheets, &options(&out, 2), &|_| {})
+            .unwrap_err()
+            .to_string();
+        let named = "its own: key-B.png page 1 (version B, question 1). The exam stays";
+        assert!(
+            e.contains("one key for every version") && e.contains(named),
+            "{e}"
+        );
+        assert!(state(&p) == before && !p.lost());
+    }
+    p.close().unwrap();
+
+    let sheets = one_key(Some(4), 0, "blank");
+    let answers: Vec<Option<u8>> = (0..N).map(|q| Some(key(0, q))).collect();
+    let b = sheet(&iau(), &Marks::new(&answers, "9999999999", Some(1)), 19);
+    let again = write(&dir.join("again"), "key-1.png", &png(&b));
+    let late = sheet(&iau(), &Marks::new(&answers, "2210450099", Some(1)), 20);
+    let late = write(&dir.join("late"), "s9.png", &png(&late));
+    // With a key sheet for each version, or for version B alone:
+    for (i, given) in [&sheets[..], &sheets[1..]].into_iter().enumerate() {
+        let out = dir.join(format!("blank-{i}"));
+        let mut p = grade(&def, &s.students, &out, 2);
+        // A row still to be decided does not tell them apart; its answer can.
+        p.add_key_sheets(given, &options(&out, 2), &|_| {}).unwrap();
+        let row = |answer: u8| {
+            vec![KeyRowDecision {
+                form: 1,
+                question: 4,
+                answer: char::from(b'A' + answer).to_string(),
+            }]
+        };
+        let e = p
+            .confirm_key_sheets(None, row((key(0, 4) + 1) % 5), None)
+            .unwrap_err();
+        assert!(e.to_string().contains("one item set"), "{e}");
+        let e = p.replace_key(own_keys.clone(), None, None).unwrap_err();
+        assert!(e.to_string().contains("one item set"), "{e}");
+        assert!(p.session.key_unconfirmed() && !p.lost());
+        p.confirm_key_sheets(None, row(key(0, 4)), None).unwrap();
+        assert!(p.session.key.as_ref().unwrap().shared_items);
+        // An entry emptied afterwards is empty for both versions, also when the key sheet of one
+        // is scanned again. Regression: its answer came back for that version alone, which one key
+        // for all never takes, so nothing could be confirmed.
+        p.set_key(0, 8, "").unwrap();
+        p.add_scans(std::slice::from_ref(&again), &options(&out, 2), &|_| {})
+            .unwrap();
+        p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+        let emptied = |p: &ExamProject, q: usize| {
+            let k = p.session.key.as_ref().unwrap();
+            k.shared_items && k.forms.iter().all(|f| f[q].text().is_empty())
+        };
+        assert!(emptied(&p, 7));
+        // Also when version A's key sheet comes after version B's.
+        if i == 1 {
+            p.add_key_sheets(&sheets[..1], &options(&out, 2), &|_| {})
+                .unwrap();
+            p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+            assert!(emptied(&p, 7));
+        }
+        // The same once a key file has replaced the key sheets. Regression: the exam then took no
+        // more scans.
+        p.replace_key(one.clone(), None, None).unwrap();
+        p.set_key(0, 9, "").unwrap();
+        p.add_scans(std::slice::from_ref(&late), &options(&out, 2), &|_| {})
+            .unwrap();
+        assert!(emptied(&p, 8) && !p.session.key_unconfirmed());
+        p.close().unwrap();
+    }
+
+    // The refusal names the exam's own marker for key sheets, if it has one.
+    for (markers, digit, named) in [
+        (
+            vec![5],
+            '5',
+            "sheet (a student number of only 5 marks a key sheet), take",
+        ),
+        (vec![], '9', "sheet, take"),
+    ] {
+        let mut own = def.clone();
+        own.key_sheets.detect_in_stack = !markers.is_empty();
+        own.key_sheets.markers = markers;
+        let out = dir.join(format!("marker-{digit}"));
+        let mut p = grade(&own, &s.students, &out, 2);
+        let b = png(&sheet(&iau(), &key_marks(1, digit), 9));
+        let b = write(&out.join("key"), "key.png", &b);
+        let e = p
+            .add_key_sheets(&[b], &options(&out, 2), &|_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(named), "{e}");
+        p.close().unwrap();
+    }
+
+    // An answer the one key lacks comes on a key sheet for each version too. Regression: a sheet of
+    // one version alone was taken, also with that row blank, and could then never be confirmed.
+    let mut lacks = def.clone();
+    if let KeySource::Provided { forms } = &mut lacks.key {
+        forms.iter_mut().for_each(|f| f.answers[4].clear());
+    }
+    let out = dir.join("lacks");
+    let mut p = grade(&lacks, &s.students, &out, 2);
+    let sheets = one_key(None, 0, "whole");
+    for (alone, named) in [
+        (&sheets[..1], "key-0.png page 1 (version A, question 5)"),
+        (
+            &one_key(Some(4), 0, "open")[1..],
+            "key-1.png page 1 (version B, question 5)",
+        ),
+    ] {
+        let e = p
+            .add_key_sheets(alone, &options(&out, 2), &|_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(named) && !p.lost(), "{e}");
+    }
+    p.add_key_sheets(&sheets, &options(&out, 2), &|_| {})
+        .unwrap();
+    p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    p.close().unwrap();
+
+    // A change for both versions comes on a key sheet for each.
+    let out = dir.join("changed");
+    let mut p = grade(&def, &s.students, &out, 2);
+    let old = p.session.key.as_ref().unwrap().forms.clone();
+    let sheets = one_key(None, 1, "changed");
+    p.add_key_sheets(&sheets, &options(&out, 2), &|_| {})
+        .unwrap();
+    p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    let new = p.session.key.as_ref().unwrap();
+    assert!(new.shared_items && new.forms[0] == new.forms[1] && new.forms != old);
+    p.close().unwrap();
+
+    // A key each: they keep their items when the key sheets give both the same answers.
+    let def = legacy_def("Final", N, &["A", "B"], file_key());
+    let out = dir.join("own");
+    let mut p = grade(&def, &s.students, &out, 2);
+    p.add_key_sheets(&one_key(None, 0, "same"), &options(&out, 2), &|_| {})
+        .unwrap();
+    p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+    assert!(!p.session.key.as_ref().unwrap().shared_items);
+    p.close().unwrap();
+}
+
 #[test]
 fn key_sheet_rows_beyond_the_question_count_are_named_in_the_summary() {
     let tmp = tempfile::tempdir().unwrap();
@@ -993,4 +1466,50 @@ fn key_sheet_rows_beyond_the_question_count_are_named_in_the_summary() {
             .iter()
             .all(|n| !n.contains("question count")),
     );
+}
+
+/// The key summary an export writes names the exam's own folder in its confirming command,
+/// wherever the exports go: an export folder elsewhere (`omr export --out`) holds no project,
+/// and the command run there would fail. An exam kept in memory only has no folder to name, and
+/// its page shows no command.
+#[test]
+fn the_exported_key_summary_names_the_project_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = stack(&tmp.path().join("scans"));
+    let mut inputs = s.students.clone();
+    inputs.extend(s.keys.iter().cloned());
+    let def = legacy_def("Final", N, &["A", "B"], KeySource::None);
+    let exam = tmp.path().join("exam");
+    let mut p = grade(&def, &inputs, &exam, 2);
+    let elsewhere = tmp.path().join("for-the-instructor");
+    p.export(&elsewhere).unwrap();
+    // The commands the page shows, as a browser shows them.
+    let commands = |dir: &Path| -> Vec<String> {
+        std::fs::read_to_string(dir.join(omr_app::keysheet::SUMMARY_FILE))
+            .unwrap()
+            .split("<code>")
+            .skip(1)
+            .filter_map(|c| c.split_once("</code>").map(|(c, _)| c))
+            .filter(|c| c.starts_with("omr "))
+            .map(|c| {
+                c.replace("&quot;", "\"")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+            })
+            .collect()
+    };
+    let confirm = format!(
+        "omr key confirm --project {}",
+        omr_app::export::shell_arg(&exam)
+    );
+    assert_eq!(commands(&exam), vec![confirm.clone()]);
+    assert_eq!(commands(&elsewhere), vec![confirm]);
+    p.close().unwrap();
+    let mut r = read_key_sheets(&def, &s.keys, 1).unwrap();
+    let memory = tmp.path().join("in-memory");
+    r.export(&memory).unwrap();
+    let html = std::fs::read_to_string(memory.join(omr_app::keysheet::SUMMARY_FILE)).unwrap();
+    assert!(html.contains("Not confirmed yet"));
+    assert!(commands(&memory).is_empty() && !html.contains("Then confirm"));
 }

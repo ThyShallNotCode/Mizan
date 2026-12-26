@@ -6,15 +6,22 @@
 //! - C7 override reasons (§13.4, §14.4): overriding the engine's proposal needs a canonical
 //!   reason (and a note for `OTHER`), recorded on the audit events and in the history;
 //! - C8 the Blackboard Learn grade-center upload: Username and score only, final results only,
-//!   never for an inferred key or a rosterless exam.
+//!   never for an inferred key or a rosterless exam; an upload that fails leaves no folder
+//!   behind;
+//! - the test summary and the report of an exam whose versions have their own keys name the
+//!   version each reliability figure describes;
+//! - the exports of a key since replaced do not stay beside the current ones, and every export
+//!   names the program that wrote it.
 
 mod common;
 
 use common::*;
 use omr_app::exam::read_key_file;
 use omr_app::review::{ReviewReason, reasons_for};
+use omr_app::store::StoreWriter;
 use omr_app::{
-    Action, Decision, ExamDefinition, ExamProject, ItemKind, KeySource, Lane, RosterStudent,
+    Action, AppError, Decision, ExamDefinition, ExamProject, ItemKind, KeySource, Lane,
+    RosterStudent,
 };
 use omr_forms::legacy::LegacyField;
 use omr_scoring::AssessmentStatus;
@@ -166,6 +173,40 @@ fn events(p: &ExamProject) -> Vec<(String, Option<String>, Option<String>)> {
         .collect()
 }
 
+/// Scans added to an exam whose key is inferred infer it again, as the version after those its
+/// store holds: a key an older build left there (its exam was not saved) refused each such run.
+#[test]
+fn a_key_inferred_again_takes_the_number_after_the_stored_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let input = scans(dir.path());
+    let p = grade(&definition(KeySource::Inferred, false), &[input], &out, 2);
+    p.close().unwrap();
+    let package = out.join("project.omrproj");
+    let mut st = StoreWriter::open(&package, "principal:test").unwrap();
+    let mut left = st.reader().key_version(&st.exam(), 1).unwrap();
+    left.version = 2;
+    left.entries.swap(0, 1);
+    st.put_key_version(&left, &omr_store::Reason::code("KEY_ERROR"))
+        .unwrap();
+    st.keep().unwrap();
+    st.close().unwrap();
+    // Four more sheets of version A agree on another answer to question 6.
+    let more = dir.path().join("more");
+    for k in 6..10 {
+        let mut answers: Vec<Option<u8>> = (0..N).map(|q| Some(key(0, q))).collect();
+        answers[5] = Some((key(0, 5) + 2) % 5);
+        let m = Marks::new(&answers, &student(k), Some(0));
+        let s = sheet(&iau(), &m, 90 + u64::from(k));
+        write(&more, &format!("sheet-{k:02}.png"), &png(&s));
+    }
+    let mut p = ExamProject::open(&package, "principal:test").unwrap();
+    p.add_scans(&[more], &options(&out, 2), &|_| {}).unwrap();
+    let k = p.session.key.as_ref().unwrap();
+    assert!(k.inferred);
+    assert_eq!(k.version, 3);
+}
+
 #[test]
 fn c5_the_real_key_replaces_an_inferred_key_and_the_blocker_clears() {
     let dir = tempfile::tempdir().unwrap();
@@ -288,6 +329,35 @@ fn c5_a_mis_keyed_answer_is_corrected_with_an_audited_regrade() {
     assert!(change.2.as_deref().unwrap().starts_with("note:"));
     assert!(ev.iter().any(|e| e.0 == "KeyVersionPublished"));
     p.store().unwrap().verify().unwrap();
+}
+
+/// A key entry the exam does not have is refused in the words the instructor uses: the question
+/// and the version it was asked of by their names, or the versions there are, never a version
+/// counted from 0.
+#[test]
+fn a_key_entry_the_exam_does_not_have_is_refused_in_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = scans(dir.path());
+    let out = dir.path().join("out");
+    let mut p = grade(&definition(provided(false), false), &[input], &out, 2);
+    let refused = |r: Result<(), AppError>| match r {
+        Err(AppError::NotFound(m)) => m,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        refused(p.set_key(0, 99, "B")),
+        "no question 99 in version A"
+    );
+    assert_eq!(refused(p.set_key(1, 0, "B")), "no question 0 in version B");
+    assert_eq!(
+        refused(p.set_key(2, 3, "B")),
+        "no version 3 in this exam: its versions are A, B"
+    );
+    assert_eq!(
+        p.session.key.as_ref().unwrap().version,
+        1,
+        "nothing changed"
+    );
 }
 
 #[test]
@@ -518,6 +588,32 @@ fn c8_blackboard_grade_center_upload_holds_only_what_it_needs() {
 }
 
 #[test]
+fn the_test_summary_and_the_report_name_the_version_of_each_reliability_figure() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = scans(dir.path());
+    let out = dir.path().join("out");
+    let p = grade(&definition(provided(false), true), &[input], &out, 2);
+    // One row per version: each version prints its own items, so each is its own item set.
+    let csv = std::fs::read_to_string(out.join("test_stats.csv")).unwrap();
+    let rows: Vec<&str> = csv.trim_start_matches('\u{feff}').lines().collect();
+    assert!(rows[0].starts_with("Version,Items,N,"), "{}", rows[0]);
+    let versions: Vec<&str> = rows[1..]
+        .iter()
+        .map(|r| r.split(',').next().unwrap())
+        .collect();
+    assert_eq!(versions, ["A", "B"]);
+    // The report's α and SEM are version A's, and say so.
+    let html = std::fs::read_to_string(out.join("report.html")).unwrap();
+    for caption in [
+        "<div class=\"s\">version A · Feldt 95 % CI ",
+        "<div class=\"s\">version A · raw-score points</div>",
+    ] {
+        assert!(html.contains(caption), "{caption}");
+    }
+    p.close().unwrap();
+}
+
+#[test]
 fn an_export_file_that_cannot_be_written_is_named_with_what_to_do() {
     let dir = tempfile::tempdir().unwrap();
     let input = scans(dir.path());
@@ -539,6 +635,74 @@ fn an_export_file_that_cannot_be_written_is_named_with_what_to_do() {
         msg.contains("results.csv could not be written")
             && msg.contains("if it is open in another program, such as Excel, close it"),
         "{msg}"
+    );
+}
+
+/// A Blackboard upload that cannot be written names its file, with what to do: the system's
+/// words alone did not say which file they meant.
+#[test]
+fn a_blackboard_upload_that_cannot_be_written_is_named_with_what_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = scans(dir.path());
+    let out = dir.path().join("out");
+    let mut p = grade(
+        &definition(provided(false), true),
+        std::slice::from_ref(&input),
+        &out,
+        2,
+    );
+    resolve_all(&mut p);
+    p.release(None).unwrap();
+    // the upload held where it cannot be replaced (a folder stands in for a file Excel keeps
+    // open on Windows)
+    let upload = dir
+        .path()
+        .join("upload")
+        .join("blackboard_grade_center.csv");
+    std::fs::create_dir_all(&upload).unwrap();
+    let e = p.export_blackboard(&upload, None).unwrap_err();
+    assert_eq!(e.exit_code(), 8, "still a file error");
+    let msg = e.to_string();
+    assert!(
+        msg.contains("blackboard_grade_center.csv could not be written (")
+            && msg.contains("if it is open in another program, such as Excel, close it"),
+        "{msg}"
+    );
+    assert!(!msg.contains("(os error"), "{msg}");
+}
+
+/// A Blackboard upload that fails leaves no folder behind: refused in a sync folder, it makes no
+/// folder there, and one that cannot be written takes away the folders made for it.
+#[test]
+fn a_blackboard_upload_that_fails_leaves_no_folder_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = scans(dir.path());
+    let out = dir.path().join("out");
+    let mut p = grade(&definition(provided(false), true), &[input], &out, 2);
+    resolve_all(&mut p);
+    p.release(None).unwrap();
+    // a sync client's marker, as the location check's own tests fake one
+    let sync = dir.path().join("sync");
+    std::fs::create_dir(&sync).unwrap();
+    std::fs::write(sync.join(".sync_1234.db"), b"").unwrap();
+    let upload = sync.join("new").join("blackboard_grade_center.csv");
+    let e = p.export_blackboard(&upload, None).unwrap_err().to_string();
+    assert!(e.contains("SYS-015"), "{e}");
+    assert!(
+        !sync.join("new").exists(),
+        "the refused upload made its folder in the sync folder"
+    );
+    // a file name longer than any disk takes
+    let upload = dir
+        .path()
+        .join("new")
+        .join("upload")
+        .join(format!("{}.csv", "x".repeat(300)));
+    let e = p.export_blackboard(&upload, None).unwrap_err();
+    assert_eq!(e.exit_code(), 8, "{e}");
+    assert!(
+        !dir.path().join("new").exists(),
+        "the upload left the folders it made"
     );
 }
 
@@ -594,4 +758,108 @@ fn exports_written_before_a_change_are_known_to_be_older() {
     assert_eq!(exports_state(&p, &out), ExportsState::Older);
     p.export(&out).unwrap();
     assert_eq!(exports_state(&p, &out), ExportsState::Current);
+}
+
+/// The files directly in `dir` (not its folders).
+fn file_names(dir: &Path) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|f| f.is_file())
+        .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Exports written under a key since replaced do not stay beside the current ones: the export
+/// after the real key removes the files the inferred key's export wrote, those that are as it
+/// wrote them. A file changed since, or one Mizan did not write, is kept, and the folder holds
+/// what its manifest lists.
+#[test]
+fn exports_of_a_replaced_key_do_not_stay_beside_the_current_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = scans(dir.path());
+    let out = dir.path().join("out");
+    let mut p = grade(&definition(KeySource::Inferred, true), &[input], &out, 2);
+    let inferred: std::collections::BTreeSet<String> = file_names(&out)
+        .into_iter()
+        .filter(|n| n.contains("-INFERRED"))
+        .collect();
+    assert!(
+        inferred.contains("results-INFERRED.xlsx") && inferred.contains("key-INFERRED.csv"),
+        "{inferred:?}"
+    );
+    // the instructor wrote on one of them, and keeps a file of their own beside them
+    let changed = "report-INFERRED.html";
+    let mut html = std::fs::read_to_string(out.join(changed)).unwrap();
+    html.push_str("<!-- checked against the paper sheets -->\n");
+    std::fs::write(out.join(changed), html).unwrap();
+    std::fs::write(out.join("notes.txt"), "to check: sheet 2").unwrap();
+    let def = &p.session.definition;
+    let (forms, points) = read_key_file(
+        key_csv(false).as_bytes(),
+        &def.forms,
+        def.questions,
+        def.options,
+    )
+    .unwrap();
+    p.replace_key(forms, points, None).unwrap();
+    let sum = p.export(&out).unwrap();
+    // the inferred key's files are gone, but the one changed since, and the export names them
+    let left = file_names(&out);
+    let gone: std::collections::BTreeSet<String> =
+        inferred.iter().filter(|n| *n != changed).cloned().collect();
+    assert!(
+        left.is_disjoint(&gone),
+        "files of the inferred key left: {:?}",
+        left.intersection(&gone).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sum.removed
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>(),
+        gone
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    let mut listed: std::collections::BTreeSet<String> = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_string())
+        .collect();
+    listed.extend(["manifest.json", changed, "notes.txt"].map(String::from));
+    assert_eq!(left, listed);
+    // exporting again finds nothing more to remove
+    assert!(p.export(&out).unwrap().removed.is_empty());
+    assert_eq!(file_names(&out), listed);
+    p.close().unwrap();
+}
+
+/// Every export names the program that wrote it, as the build names itself: the report in its
+/// footer and as its generator, the results workbook on its About sheet.
+#[test]
+fn the_exports_name_the_program_that_wrote_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = scans(dir.path());
+    let out = dir.path().join("out");
+    let p = grade(&definition(provided(false), true), &[input], &out, 2);
+    let program = format!("Mizan {}", omr_app::build::current().version_text());
+    let html = std::fs::read_to_string(out.join("report.html")).unwrap();
+    for part in [
+        format!("<meta name=\"generator\" content=\"{program}\">"),
+        format!("<dt>Program</dt><dd class=\"mono\" dir=\"auto\">{program}</dd>"),
+    ] {
+        assert!(html.contains(&part), "the report misses {part}");
+    }
+    let bytes = std::fs::read(out.join("results.xlsx")).unwrap();
+    let mut wb = omr_app::xlsx::open(&bytes).unwrap();
+    let about = omr_app::xlsx::sheet_rows(&mut wb, "About").unwrap();
+    let text = |c: &calamine::Data| c.to_string();
+    let row = about
+        .iter()
+        .find(|(_, c)| c.first().map(text).as_deref() == Some("Program"))
+        .expect("a Program row on the About sheet");
+    assert_eq!(text(&row.1[1]), program);
+    p.close().unwrap();
 }

@@ -2,5 +2,6 @@
 
 pub mod a11;
 pub mod harness;
+pub mod stage;
 pub mod synthetic_exam;
 pub mod synthetic_remark;

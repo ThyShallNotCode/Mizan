@@ -38,17 +38,18 @@ pub const HOME_SYNC_DIRS: &[&str] = &[
     "Library/CloudStorage",
 ];
 
-/// Why `path` is unsafe for a live project, or `None` when no signal fired.
+/// Why `path` is unsafe for a live project, or `None` when no signal fired. The signals are read
+/// on the canonical path; a folder the reason names is said as people see it.
 pub fn unsafe_reason(path: &Path) -> Option<String> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let s = abs.to_string_lossy();
     if (s.starts_with(r"\\") && !s.starts_with(r"\\?\")) || s.starts_with(r"\\?\UNC\") {
-        return Some(format!("UNC network path {s}"));
+        return Some(format!("UNC network path {}", as_seen(&abs)));
     }
     for anc in abs.ancestors() {
         for m in SYNC_MARKERS {
             if anc.join(m).exists() {
-                return Some(format!("sync-client marker {m} in {}", anc.display()));
+                return Some(format!("sync-client marker {m} in {}", as_seen(anc)));
             }
         }
         if let Ok(rd) = std::fs::read_dir(anc) {
@@ -56,7 +57,7 @@ pub fn unsafe_reason(path: &Path) -> Option<String> {
                 let n = e.file_name();
                 let n = n.to_string_lossy();
                 if n.starts_with(".sync_") && n.ends_with(".db") {
-                    return Some(format!("sync-client marker {n} in {}", anc.display()));
+                    return Some(format!("sync-client marker {n} in {}", as_seen(anc)));
                 }
             }
         }
@@ -76,6 +77,21 @@ pub fn unsafe_reason(path: &Path) -> Option<String> {
         return Some(format!("network or remote file system ({fs})"));
     }
     None
+}
+
+/// `path` as people see it: without the `\\?\` that Windows puts before a canonical path, so
+/// `\\?\C:\…` reads `C:\…` and `\\?\UNC\server\share\…` reads `\\server\share\…`. Any other
+/// path reads as it is.
+fn as_seen(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    // a disk is named by its letter and a colon, as `C:`
+    let disk = text.strip_prefix(r"\\?\").filter(
+        |rest| matches!(rest.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic()),
+    );
+    disk.unwrap_or(&text).to_string()
 }
 
 /// SYS-015 unless the location is safe.
@@ -174,5 +190,23 @@ mod tests {
         std::fs::remove_file(d.path().join("a/.sync_1234.db")).unwrap();
         std::fs::create_dir(d.path().join("a/.dropbox")).unwrap();
         assert!(check_location(&proj).is_err());
+    }
+
+    /// The `\\?\` that Windows puts before a canonical path is not said: a folder on a disk reads
+    /// `C:\…` and one on a share `\\server\share\…`. Any other path is said as it is, also one
+    /// with `\\?\` that has no other name. Text only: the same on every system.
+    #[test]
+    fn folders_are_named_as_people_see_them() {
+        for (path, seen) in [
+            (r"\\?\C:\Users\u\Dropbox", r"C:\Users\u\Dropbox"),
+            (r"\\?\d:\", r"d:\"),
+            (r"\\?\UNC\server\share\exams", r"\\server\share\exams"),
+            (r"C:\Users\u\Dropbox", r"C:\Users\u\Dropbox"),
+            (r"\\server\share\exams", r"\\server\share\exams"),
+            ("/home/u/Dropbox", "/home/u/Dropbox"),
+            (r"\\?\Volume{0b1c}\exams", r"\\?\Volume{0b1c}\exams"),
+        ] {
+            assert_eq!(as_seen(Path::new(path)), seen, "{path}");
+        }
     }
 }

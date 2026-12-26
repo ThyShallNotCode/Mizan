@@ -763,6 +763,25 @@ fn days(utc: &str) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+/// How the sheets answer the rows after N50, of `rows` printed rows, as the Questions row says
+/// it after the rows up to N50: `, rows 31–100 on no sheet` when no sheet marks any of them,
+/// else the share of the most-marked one in whole per cent, rounded up (`, rows 31–100 on at
+/// most 2 %`) and never 0 %, as a share of 0 ‰ can still be a sheet or two. Nothing when N50
+/// is the last printed row.
+fn tail_words(e: &survey::Extent, rows: usize) -> String {
+    if usize::from(e.n50) >= rows {
+        String::new()
+    } else if e.last <= e.n50 {
+        format!(", rows {}–{rows} on no sheet", e.n50 + 1)
+    } else {
+        format!(
+            ", rows {}–{rows} on at most {} %",
+            e.n50 + 1,
+            e.tail_max_permille.div_ceil(10).max(1)
+        )
+    }
+}
+
 /// The folder the scans are in (one folder given, or the first file's folder).
 fn scans_folder(scans: &[PathBuf]) -> Option<String> {
     let first = scans.iter().min()?;
@@ -984,7 +1003,9 @@ enum Plan {
 }
 
 /// What the key file `p` holds; `unlabelled`: its headerless rows that start with a letter are
-/// read as answers alone ([`Answer::KeyRowsUnlabelled`]).
+/// read as answers alone ([`Answer::KeyRowsUnlabelled`]). A file that cannot be read is a file
+/// error that names it by its path, with what went wrong in words
+/// ([`crate::export::read_words`]: a folder in its place is said as a folder).
 fn read_shape(p: &Path, printed: &PrintedSheet, unlabelled: bool) -> Result<KeyShape, AppError> {
     let ext = p
         .extension()
@@ -996,8 +1017,13 @@ fn read_shape(p: &Path, printed: &PrintedSheet, unlabelled: bool) -> Result<KeyS
             "an Excel workbook: save the key as CSV (File › Save As › CSV UTF-8)".into(),
         ));
     }
-    let bytes = std::fs::read(p)
-        .map_err(|e| AppError::Input(format!("{e}; check the path of the file")))?;
+    let bytes = std::fs::read(p).map_err(|e| {
+        let words = crate::export::read_words(p, &e);
+        AppError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {words}", p.display()),
+        ))
+    })?;
     exam::key_file_shape_rows(
         &bytes,
         printed.questions,
@@ -1115,7 +1141,7 @@ pub fn propose(given: &Given, survey: Option<&Survey>, ctx: &Context) -> Proposa
             Some(Err(e)) => {
                 card.ask(
                     FieldId::Scans,
-                    e.to_string(),
+                    e.message(),
                     vec![choice("Choose scans…", ChoiceAction::Pick(FieldId::Scans))],
                 );
                 None
@@ -1187,7 +1213,7 @@ pub fn propose(given: &Given, survey: Option<&Survey>, ctx: &Context) -> Proposa
         Err(e) => {
             card.ask(
                 FieldId::Sheet,
-                e.to_string(),
+                e.message(),
                 vec![choice(
                     "Choose the sheet…",
                     ChoiceAction::Pick(FieldId::Sheet),
@@ -1344,9 +1370,14 @@ pub fn propose(given: &Given, survey: Option<&Survey>, ctx: &Context) -> Proposa
         match read_shape(k, &printed, answered(&Answer::KeyRowsUnlabelled)) {
             Ok(shape) => Plan::File(shape, key_name.clone()),
             Err(e) => {
+                // a file that cannot be read names itself by its path, the one to check
+                let why = match &e {
+                    AppError::Io(_) => format!("{}; check the path of the file", e.message()),
+                    _ => format!("{key_name}: {}", e.message()),
+                };
                 card.ask(
                     FieldId::Key,
-                    format!("{key_name}: {e}"),
+                    why,
                     vec![choice(
                         "Choose another key file…",
                         ChoiceAction::Pick(FieldId::Key),
@@ -1975,16 +2006,7 @@ pub fn propose(given: &Given, survey: Option<&Survey>, ctx: &Context) -> Proposa
         if n == 0 {
             return "no sheet has an answer".into();
         }
-        let tail = if usize::from(e.n50) < s.rows.len() {
-            format!(
-                ", rows {}–{} on at most {} %",
-                e.n50 + 1,
-                s.rows.len(),
-                e.tail_max_permille.div_ceil(10)
-            )
-        } else {
-            String::new()
-        };
+        let tail = tail_words(e, s.rows.len());
         if e.n50 == 0 {
             format!(
                 "sheets: no row is answered on half the sheets (the last marked row is {})",
@@ -2995,7 +3017,7 @@ pub fn propose(given: &Given, survey: Option<&Survey>, ctx: &Context) -> Proposa
                 inputs = Some(i);
             }
             Err(e) => {
-                let msg = e.to_string();
+                let msg = e.message();
                 let (field, choices) = error_field(&msg);
                 card.ask(field, msg, choices);
             }
@@ -3022,7 +3044,7 @@ pub fn propose(given: &Given, survey: Option<&Survey>, ctx: &Context) -> Proposa
 
 #[cfg(test)]
 mod tests {
-    use super::course_in;
+    use super::{course_in, survey, tail_words};
 
     #[test]
     fn a_course_code_stands_on_its_own_in_the_folder_name() {
@@ -3036,5 +3058,19 @@ mod tests {
         assert_eq!(code("CS211Midterm"), None);
         assert_eq!(code("CS2110"), None);
         assert_eq!(code("Scans 2026"), None);
+    }
+
+    #[test]
+    fn rows_no_sheet_answers_are_on_no_sheet_never_on_at_most_0_percent() {
+        let extent = |last| survey::Extent {
+            n50: 30,
+            last,
+            tail_max_permille: 0,
+            high: false,
+        };
+        assert_eq!(tail_words(&extent(30), 100), ", rows 31–100 on no sheet");
+        // A share rounded down to 0 ‰ is still a sheet or two.
+        assert_eq!(tail_words(&extent(34), 100), ", rows 31–100 on at most 1 %");
+        assert_eq!(tail_words(&extent(30), 30), "");
     }
 }

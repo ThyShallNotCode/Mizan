@@ -4,10 +4,11 @@
 use crate::backend::{
     self as b, Backend, Decision, ExamId, ItemId, Lane, ReviewAction, ReviewKind,
 };
-use crate::host::{Host, PickKind, PickRequest, PickTarget, Prefs};
+use crate::host::{DemoStart, Host, PickKind, PickRequest, PickTarget, Prefs};
 use crate::keymap::{self, GlobalKey, KeyContext, ReviewKey};
 use crate::platform::{self, Modifier, Platform, ShortcutKey};
 use crate::ui::{self as s, AppWindow};
+use crate::words::plural;
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
 };
@@ -66,6 +67,18 @@ fn adopt<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, new: &mut ModelRc<T>)
 
 fn ss(s: impl AsRef<str>) -> SharedString {
     SharedString::from(s.as_ref())
+}
+
+/// The tone a command's error is said in: a failure (the exam's folder, the disk, Mizan itself)
+/// in the error tone, announced at once; a refusal (not there, not valid, not allowed now) as
+/// a warning.
+fn tone_of(e: &b::BackendError) -> s::Tone {
+    match e {
+        b::BackendError::Failed(_) => s::Tone::Error,
+        b::BackendError::NotFound(_) | b::BackendError::Invalid(_) | b::BackendError::Denied(_) => {
+            s::Tone::Warning
+        }
+    }
 }
 
 /// "1,284".
@@ -153,6 +166,19 @@ pub fn home_path(p: &Path) -> String {
         Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
         None => p.display().to_string(),
     }
+}
+
+/// A folder named whole as a row of Settings names it: [`home_path`], as one left-to-right run
+/// when it holds right-to-left text ([`crate::bidi::path_text`]), so its folders stay in their
+/// order.
+fn folder_text(dir: &Path) -> String {
+    crate::bidi::path_text(&home_path(dir))
+}
+
+/// The folder of Mizan's own data as Settings names it ([`folder_text`]), or that this account
+/// has none (no APPDATA, or no HOME), never an empty row.
+fn data_folder_text(dir: Option<&Path>) -> String {
+    dir.map_or_else(|| "No folder for this account".into(), folder_text)
 }
 
 /// The scan files or folders typed into a field that takes several: separated by `;` or new
@@ -318,6 +344,97 @@ fn decision_word(d: Decision, labels: &[String]) -> String {
     }
 }
 
+/// A letter of the Arabic script: the Arabic block, its supplement and extended-A block, and
+/// the presentation forms.
+fn arabic_letter(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    ) && c.is_alphabetic()
+}
+
+/// A candidate's names as its row shows them, (Latin, Arabic). A roster whose name column holds
+/// Arabic names (one headed الاسم) gives no Arabic name: a name in Arabic letters only is the
+/// Arabic name, on the Arabic line in the Arabic face.
+fn candidate_names(cd: &b::IdentityCandidate) -> (&str, &str) {
+    let arabic = cd.name.chars().any(arabic_letter)
+        && !cd
+            .name
+            .chars()
+            .any(|c| c.is_alphabetic() && !arabic_letter(c));
+    if cd.name_ar.is_empty() && arabic {
+        ("", &cd.name)
+    } else {
+        (&cd.name, &cd.name_ar)
+    }
+}
+
+/// The line of an identity suggestion for candidate `n` (from 1): the candidate, its posterior
+/// and the name it goes by, if any. The line is cut at its end, so the name comes last: a long
+/// one would otherwise take the posterior off it.
+fn identity_detail(n: usize, cd: &b::IdentityCandidate) -> String {
+    // the name a run of its own (FSI … PDI): an Arabic one keeps to its right-to-left run, and
+    // the line reads in the order it is written
+    let name = match candidate_names(cd) {
+        ("", "") => String::new(),
+        ("", name) | (name, _) => format!(" · \u{2068}{name}\u{2069}"),
+    };
+    format!("Candidate {n} · {:.2}{name}", cd.posterior)
+}
+
+/// A candidate's section, campus, track and seat, as the line of its row under its numbers shows
+/// them.
+fn candidate_meta(cd: &b::IdentityCandidate) -> String {
+    join(
+        &[
+            &if cd.section.is_empty() {
+                String::new()
+            } else {
+                format!("Sec {}", cd.section)
+            },
+            &cd.campus,
+            &cd.track,
+            &if cd.seat.is_empty() {
+                String::new()
+            } else {
+                format!("seat {}", cd.seat)
+            },
+        ],
+        " · ",
+    )
+}
+
+/// What a candidate's row says after its label, which names the candidate: what its lines show,
+/// in their order. The student number, the national ID when there is one, the section, campus
+/// and seat, and whether each channel agrees ("Student number …, national ID …. Sec … · seat ….
+/// ID grid disagrees, Name agrees").
+fn candidate_description(cd: &b::IdentityCandidate) -> String {
+    let mut said = format!("Student number {}", cd.student_id);
+    if !cd.national_id_masked.is_empty() {
+        said.push_str(&format!(", national ID {}", cd.national_id_masked));
+    }
+    let meta = candidate_meta(cd);
+    if !meta.is_empty() {
+        said.push_str(&format!(". {meta}"));
+    }
+    let channels: Vec<String> = cd
+        .channels
+        .iter()
+        .map(|ch| {
+            let verdict = if ch.agrees { "agrees" } else { "disagrees" };
+            format!("{} {verdict}", ch.channel)
+        })
+        .collect();
+    if !channels.is_empty() {
+        said.push_str(&format!(". {}", channels.join(", ")));
+    }
+    said
+}
+
 /// Reason codes shown before "more reasons" (the family's first ones; OTHER always follows).
 const FIRST_REASONS: usize = 4;
 /// The last reason chip: shows every code on offer, or the first ones again.
@@ -329,9 +446,10 @@ const OLDER_EXPORTS: &str = "these exports were written before your latest chang
 /// The New-exam card is proposed again once typing in its fields pauses this long.
 pub const CARD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// "AMBIGUOUS_MARK" → "Ambiguous mark" (reason codes as words on the chips).
+/// "AMBIGUOUS_MARK" → "Ambiguous mark", "ID_CORRECTION" → "ID correction" (reason codes as words
+/// on the chips).
 fn reason_words(code: &str) -> String {
-    let lower = code.replace('_', " ").to_lowercase();
+    let lower = id_caps(&code.replace('_', " ").to_lowercase());
     let mut chars = lower.chars();
     chars
         .next()
@@ -339,10 +457,27 @@ fn reason_words(code: &str) -> String {
         .unwrap_or_default()
 }
 
+/// "id blank" → "ID blank": the sheet's student number is its ID, in capitals, where a word of
+/// its own says it ("identity" and "said" keep their letters).
+fn id_caps(s: &str) -> String {
+    s.split(' ')
+        .map(|w| if w == "id" { "ID" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The warning that the reason chosen, in the reviewer's words, needs a note.
+fn note_hint(reason: &str) -> String {
+    format!("The reason \"{reason}\" needs a note: write why in the note field")
+}
+
 /// The code help (F1) of an item: what the code means and what to do, in the reviewer's words.
 /// A code without help of its own is described by its catalogue title and, when the core has
-/// one, its remedy: never by a pointer to a document the reviewer does not have.
-fn help_for(code: &str, title: &str, remedy: Option<&str>) -> String {
+/// one, its remedy: never by a pointer to a document the reviewer does not have. F2 is named
+/// only for an item that keeps an `original` beside its crop. An unresolved identity names the
+/// write-in boxes, the seat map and D (duplicate) in the `demo` only: a real exam reads the
+/// student number alone and does not record a duplicate.
+fn help_for(code: &str, title: &str, remedy: Option<&str>, original: bool, demo: bool) -> String {
     let own = match code {
         "MRK-001" => {
             "MRK-001 Low-confidence mark: the bubble's darkness falls in the hysteresis band or the engine's stages disagree. Decide what is marked from the paper, not from the key (no key is shown)."
@@ -365,8 +500,11 @@ fn help_for(code: &str, title: &str, remedy: Option<&str>) -> String {
         "MRK-017" => {
             "MRK-017 Validation rule failed: an answer breaks a rule of the form. Decide the answer from the paper."
         }
-        "REG-003" => {
+        "REG-003" if original => {
             "REG-003 High residual (fold, curl): the row may be displaced. Check the overlays sit on the printed bubbles before deciding; F2 shows the original."
+        }
+        "REG-003" => {
+            "REG-003 High residual (fold, curl): the row may be displaced. Check the overlays sit on the printed bubbles before deciding."
         }
         "CAP-006" => {
             "CAP-006 Scanner streaks: dirty glass masks a column. If more than 30 % of a bubble is masked it is Unreadable; otherwise decide as usual."
@@ -377,17 +515,42 @@ fn help_for(code: &str, title: &str, remedy: Option<&str>) -> String {
         "IDN-003" => {
             "IDN-003 Version conflict: the sheet gives one version (bubbled or printed on it), but its answers fit another version's key much better, so Mizan never changes the version on its own. Choose the version from the paper, or accept the suggestion inferred from the answers."
         }
-        "IDN-004" => {
+        "IDN-004" if demo => {
             "IDN-004 Identity unresolved: compare the grid, the write-in boxes, the name and the seat map. Keys 1–3 choose a candidate, N = not on roster, D = duplicate."
         }
+        "IDN-004" => {
+            "IDN-004 Identity unresolved: compare the student number read from the sheet with the candidates listed. Keys 1–3 choose a candidate, N = not on roster."
+        }
         "IDN-005" => {
-            "IDN-005 Two booklets resolve to one student: open both and decide which binding is wrong. Neutral wording: never assume misconduct."
+            "IDN-005 Two booklets resolve to one student: open both and decide whose each one is. A number bubbled wrongly can cause this: never assume misconduct."
         }
         "IDN-007" => {
             "IDN-007 Provisional student: results stay provisional until the registrar matches the record; acknowledging keeps them so."
         }
         "CAP-002" => {
-            "CAP-002 Effective DPI too low: below 100 dpi the page is not graded. Rescan the sheet at 200–300 dpi and add the new scan on the Scan screen (Add scans…); Add to rescan list marks it until then."
+            "CAP-002 Effective DPI too low: below 100 dpi the page is not graded. Rescan the sheet at 200 to 300 dpi in greyscale, or 600 dpi in black and white, and add the new scan on the Scan screen (Add scans…); Add to rescan list marks it until then."
+        }
+        // pages the core did not read: what was found and what to do, in the window's controls
+        "CAP-001" => {
+            "CAP-001 File that cannot be read: it is damaged, cut short, empty, locked with a password or in a format Mizan does not read, another program has it open, or Mizan is not allowed to open it, so this page is not graded. Close the program that has it open, or scan the sheets again, or copy or export the file again from the scanner, and add it on the Scan screen (Add scans…); Add to rescan list marks it until then."
+        }
+        "CAP-004" => {
+            "CAP-004 Compact PDF: the scanner's compact PDF setting compresses the page in a way that can change faint marks, so this page is not graded. Scan the sheets again with compact PDF compression turned off and add the new scan on the Scan screen (Add scans…); Add to rescan list marks it until then."
+        }
+        "REG-001" => {
+            "REG-001 Sheet not found on the page: the printed bubbles or corner marks of this exam's sheet could not be found, so the page is not graded. It may not be an answer sheet of this exam, or it was scanned skewed, folded or cut off. If it is this exam's answer sheet, rescan it flat and upright and add the new scan on the Scan screen (Add scans…); if not, choose Acknowledge to leave it out."
+        }
+        "REG-004" => {
+            "REG-004 Sheet at the wrong size: the page is printed or scanned too large or too small (printed with fit to page, or a photocopy), so none of its marks is accepted on its own. Check that it is this exam's sheet printed at full size, then rescan it flat and straight and add the new scan on the Scan screen (Add scans…); never decide its answers from this page. A sheet of another exam is graded in that exam (New exam…)."
+        }
+        "IDN-001" => {
+            "IDN-001 Page code unreadable: the code printed on the sheet, which names its exam and page, could not be read, so the page is not graded. If the code is smudged, torn or cut off, rescan the sheet and add the new scan on the Scan screen (Add scans…); a sheet of another exam is graded in that exam (New exam…); if it is not an answer sheet, choose Acknowledge to leave it out."
+        }
+        "IDN-002" => {
+            "IDN-002 Sheet of another exam or version: the page is another exam's sheet, a version this exam does not have, or an older print of the form, so it is not graded. Grade it in the exam it belongs to (New exam…); if it is not an answer sheet, choose Acknowledge to leave it out."
+        }
+        "COL-004" => {
+            "COL-004 Same sheet number, different marks: this copy carries the number of a sheet already graded but its marks differ, so it is held out. If they are sheets of two versions, do not acknowledge it, or its student has no result: grade the scans of each version as an exam of its own (New exam…). If they are copies of one sheet, check both against the paper sheet: if this one is wrong, choose Acknowledge to leave it out; if it is the right one, grade the scans again without the wrong copy's file, as a new exam (New exam…)."
         }
         "COL-005" => {
             "COL-005 Batch count mismatch: the header sheet's expected count differs from the sheets scanned. Reconcile against the absent list or rescan."
@@ -405,7 +568,7 @@ fn help_for(code: &str, title: &str, remedy: Option<&str>) -> String {
             "SCO-005 Version not identified: the version bubbles are blank or unclear, or the answers fit no version's key. Choose the version from the paper, or accept the suggestion inferred from the answers."
         }
         "SYS-032" => {
-            "SYS-032 Grading again disagrees with a decision: the new run read this differently from what a reviewer decided before. The decision stands until changed: confirm it, or decide again from the paper."
+            "SYS-032 A decision to confirm again: the new run reads this differently from what a reviewer decided before, the student given to this sheet has another sheet too, or the roster has changed. The decision stands until changed: confirm it, or decide again from the paper."
         }
         _ => "",
     };
@@ -486,6 +649,9 @@ struct State {
     reasons_all: bool,
     /// Identity items: a student number the reviewer typed, pending like a chosen answer.
     typed_student: Option<String>,
+    /// The warning on the status line that asks the reviewer to do something first (choose an
+    /// answer, a reason, a number): it goes once that is done.
+    hint: Option<String>,
     collapsed: BTreeSet<String>,
     overlay: bool,
     show_all: bool,
@@ -528,6 +694,8 @@ struct State {
     pick_for_ask: bool,
     /// What to do when no dialog appears has been said (once a session).
     pick_hint: bool,
+    /// That the preferences could not be saved has been said (once, until a save works again).
+    prefs_unsaved: bool,
     /// The completion notice shown.
     notice: Option<Notice>,
     /// The New-exam card as it was last graded, for "Edit and grade again".
@@ -593,6 +761,7 @@ impl Shell {
                 reason_codes: Vec::new(),
                 reasons_all: false,
                 typed_student: None,
+                hint: None,
                 collapsed: BTreeSet::new(),
                 overlay: true,
                 show_all: false,
@@ -618,6 +787,7 @@ impl Shell {
                 picking: false,
                 pick_for_ask: false,
                 pick_hint: false,
+                prefs_unsaved: false,
                 notice: None,
                 last_card: None,
                 closing: false,
@@ -630,6 +800,7 @@ impl Shell {
         shell.wire(ui);
         shell.refresh_all();
         shell.refresh_platform();
+        shell.set_build(&omr_app::build::current());
         let name = shell.backend.borrow().dashboard().user.name;
         ui.global::<s::App>().set_operator_name(ss(name));
         shell
@@ -643,6 +814,16 @@ impl Shell {
         self.refresh_platform();
         // the decision chips of the item shown name their shortcuts
         self.push_item();
+    }
+
+    /// Says which build of Mizan the window belongs to: its line in Settings and, for a test
+    /// build, the window's title and the rail's mark. The window starts with this program's
+    /// build; a test gives it another.
+    pub fn set_build(&self, build: &omr_app::build::Build) {
+        let ui = self.ui();
+        let app = ui.global::<s::App>();
+        app.set_build(ss(build.line()));
+        app.set_test_build(build.test);
     }
 
     /// Fills the `Shortcuts` global, and the file manager's name, in the words of the system
@@ -662,6 +843,7 @@ impl Shell {
         k.set_ctrl_comma(ctrl(Comma));
         k.set_ctrl_d(ctrl(Char('D')));
         k.set_ctrl_e(ctrl(Char('E')));
+        k.set_ctrl_f(ctrl(Char('F')));
         k.set_ctrl_k(ctrl(Char('K')));
         k.set_ctrl_m(ctrl(Char('M')));
         k.set_ctrl_n(ctrl(Char('N')));
@@ -672,6 +854,26 @@ impl Shell {
         k.set_ctrl_u(ctrl(Char('U')));
         k.set_ctrl_z(ctrl(Char('Z')));
         k.set_shift_enter(ss(platform::shortcut(p, &[Modifier::Shift], Enter)));
+        // Settings' keymap: the keys this backend takes, in the same words
+        let offers = {
+            let b = self.backend.borrow();
+            keymap::Offers {
+                folders: b.can_open_workspace(),
+                demo: b.is_demo(),
+                // D wherever the backend records a duplicate, as Review's D key and an identity
+                // item's chips do (a real exam records none yet and refuses one)
+                duplicates: b.records_duplicates(),
+            }
+        };
+        let lines = keymap::lines(p, offers)
+            .into_iter()
+            .map(|l| s::KeymapLine {
+                action: ss(l.action),
+                keys: ss(l.keys),
+                note: ss(l.note),
+            })
+            .collect();
+        k.set_keymap(sync(k.get_keymap(), lines));
     }
 
     fn ui(&self) -> AppWindow {
@@ -687,7 +889,7 @@ impl Shell {
     fn why_closed(&self) -> String {
         self.exam()
             .and_then(|e| self.backend.borrow().closed(&e))
-            .unwrap_or_else(|| "This exam has no graded project to show yet.".to_string())
+            .unwrap_or_else(|| "Nothing of this exam is graded yet.".to_string())
     }
 
     fn say(&self, text: impl AsRef<str>, t: s::Tone) {
@@ -697,17 +899,57 @@ impl Shell {
         app.set_message_tone(t);
     }
 
+    /// Runs `work`, a command that reads or writes files, on the window's next turn: the status
+    /// line says first what started (`started`, in the info tone), and the window is busy (the
+    /// buttons of such commands wait) until the command ends. Asked for while one runs, it is
+    /// not run; nor is it when another exam opened meanwhile.
+    fn start(self: &Rc<Self>, started: &str, work: impl FnOnce(&Self) + 'static) {
+        let ui = self.ui();
+        let app = ui.global::<s::App>();
+        if app.get_busy() {
+            return;
+        }
+        app.set_busy(true);
+        self.say(started, s::Tone::Info);
+        let exam = self.exam();
+        let started = ss(started);
+        let me = Rc::downgrade(self);
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            let Some(me) = me.upgrade() else { return };
+            let Some(ui) = me.ui.upgrade() else { return };
+            if me.exam() == exam {
+                work(&me);
+            }
+            let app = ui.global::<s::App>();
+            app.set_busy(false);
+            // a command that ended without a word leaves no "…" behind
+            if app.get_message() == started {
+                me.say("", s::Tone::Neutral);
+            }
+        });
+    }
+
     /// Hands the shell what the binary supplies from the operating system: file dialogs (the
-    /// path fields then offer Browse…), the file manager, and the preferences with a way to
-    /// save them. Without it every path field takes typed paths alone.
+    /// path fields then offer Browse…), the file manager, the demo in a window of its own, and
+    /// the preferences with a way to save them. Without it every path field takes typed paths
+    /// alone.
     ///
     /// The preferences saved last time apply now: the theme (when one was chosen), reduced
-    /// motion (when switched on here), one-key review and the blank-bubble overlays.
-    pub fn set_host(&self, host: Host) {
+    /// motion (when switched on here), one-key review and the blank-bubble overlays. The demo
+    /// saves none: often a second window beside Mizan on exams, it would save its copy of them,
+    /// read as it started, over what that window has changed since (the exams folder to open
+    /// next, the name in the audit trail).
+    pub fn set_host(&self, mut host: Host) {
         let ui = self.ui();
         let app = ui.global::<s::App>();
         app.set_can_browse(host.pick.is_some());
         app.set_can_reveal(host.reveal.is_some());
+        let demo = self.backend.borrow().is_demo();
+        // the demo offers no second demo
+        app.set_can_demo(host.demo.is_some() && !demo);
+        if demo {
+            host.save_prefs = None;
+        }
         let p = &host.prefs;
         let theme = ui.global::<s::Theme>();
         if let Some(t) = &p.theme {
@@ -726,16 +968,33 @@ impl Shell {
         self.refresh_notice();
     }
 
-    /// Changes the preferences with `change` and saves them (when the window can).
+    /// Changes the preferences with `change` and saves them (when the window can). A save that
+    /// fails is said ([`Shell::prefs_not_saved`]): a change that says its own words saves after
+    /// them, so that the failure is said last.
     fn save_prefs(&self, change: impl FnOnce(&mut Prefs)) {
         let (save, prefs) = {
             let mut host = self.host.borrow_mut();
             change(&mut host.prefs);
             (host.save_prefs.clone(), host.prefs.clone())
         };
-        if let Some(save) = save {
-            save(&prefs);
+        let Some(save) = save else { return };
+        match save(&prefs) {
+            // the next save that fails is said again
+            Ok(()) => self.st.borrow_mut().prefs_unsaved = false,
+            Err(why) => self.prefs_not_saved(&why),
         }
+    }
+
+    /// Says that the preferences could not be saved, and why: the settings apply until Mizan is
+    /// closed. Said once, until a save works again.
+    pub fn prefs_not_saved(&self, why: &str) {
+        if std::mem::replace(&mut self.st.borrow_mut().prefs_unsaved, true) {
+            return;
+        }
+        self.say(
+            format!("Your settings could not be saved ({why}): they apply until you close Mizan."),
+            s::Tone::Warning,
+        );
     }
 
     /// Starts the ~2 Hz timer that lets the backend fold in background work (live batch view).
@@ -829,7 +1088,7 @@ impl Shell {
         let ui = self.ui();
         let app = ui.global::<s::App>();
         let msg = app.get_message();
-        if ["Grading ", "Adding ", "Cancelling"]
+        if ["Grading ", "Adding ", "Applying ", "Cancelling"]
             .iter()
             .any(|p| msg.starts_with(p))
         {
@@ -966,13 +1225,14 @@ impl Shell {
         self.restart_review();
     }
 
-    /// Forgets where the reviewer was in the exam shown: its open item, lane, Setup cell and the
-    /// key-sheet and import versions looked at.
+    /// Forgets where the reviewer was in the exam shown: its open item, lane, folded groups,
+    /// Setup cell and the key-sheet and import versions looked at.
     fn forget_exam(st: &mut State) {
         st.item = None;
         st.current = None;
         st.pending = None;
         st.lane = Lane::Marks;
+        st.collapsed.clear();
         st.sel_row = 0;
         st.sel_col = 0;
         st.ks_version = 0;
@@ -980,29 +1240,38 @@ impl Shell {
         st.remark_version = 0;
     }
 
-    /// Closes the bars and empties the fields that belong to one exam: a Blackboard column is
-    /// one exam's Grade Center column, and a typed key, scans or CLO file is meant for the exam
-    /// it was typed on. The Remark import fields are shared with the New-exam form's import:
-    /// they are emptied only when they hold the current exam's (Setup) import.
+    /// Closes the bars and empties the fields that belong to one exam, with what they said: a
+    /// Blackboard column is one exam's Grade Center column, and a typed key, scans or CLO file
+    /// is meant for the exam it was typed on. The Remark import fields are shared with the
+    /// New-exam form's import: they are emptied only when they hold the current exam's (Setup)
+    /// import.
     fn clear_exam_inputs(&self) {
         let ui = self.ui();
         let rs = ui.global::<s::ResultsVM>();
         rs.set_export_open(false);
         rs.set_release_open(false);
+        rs.set_action_result(SharedString::new());
         rs.set_blackboard_column(SharedString::new());
-        rs.set_selected_q(SharedString::new());
+        Self::select_item_row(&rs, SharedString::new());
         let su = ui.global::<s::SetupVM>();
         su.set_ks_open(false);
         su.set_key_open(false);
         su.set_key_path(SharedString::new());
+        su.set_key_error(SharedString::new());
         su.set_ks_bar_open(false);
         su.set_ks_path(SharedString::new());
+        su.set_ks_error(SharedString::new());
         su.set_clo_path(SharedString::new());
+        su.set_clo_error(SharedString::new());
         su.set_roster_open(false);
         su.set_roster_path(SharedString::new());
+        su.set_roster_error(SharedString::new());
+        // a mapping cell's refusal is the last exam's
+        su.set_error(SharedString::new());
         let sc = ui.global::<s::ScanVM>();
         sc.set_add_open(false);
         sc.set_add_path(SharedString::new());
+        sc.set_add_error(SharedString::new());
         sc.set_cancel_confirm(false);
         let rm = ui.global::<s::RemarkVM>();
         rm.set_setup_open(false);
@@ -1010,10 +1279,12 @@ impl Shell {
         rm.set_cmp_open(false);
         rm.set_cmp_bar(false);
         rm.set_cmp_path(SharedString::new());
+        rm.set_cmp_error(SharedString::new());
         rm.set_save_path(SharedString::new());
         if rm.get_context() == 2 {
             rm.set_path(SharedString::new());
             rm.set_points_path(SharedString::new());
+            rm.set_read_error(SharedString::new());
         }
         let rv = ui.global::<s::ReviewVM>();
         rv.set_note(SharedString::new());
@@ -1049,7 +1320,9 @@ impl Shell {
         let me = self.clone();
         app.on_navigate(move |p| me.navigate(p));
         let me = self.clone();
-        app.on_key(move |t, ctrl, shift, alt, meta| me.global_key(&t, ctrl, shift, alt, meta));
+        app.on_key(move |t, ctrl, shift, alt, meta, repeat| {
+            me.global_key(&t, ctrl, shift, alt, meta, repeat)
+        });
         let me = self.clone();
         app.on_request(move |what| me.request(&what));
         let me = self.clone();
@@ -1058,6 +1331,8 @@ impl Shell {
         app.on_reveal(move |what| me.reveal(&what));
         let me = self.clone();
         app.on_open_workspace(move || me.browse(PickTarget::Workspace.name()));
+        let me = self.clone();
+        app.on_open_demo(move || me.open_demo());
         let me = self.clone();
         app.on_refresh(move || me.refresh_folder());
         let me = self.clone();
@@ -1156,9 +1431,17 @@ impl Shell {
         let me = self.clone();
         su.on_cycle_key(move |row, v| me.cycle_key(row as usize, v as usize));
         let me = self.clone();
-        su.on_replace_key(move |path| me.replace_key(&path));
+        su.on_replace_key(move |path| {
+            me.start("Replacing the key and scoring again…", move |me| {
+                me.replace_key(&path);
+            });
+        });
         let me = self.clone();
-        su.on_ks_read(move |path| me.read_key_sheets(&path));
+        su.on_ks_read(move |path| {
+            me.start("Reading the key sheets…", move |me| {
+                me.read_key_sheets(&path)
+            });
+        });
         let me = self.clone();
         su.on_ks_select_version(move |i| {
             me.st.borrow_mut().ks_version = i.max(0) as usize;
@@ -1167,7 +1450,11 @@ impl Shell {
         let me = self.clone();
         su.on_ks_choose(move |row, opt| me.key_sheet_choose(row, opt));
         let me = self.clone();
-        su.on_ks_confirm(move |all| me.confirm_key_sheets(all));
+        su.on_ks_confirm(move |all| {
+            me.start("Confirming the key…", move |me| {
+                me.confirm_key_sheets(all)
+            });
+        });
         let me = self.clone();
         su.on_ks_discard(move || me.discard_key_sheets());
         let me = self.clone();
@@ -1265,6 +1552,8 @@ impl Shell {
                     st.collapsed.insert(code);
                 }
             }
+            // the header stays under the pointer: the queue does not go back to the item
+            me.ui().global::<s::ReviewVM>().set_hold_scroll(true);
             me.refresh_review();
         });
         let me = self.clone();
@@ -1287,6 +1576,8 @@ impl Shell {
         rv.on_choose_reason(move |i| me.choose_reason(i));
         let me = self.clone();
         rv.on_accept(move || me.accept());
+        let me = self.clone();
+        rv.on_note_edited(move || me.note_edited());
         let me = self.clone();
         rv.on_apply_group(move || me.apply_group());
         let me = self.clone();
@@ -1312,9 +1603,7 @@ impl Shell {
         let me = self.clone();
         rv.on_search(move |t| {
             // a typed number decides an identity item; anything else says what the field takes
-            let is_number = !t.trim().is_empty()
-                && t.chars()
-                    .all(|c| c.is_ascii_digit() || c == ' ' || c == '-');
+            let is_number = omr_app::digits_only(&t).is_some();
             let identity = me
                 .st
                 .borrow()
@@ -1348,7 +1637,9 @@ impl Shell {
             }
         });
         let me = self.clone();
-        rv.on_key(move |t, ctrl, shift, alt, meta| me.review_key(&t, ctrl, shift, alt, meta));
+        rv.on_key(move |t, ctrl, shift, alt, meta, repeat| {
+            me.review_key(&t, ctrl, shift, alt, meta, repeat)
+        });
 
         // results
         let rs = ui.global::<s::ResultsVM>();
@@ -1356,11 +1647,31 @@ impl Shell {
         rs.on_select_item(move |q| {
             // by question: the row pressed, wherever a refresh (flag stability) moves it
             if let Some(ui) = weak.upgrade() {
-                ui.global::<s::ResultsVM>().set_selected_q(q);
+                Self::select_item_row(&ui.global::<s::ResultsVM>(), q);
+            }
+        });
+        let weak = ui.as_weak();
+        rs.on_move_selection(move |delta| {
+            if let Some(ui) = weak.upgrade() {
+                let rs = ui.global::<s::ResultsVM>();
+                let items = rs.get_items();
+                let last = items.row_count() as i32 - 1;
+                if last < 0 {
+                    return;
+                }
+                // none selected: ↓ takes the first row, ↑ the last
+                let at = match rs.get_selected_index() {
+                    -1 if delta >= 0 => 0,
+                    -1 => last,
+                    i => (i + delta).clamp(0, last),
+                };
+                if let Some(row) = items.row_data(at as usize) {
+                    Self::select_item_row(&rs, row.q);
+                }
             }
         });
         let me = self.clone();
-        rs.on_release(move || me.release());
+        rs.on_release(move || me.start("Releasing the results…", |me| me.release()));
         rs.set_release_note(ss(
             "Release is the instructor's deliberate act: the score run and key version \
              are frozen in the audit log and the exports are written, the Blackboard upload with \
@@ -1372,14 +1683,14 @@ impl Shell {
         let me = self.clone();
         rs.on_check_action(move |i| me.check_action(i));
         let me = self.clone();
-        rs.on_export_all(move || me.export());
+        rs.on_export_all(move || me.start("Writing the exports…", |me| me.export()));
         let me = self.clone();
         rs.on_export_blackboard(move |column| me.export_blackboard(&column));
 
         // outcomes
         let me = self.clone();
         ui.global::<s::OutcomesVM>()
-            .on_export_tp154(move || me.export());
+            .on_export_tp154(move || me.start("Writing the exports…", |me| me.export()));
 
         // Remark migration (§3.5) and the parallel run (§23.7)
         let rm = ui.global::<s::RemarkVM>();
@@ -1387,9 +1698,17 @@ impl Shell {
         // `omr_app::keys::write_private`); elsewhere they take the folder's permissions
         rm.set_owner_only_files(cfg!(unix));
         let me = self.clone();
-        rm.on_read(move |books, points| me.read_remark(&books, &points));
+        rm.on_read(move |books, points| {
+            me.start("Reading Remark's workbooks…", move |me| {
+                me.read_remark(&books, &points);
+            });
+        });
         let me = self.clone();
-        rm.on_use_suggested(move || me.reread_remark(b::RemarkPoints::Suggested));
+        rm.on_use_suggested(move || {
+            me.start("Reading Remark's workbooks…", |me| {
+                me.reread_remark(b::RemarkPoints::Suggested);
+            });
+        });
         let me = self.clone();
         rm.on_select_version(move |i| {
             me.st.borrow_mut().remark_version = i.max(0) as usize;
@@ -1412,21 +1731,27 @@ impl Shell {
         });
         let me = self.clone();
         rm.on_compare(move |books| {
-            me.compare_remark(compare_request(
-                me.paths_in(PickTarget::CompareBooks, &books),
-            ));
+            me.start("Comparing with Remark's workbooks…", move |me| {
+                me.compare_remark(compare_request(
+                    me.paths_in(PickTarget::CompareBooks, &books),
+                ));
+            });
         });
         let me = self.clone();
         rm.on_cmp_use_suggested(move || {
-            let mut req = me.st.borrow().parallel_request.clone();
-            req.points = b::RemarkPoints::Suggested;
-            me.compare_remark(req);
+            me.start("Comparing with Remark's workbooks…", |me| {
+                let mut req = me.st.borrow().parallel_request.clone();
+                req.points = b::RemarkPoints::Suggested;
+                me.compare_remark(req);
+            });
         });
         let me = self.clone();
         rm.on_cmp_use_exam_points(move || {
-            let mut req = me.st.borrow().parallel_request.clone();
-            req.points = b::RemarkPoints::Exam;
-            me.compare_remark(req);
+            me.start("Comparing with Remark's workbooks…", |me| {
+                let mut req = me.st.borrow().parallel_request.clone();
+                req.points = b::RemarkPoints::Exam;
+                me.compare_remark(req);
+            });
         });
         let me = self.clone();
         rm.on_save(move |dir| me.save_parallel_run(&dir));
@@ -1452,9 +1777,15 @@ impl Shell {
         }
         if !self.backend.borrow().is_demo() {
             let why = match what {
-                "New exam" => "New exam: not available now; exams are graded one at a time, \
-                               into an exams folder"
-                    .to_string(),
+                "New exam" => self
+                    .backend
+                    .borrow()
+                    .create_exam_blocker()
+                    .unwrap_or_else(|| {
+                        "New exam: not available now; exams are graded one at a time, into an \
+                         exams folder"
+                            .to_string()
+                    }),
                 "Stop the batch" => "Stop the batch: a running batch grades to the end".to_string(),
                 w => format!("{w}: not available in this session"),
             };
@@ -1546,7 +1877,7 @@ impl Shell {
             }
             Err(e) => {
                 self.refresh_card();
-                self.say(e.to_string(), s::Tone::Warning);
+                self.say(e.to_string(), tone_of(&e));
             }
         }
     }
@@ -1796,7 +2127,7 @@ impl Shell {
             Ok(b::CardAction::Type(f)) => self.focus_field(f),
             Err(e) => {
                 self.refresh_card();
-                self.say(e.to_string(), s::Tone::Warning);
+                self.say(e.to_string(), tone_of(&e));
             }
         }
     }
@@ -1892,7 +2223,7 @@ impl Shell {
         self.refresh_card();
         match r {
             Ok(what) => self.say(what, s::Tone::Info),
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
     }
 
@@ -1983,16 +2314,9 @@ impl Shell {
         let dir = first.parent().filter(|d| !d.as_os_str().is_empty());
         let dir = dir.unwrap_or(first).to_path_buf();
         self.st.borrow_mut().picked.insert(field, (shown, paths));
-        let (save, prefs) = {
-            let mut host = self.host.borrow_mut();
-            host.prefs
-                .last_dirs
-                .insert(target.dir_key().to_string(), dir);
-            (host.save_prefs.clone(), host.prefs.clone())
-        };
-        if let Some(save) = save {
-            save(&prefs);
-        }
+        self.save_prefs(|p| {
+            p.last_dirs.insert(target.dir_key().to_string(), dir);
+        });
         // the card's files changed: proposed again at once (the scans are checked)
         if let Some(f) = field.card_field() {
             self.propose_card();
@@ -2051,18 +2375,18 @@ impl Shell {
             Ok(what) => {
                 self.folder_changed();
                 let opened = self.backend.borrow().workspace_dir();
+                self.navigate(s::Page::Exams);
+                self.say(what, self.folder_tone(s::Tone::Success));
                 self.save_prefs(|p| {
                     if let Some(w) = opened {
                         p.remember_workspace(w);
                     }
                 });
-                self.navigate(s::Page::Exams);
-                self.say(what, s::Tone::Success);
             }
             Err(e) => {
-                // the dialog's folder is still worth remembering
+                // the dialog's folder is still worth remembering; the refusal is said last
                 self.save_prefs(|_| {});
-                self.say(e.to_string(), s::Tone::Warning);
+                self.say(e.to_string(), tone_of(&e));
             }
         }
     }
@@ -2098,7 +2422,7 @@ impl Shell {
     }
 
     /// Reads the exams folder again (Refresh, F5): exams graded meanwhile appear, exams whose
-    /// folder is gone go.
+    /// folder is gone go, and an exam that could not be opened is tried again.
     fn refresh_folder(&self) {
         let r = self.backend.borrow_mut().refresh_workspace();
         match r {
@@ -2126,47 +2450,79 @@ impl Shell {
                 } else {
                     self.refresh_all();
                 }
-                self.say(what, s::Tone::Info);
+                self.say(what, self.folder_tone(s::Tone::Info));
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
+        }
+    }
+
+    /// The tone of what reading the exams folder found: `tone`, or a warning when an exam folder
+    /// could not be read.
+    fn folder_tone(&self, tone: s::Tone) -> s::Tone {
+        if self.backend.borrow().unreadable_exams().is_some() {
+            s::Tone::Warning
+        } else {
+            tone
         }
     }
 
     /// Shows a folder in the system's file manager: the current exam's folder (`exam`; its
-    /// exports are written there too, `exports`) or the exams folder (`workspace`). Only
-    /// folders the backend names are shown, never a typed path or a file.
+    /// exports are written there too, `exports`), the exams folder (`workspace`) or the folder
+    /// of Mizan's own data (`data`). Only folders the backend names are shown, never a typed
+    /// path or a file.
     fn reveal(&self, what: &str) {
         let dir = match what {
             "exam" | "exports" => self
                 .exam()
                 .and_then(|e| self.backend.borrow().exam_folder(&e)),
             "workspace" => self.backend.borrow().workspace_dir(),
+            "data" => self.backend.borrow().data_dir(),
             _ => None,
         };
-        self.reveal_dir(dir, what == "workspace");
+        self.reveal_dir(dir, what);
     }
 
-    /// Shows `dir`, a folder the backend named (an exam's, or the exams folder when
-    /// `workspace`), in the file manager.
-    fn reveal_dir(&self, dir: Option<PathBuf>, workspace: bool) {
+    /// Shows `dir`, the folder the backend named for `what` (as [`Shell::reveal`] names them),
+    /// in the file manager.
+    fn reveal_dir(&self, dir: Option<PathBuf>, what: &str) {
         let Some(reveal) = self.host.borrow().reveal.clone() else {
             return;
         };
         let Some(dir) = dir else {
             self.say(
-                if workspace {
-                    "No exams folder is open"
-                } else {
-                    "This exam has no folder yet: it is being graded"
+                match what {
+                    "workspace" => "No exams folder is open",
+                    "data" => "This account has no folder for Mizan's own data",
+                    _ => "This exam has no folder yet: it is being graded",
                 },
                 s::Tone::Info,
             );
             return;
         };
+        // the folder as one run in its sentence: written in Arabic, it keeps its folders in order
+        let folder = crate::bidi::path_text(&dir.display().to_string());
         match reveal(&dir) {
-            Ok(()) => self.say(format!("Opened {}", dir.display()), s::Tone::Info),
+            Ok(()) => self.say(format!("Opened {folder}"), s::Tone::Info),
             Err(e) => self.say(
-                format!("Cannot show the folder: {e}. It is {}", dir.display()),
+                format!("Cannot show the folder {folder}: {e}"),
+                s::Tone::Warning,
+            ),
+        }
+    }
+
+    /// Starts the demo in a window of its own (an empty exams folder offers it), one at a time;
+    /// this window and its exams folder stay as they are.
+    fn open_demo(&self) {
+        let Some(demo) = self.host.borrow().demo.clone() else {
+            return;
+        };
+        match demo() {
+            Ok(DemoStart::Opened) => self.say("Opened the demo in a second window", s::Tone::Info),
+            Ok(DemoStart::AlreadyOpen) => {
+                self.say("The demo is already open in a second window", s::Tone::Info)
+            }
+            Err(e) => self.say(
+                format!("The demo could not be opened: {e}"),
                 s::Tone::Warning,
             ),
         }
@@ -2258,7 +2614,7 @@ impl Shell {
         };
         if step == b::NextStep::ExportsFolder {
             let dir = self.backend.borrow().exam_folder(&exam);
-            self.reveal_dir(dir, false);
+            self.reveal_dir(dir, "exports");
             return;
         }
         self.dismiss_notice();
@@ -2342,14 +2698,14 @@ impl Shell {
         );
     }
 
-    /// Cancel grading (Scan, after its confirmation): the run stops after the pages being
-    /// read, and nothing is saved; once it is being saved, the cancel is too late and says so.
+    /// Cancel grading or Stop matching (Scan, after its confirmation): the run stops after the
+    /// pages being read; once it is being saved, the cancel is too late and says so.
     fn cancel_job(&self) {
         let r = self.backend.borrow_mut().cancel_job();
         self.ui().global::<s::ScanVM>().set_cancel_confirm(false);
         match r {
             Ok(what) => self.say(what, s::Tone::Info),
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
         self.refresh_scan();
     }
@@ -2437,17 +2793,21 @@ impl Shell {
             return;
         };
         let r = self.backend.borrow_mut().set_roster(&exam, &path);
+        let ui = self.ui();
+        let su = ui.global::<s::SetupVM>();
         match r {
             Ok(what) => {
-                let ui = self.ui();
-                let su = ui.global::<s::SetupVM>();
                 su.set_roster_open(false);
                 su.set_roster_path(SharedString::new());
+                su.set_roster_error(SharedString::new());
                 self.navigate(s::Page::Scan);
                 self.refresh_dashboard();
                 self.say(what, s::Tone::Info);
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                su.set_roster_error(ss(e.to_string()));
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
     }
 
@@ -2457,12 +2817,12 @@ impl Shell {
         match r {
             Ok(what) => {
                 let shown = self.backend.borrow().dashboard().user.name;
-                self.save_prefs(|p| p.operator = Some(shown.clone()));
                 self.ui().global::<s::App>().set_operator_name(ss(&shown));
                 self.refresh_dashboard();
                 self.say(what, s::Tone::Success);
+                self.save_prefs(|p| p.operator = Some(shown));
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
     }
 
@@ -2539,13 +2899,17 @@ impl Shell {
             .backend
             .borrow_mut()
             .read_remark_import(target.as_ref(), &req);
+        let ui = self.ui();
+        let rm = ui.global::<s::RemarkVM>();
         let view = match r {
             Ok(v) => v,
             Err(e) => {
-                self.say(e.to_string(), s::Tone::Warning);
+                rm.set_read_error(ss(e.to_string()));
+                self.say(e.to_string(), tone_of(&e));
                 return;
             }
         };
+        rm.set_read_error(SharedString::new());
         let msg = match &view.refusal {
             Some(r) => (
                 format!("Remark import refused: {}", r.message),
@@ -2553,10 +2917,9 @@ impl Shell {
             ),
             None => (
                 format!(
-                    "Read {} Remark workbook(s): {} version(s), {} questions; nothing changes \
-                     until you {}",
-                    view.files.len(),
-                    view.versions.len(),
+                    "Read {}: {}, {} questions; nothing changes until you {}",
+                    plural(view.files.len(), "Remark workbook"),
+                    plural(view.versions.len(), "version"),
                     view.questions,
                     if target.is_none() {
                         "use the import"
@@ -2583,8 +2946,6 @@ impl Shell {
                 }
             }
         }
-        let ui = self.ui();
-        let rm = ui.global::<s::RemarkVM>();
         rm.set_show_key(false);
         if target.is_some() {
             rm.set_setup_bar(false);
@@ -2644,6 +3005,8 @@ impl Shell {
                 let r = self.backend.borrow_mut().apply_remark_import(&exam);
                 match r {
                     Ok(what) => {
+                        // a mapping cell's refusal is older than the key put in force
+                        ui.global::<s::SetupVM>().set_error(SharedString::new());
                         self.st.borrow_mut().remark_setup = None;
                         rm.set_setup_open(false);
                         self.say(what, s::Tone::Success);
@@ -2651,7 +3014,7 @@ impl Shell {
                         self.refresh_if_shown(s::Page::Results);
                         self.refresh_dashboard();
                     }
-                    Err(e) => self.say(e.to_string(), s::Tone::Warning),
+                    Err(e) => self.say(e.to_string(), tone_of(&e)),
                 }
             }
         }
@@ -2724,6 +3087,7 @@ impl Shell {
                 let ui = self.ui();
                 let rm = ui.global::<s::RemarkVM>();
                 rm.set_cmp_bar(false);
+                rm.set_cmp_error(SharedString::new());
                 rm.set_cmp_open(true);
                 if rm.get_save_path().is_empty()
                     && let Some(d) = dir
@@ -2733,7 +3097,12 @@ impl Shell {
                 self.say(msg.0, msg.1);
                 self.refresh_remark();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                self.ui()
+                    .global::<s::RemarkVM>()
+                    .set_cmp_error(ss(e.to_string()));
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
     }
 
@@ -2750,7 +3119,7 @@ impl Shell {
                 self.refresh_if_shown(s::Page::Results);
                 self.say(what, s::Tone::Success);
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
     }
 
@@ -2763,21 +3132,37 @@ impl Shell {
         let r = self.backend.borrow_mut().save_parallel_run(&exam, &path);
         match r {
             Ok(what) => self.say(what, s::Tone::Success),
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
     }
 
-    /// Releases the results through the backend (confirmed in the release bar).
+    /// Releases the results through the backend (confirmed in the release bar, which stays open
+    /// until they are released, saying why not under its buttons). A release whose exports
+    /// then failed is released: the Exports bar opens on why they were not written.
     fn release(&self) {
         let Some(exam) = self.exam() else { return };
         let r = self.backend.borrow_mut().release(&exam);
+        let ui = self.ui();
+        let rs = ui.global::<s::ResultsVM>();
         match r {
-            Ok(what) => {
-                self.say(what, s::Tone::Success);
+            Ok(done) => {
+                rs.set_release_open(false);
+                if done.exported {
+                    self.say(&done.text, s::Tone::Success);
+                } else {
+                    rs.set_action_result(ss(&done.text));
+                    rs.set_action_tone(s::Tone::Warning);
+                    rs.set_export_open(true);
+                    self.say(&done.text, s::Tone::Warning);
+                }
                 self.refresh_dashboard();
                 self.refresh_if_shown(s::Page::Results);
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                rs.set_action_result(ss(e.to_string()));
+                rs.set_action_tone(tone_of(&e));
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
     }
 
@@ -2786,18 +3171,24 @@ impl Shell {
         let Some(exam) = self.exam() else { return };
         let path = self.path_in(PickTarget::SetupKey, path).unwrap_or_default();
         let r = self.backend.borrow_mut().replace_key(&exam, &path);
+        let ui = self.ui();
+        let su = ui.global::<s::SetupVM>();
         match r {
             Ok(what) => {
-                let ui = self.ui();
-                let su = ui.global::<s::SetupVM>();
+                // a mapping cell's refusal is older than the key put in force
+                su.set_error(SharedString::new());
                 su.set_key_open(false);
                 su.set_key_path(SharedString::new());
+                su.set_key_error(SharedString::new());
                 self.say(what, s::Tone::Success);
                 self.refresh_setup();
                 self.refresh_if_shown(s::Page::Results);
                 self.refresh_dashboard();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                su.set_key_error(ss(e.to_string()));
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
     }
 
@@ -2807,6 +3198,8 @@ impl Shell {
         let Some(exam) = self.exam() else { return };
         let paths = self.paths_in(PickTarget::SetupKeySheets, text);
         let r = self.backend.borrow_mut().read_key_sheets(&exam, &paths);
+        let ui = self.ui();
+        let su = ui.global::<s::SetupVM>();
         match r {
             Ok(what) => {
                 {
@@ -2814,15 +3207,17 @@ impl Shell {
                     st.ks_version = 0;
                     st.ks_picks.clear();
                 }
-                let ui = self.ui();
-                let su = ui.global::<s::SetupVM>();
                 su.set_ks_bar_open(false);
                 su.set_ks_path(SharedString::new());
+                su.set_ks_error(SharedString::new());
                 su.set_ks_open(true);
                 self.say(what, s::Tone::Info);
                 self.refresh_setup();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                su.set_ks_error(ss(e.to_string()));
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
     }
 
@@ -2884,7 +3279,9 @@ impl Shell {
         self.refresh_keysheets();
     }
 
-    /// Confirms the key read from key sheets: the version shown, or every version waiting.
+    /// Confirms the key read from key sheets: the version shown, or every version waiting. Key
+    /// sheets read here from files, every version confirmed, are applied in the background:
+    /// the Scan screen follows the run.
     fn confirm_key_sheets(&self, all: bool) {
         let Some(exam) = self.exam() else { return };
         let Some(sum) = self.backend.borrow().key_sheets(&exam) else {
@@ -2911,6 +3308,7 @@ impl Shell {
                 answer: a.clone(),
             })
             .collect();
+        let idle = self.backend.borrow().running().is_none();
         let r = self
             .backend
             .borrow_mut()
@@ -2922,12 +3320,32 @@ impl Shell {
                     st.ks_picks
                         .retain(|(f, _), _| version.is_some_and(|x| x != *f));
                 }
+                // a mapping cell's refusal is older than the key confirmed
+                self.ui()
+                    .global::<s::SetupVM>()
+                    .set_error(SharedString::new());
+                if idle && self.backend.borrow().running().is_some() {
+                    // the key is applied in the background: the Scan screen follows the run
+                    self.navigate(s::Page::Scan);
+                    self.refresh_dashboard();
+                    self.say(what, s::Tone::Info);
+                    return;
+                }
                 self.say(what, s::Tone::Success);
                 // the key may now be in force: every screen shows the scored exam
                 self.refresh_all();
                 self.restart_review();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                // the run that applies them could not start: the exam was opened again as it
+                // was saved, without the key sheets read, and their card has nothing to confirm
+                if self.backend.borrow().key_sheets(&exam).is_none() {
+                    self.st.borrow_mut().ks_picks.clear();
+                    self.ui().global::<s::SetupVM>().set_ks_open(false);
+                    self.refresh_setup();
+                }
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
     }
 
@@ -2943,18 +3361,16 @@ impl Shell {
                 self.say(what, s::Tone::Info);
                 self.refresh_setup();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
     }
 
-    /// Writes the exam's exports (TP-154 tables included) through the backend.
+    /// Writes the exam's exports (TP-154 tables included) through the backend. What was
+    /// written, or why not, is said whole in the Exports bar too.
     fn export(&self) {
         let Some(exam) = self.exam() else { return };
         let r = self.backend.borrow_mut().export(&exam);
-        match r {
-            Ok(where_) => self.say(where_, s::Tone::Success),
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
-        }
+        self.say_exported(r);
         // the files written are current again
         self.refresh_if_shown(s::Page::Results);
         self.refresh_notice_text();
@@ -2965,10 +3381,21 @@ impl Shell {
         let Some(exam) = self.exam() else { return };
         let column = Some(column.trim()).filter(|c| !c.is_empty());
         let r = self.backend.borrow_mut().export_blackboard(&exam, column);
-        match r {
-            Ok(where_) => self.say(where_, s::Tone::Success),
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
-        }
+        self.say_exported(r);
+    }
+
+    /// Says what an export wrote, or why it did not, on the status line and whole in the
+    /// Exports bar.
+    fn say_exported(&self, r: Result<String, b::BackendError>) {
+        let (text, tone) = match r {
+            Ok(what) => (what, s::Tone::Success),
+            Err(e) => (e.to_string(), tone_of(&e)),
+        };
+        let ui = self.ui();
+        let rs = ui.global::<s::ResultsVM>();
+        rs.set_action_result(ss(&text));
+        rs.set_action_tone(tone);
+        self.say(text, tone);
     }
 
     /// Starts adding the typed scan files or folders to the exam (graded again in the
@@ -2977,18 +3404,30 @@ impl Shell {
         let Some(exam) = self.exam() else { return };
         let paths = self.paths_in(PickTarget::AddScans, text);
         let r = self.backend.borrow_mut().add_scans(&exam, &paths);
+        let ui = self.ui();
+        let sc = ui.global::<s::ScanVM>();
         match r {
             Ok(what) => {
-                let ui = self.ui();
-                let sc = ui.global::<s::ScanVM>();
                 sc.set_add_open(false);
                 sc.set_add_path(SharedString::new());
+                sc.set_add_error(SharedString::new());
                 self.say(what, s::Tone::Info);
                 self.refresh_scan();
                 self.refresh_dashboard();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                sc.set_add_error(ss(e.to_string()));
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
+    }
+
+    /// The Scan screen's Pause (or Resume) is on show and can be pressed: a capture agent's
+    /// batch that has not ended.
+    fn can_pause(&self) -> bool {
+        let ui = self.ui();
+        let sc = ui.global::<s::ScanVM>();
+        sc.get_pausable() && sc.get_available() && sc.get_done_frac() < 1.0
     }
 
     fn toggle_pause(&self) {
@@ -3007,14 +3446,14 @@ impl Shell {
                 );
                 self.refresh_scan();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
     }
 
     /// The demo's What-if preview button (a real session has none).
     fn what_if(&self) {
         self.say(
-            "What-if preview: not in the desktop shell yet; change the key in Setup to rescore, \
+            "What-if preview: not in the desktop app yet; change the key in Setup to rescore, \
              then undo it there",
             s::Tone::Info,
         );
@@ -3064,13 +3503,16 @@ impl Shell {
 
     // -------------------------------------------------------------------------- keys
 
+    /// Handles a key that no control took, anywhere in the window (`App.key`); `repeat` marks a
+    /// press the system repeats because the key is held down.
     fn global_key(
         self: &Rc<Self>,
         text: &str,
         ctrl: bool,
-        _shift: bool,
+        shift: bool,
         alt: bool,
         meta: bool,
+        repeat: bool,
     ) -> bool {
         const SCREENS: [s::Page; 6] = [
             s::Page::Exams,
@@ -3080,7 +3522,7 @@ impl Shell {
             s::Page::Results,
             s::Page::Outcomes,
         ];
-        match keymap::global_key(text, ctrl, alt, meta) {
+        match keymap::global_key(text, ctrl, shift, alt, meta) {
             Some(GlobalKey::Screen(n)) => match SCREENS.get(n as usize) {
                 Some(&page) => {
                     self.navigate(page);
@@ -3099,6 +3541,45 @@ impl Shell {
                     return false;
                 }
                 self.refresh_folder();
+                true
+            }
+            // the screen shown scrolls its main list (`App.scroll-tick`); a key on a screen with
+            // none goes on
+            Some(GlobalKey::Scroll(to)) => {
+                let ui = self.ui();
+                let app = ui.global::<s::App>();
+                if !matches!(
+                    app.get_page(),
+                    s::Page::Exams | s::Page::Setup | s::Page::Results | s::Page::Outcomes
+                ) {
+                    return false;
+                }
+                app.set_scroll_dir(match to {
+                    keymap::Scroll::Up => -1,
+                    keymap::Scroll::Down => 1,
+                    keymap::Scroll::Top => -2,
+                    keymap::Scroll::Bottom => 2,
+                });
+                app.set_scroll_tick(app.get_scroll_tick().wrapping_add(1));
+                true
+            }
+            // F1 on Review opens and closes the item's help, as the Help button does, wherever
+            // the keyboard is (the canvas takes its own F1, `review_key`); held, it does so once,
+            // as there. Anywhere else the status line says where every key is listed, in the
+            // words every code help ends with
+            Some(GlobalKey::Help) => {
+                if self.ui().global::<s::App>().get_page() == s::Page::Review {
+                    if !repeat {
+                        self.toggle(|st| st.help = !st.help);
+                    }
+                    return true;
+                }
+                let p = self.st.borrow().platform;
+                let settings = platform::shortcut(p, &[Modifier::Ctrl], ShortcutKey::Comma);
+                self.say(
+                    format!("Every key is listed in Settings ({settings})."),
+                    s::Tone::Info,
+                );
                 true
             }
             Some(GlobalKey::Dismiss) => {
@@ -3134,12 +3615,14 @@ impl Shell {
             (s::Page::Exams, Chord::Letter('o')) if self.backend.borrow().can_open_workspace() => {
                 self.browse(PickTarget::Workspace.name())
             }
-            (s::Page::Exams, Chord::Letter('k')) => {
+            // Ctrl+K, the key the search field shows, or Ctrl+F, the search key of most programs
+            (s::Page::Exams, Chord::Letter('k' | 'f')) => {
                 let ui = self.ui();
                 let ex = ui.global::<s::ExamsVM>();
                 ex.set_search_request(ex.get_search_request().wrapping_add(1));
             }
-            (s::Page::Scan, Chord::Space) => self.toggle_pause(),
+            // the batch's Pause (or Resume), only while its button can be pressed
+            (s::Page::Scan, Chord::Space) if self.can_pause() => self.toggle_pause(),
             // the pull list and the what-if preview are the demo's only (their buttons too)
             (s::Page::Scan, Chord::Letter('r')) if self.backend.borrow().is_demo() => {
                 self.request("Rescan pull list")
@@ -3152,8 +3635,17 @@ impl Shell {
         true
     }
 
-    /// Handles a key pressed while the review canvas (or a control inside it) has focus.
-    pub fn review_key(&self, text: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> bool {
+    /// Handles a key pressed while the review canvas (or a control inside it) has focus;
+    /// `repeat` marks a press the system repeats because the key is held down.
+    pub fn review_key(
+        &self,
+        text: &str,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        meta: bool,
+        repeat: bool,
+    ) -> bool {
         let (context, single_key) = {
             let st = self.st.borrow();
             let ctx = match st.current.as_ref().map(|c| (c.kind, c)) {
@@ -3174,6 +3666,12 @@ impl Shell {
         else {
             return false;
         };
+        // a held key acts once, as it goes down: its repeats are taken and do nothing (moving
+        // and zooming excepted), also when the press itself went to a control or a tab that
+        // then gave the canvas the keyboard
+        if repeat && !cmd.repeats() {
+            return true;
+        }
         // an item with no scan (an exam-level notice) has no view to change and no sheet to
         // rescan
         let has_scan = self
@@ -3194,12 +3692,34 @@ impl Shell {
         {
             return false;
         }
+        // F2 needs an original kept beside the crop (a real exam keeps none), and a blind item
+        // or a notice shows no overlays to toggle (unseen, the toggle would carry on to the
+        // items after it)
+        let (original, overlays) = self
+            .st
+            .borrow()
+            .current
+            .as_ref()
+            .map_or((false, false), |c| {
+                (
+                    c.original.is_some(),
+                    !matches!(c.kind, ReviewKind::BlindVerify | ReviewKind::Notice),
+                )
+            });
+        if (cmd == ReviewKey::ToggleOriginal && !original)
+            || (cmd == ReviewKey::ToggleOverlay && !overlays)
+        {
+            return false;
+        }
         let mark_ctx = matches!(context, KeyContext::Mark { .. });
+        // D only where a duplicate is recorded: a real exam has none to choose
+        let duplicates = self.backend.borrow().records_duplicates();
         match cmd {
             ReviewKey::Option(i) => self.choose(Decision::Option(i)),
             ReviewKey::Candidate(i) => self.choose(Decision::Candidate(i)),
             ReviewKey::NotOnRoster => self.choose(Decision::NotOnRoster),
-            ReviewKey::Duplicate => self.choose(Decision::Duplicate),
+            ReviewKey::Duplicate if duplicates => self.choose(Decision::Duplicate),
+            ReviewKey::Duplicate => return false,
             ReviewKey::Blank if mark_ctx => self.choose(Decision::Blank),
             ReviewKey::Multi if mark_ctx => self.choose(Decision::Multi),
             ReviewKey::Unreadable if mark_ctx => self.choose(Decision::Unreadable),
@@ -3230,6 +3750,25 @@ impl Shell {
     }
 
     // -------------------------------------------------------------------------- review actions
+
+    /// Says a warning that asks the reviewer to do something first (choose an answer, a reason,
+    /// a number): [`Self::clear_hint`] takes it from the status line once it is done.
+    fn hint(&self, text: impl AsRef<str>) {
+        let text = text.as_ref();
+        self.st.borrow_mut().hint = Some(text.to_string());
+        self.say(text, s::Tone::Warning);
+    }
+
+    /// Takes the warning [`Self::hint`] said from the status line, unless something else has
+    /// been said since.
+    fn clear_hint(&self) {
+        let Some(hint) = self.st.borrow_mut().hint.take() else {
+            return;
+        };
+        if self.ui().global::<s::App>().get_message() == hint.as_str() {
+            self.say("", s::Tone::Neutral);
+        }
+    }
 
     fn select_lane(&self, lane: Lane) {
         {
@@ -3298,6 +3837,8 @@ impl Shell {
 
     /// Shows item `id` (or nothing) in the review frame.
     pub fn select_item(&self, id: Option<ItemId>) {
+        // the queue shows the item chosen, wherever the reviewer had moved it
+        self.ui().global::<s::ReviewVM>().set_hold_scroll(false);
         if self.st.borrow().item != id {
             // a number or a note typed for another booklet never carries over (a note is
             // personal data: saved with this item's decision, it would sit in another student's
@@ -3306,6 +3847,8 @@ impl Shell {
             let rv = ui.global::<s::ReviewVM>();
             rv.set_student_entry(SharedString::new());
             rv.set_note(SharedString::new());
+            // nor does a warning about the last one
+            self.clear_hint();
         }
         let exam = self.exam();
         let item = match (exam, id) {
@@ -3380,30 +3923,44 @@ impl Shell {
             st.reason = None;
             st.typed_student = None;
         }
+        self.clear_hint();
         self.push_item();
     }
 
     /// Picks the override reason `i` of those on offer (again: clears it); the last chip may
     /// instead show every code or the first ones again.
     pub fn choose_reason(&self, i: i32) {
-        {
+        let chosen = {
             let mut st = self.st.borrow_mut();
             let code = usize::try_from(i)
                 .ok()
                 .and_then(|i| st.reason_codes.get(i).cloned());
             match code.as_deref() {
                 None => return,
-                Some(MORE_REASONS) => st.reasons_all = !st.reasons_all,
-                Some(_) => st.reason = if st.reason == code { None } else { code },
+                Some(MORE_REASONS) => {
+                    st.reasons_all = !st.reasons_all;
+                    false
+                }
+                Some(_) => {
+                    st.reason = if st.reason == code { None } else { code };
+                    // the list folds back to the first reasons, the chosen one among them, so
+                    // Accept and the note come up again
+                    st.reasons_all = false;
+                    true
+                }
             }
+        };
+        if chosen {
+            self.clear_hint();
         }
         self.push_item();
     }
 
-    /// Identity items: takes the typed student number (digits only; spaces and dashes as
-    /// written are dropped) as the pending decision, in place of a listed candidate.
+    /// Identity items: takes the typed student number as the pending decision, in place of a
+    /// listed candidate. Its digits may be typed in Arabic (٠–٩) or Persian (۰–۹) digits and are
+    /// kept as ASCII; spaces and dashes as written are dropped; anything else asks again.
     pub fn use_student(&self, text: &str) {
-        let id: String = text.chars().filter(char::is_ascii_digit).collect();
+        let id = omr_app::digits_only(text);
         let ok = {
             let st = self.st.borrow();
             st.current
@@ -3417,23 +3974,21 @@ impl Shell {
             );
             return;
         }
-        if id.is_empty() {
-            self.say(
-                "Type the student number as digits (the number written on the sheet)",
-                s::Tone::Warning,
-            );
+        let Some(id) = id else {
+            self.hint("Type the student number as digits (the number written on the sheet)");
             return;
-        }
+        };
         {
             let mut st = self.st.borrow_mut();
             st.pending = None;
             st.reason = None;
             st.typed_student = Some(id);
         }
+        self.clear_hint();
         self.push_item();
     }
 
-    /// True when the typed student number overrides the engine and no reason is chosen yet.
+    /// True when the typed student number overrides the suggestion and no reason is chosen yet.
     fn typed_reason_missing(&self, id: &str) -> bool {
         let st = self.st.borrow();
         let (Some(exam), Some(item)) = (st.exam.as_ref(), st.item) else {
@@ -3456,6 +4011,21 @@ impl Shell {
             .then(|| reason_words(reason))
     }
 
+    /// The reviewer changed the note: the warning that the chosen reason needs one goes once the
+    /// note says why.
+    fn note_edited(&self) {
+        let asked = {
+            let st = self.st.borrow();
+            match (&st.hint, &st.reason) {
+                (Some(hint), Some(reason)) => *hint == note_hint(&reason_words(reason)),
+                _ => false,
+            }
+        };
+        if asked && self.note_missing().is_none() {
+            self.clear_hint();
+        }
+    }
+
     /// True when committing `d` on the current item needs a reason the reviewer has not given.
     fn reason_missing(&self, d: Decision) -> bool {
         let st = self.st.borrow();
@@ -3470,17 +4040,11 @@ impl Shell {
         let typed = self.st.borrow().typed_student.clone();
         if let Some(student_id) = typed {
             if self.typed_reason_missing(&student_id) {
-                self.say(
-                    "This overrides the engine's suggestion: choose a reason first",
-                    s::Tone::Warning,
-                );
+                self.hint("This overrides the suggestion: choose a reason first");
                 return;
             }
             if let Some(reason) = self.note_missing() {
-                self.say(
-                    format!("The reason \"{reason}\" needs a note: write why in the note field"),
-                    s::Tone::Warning,
-                );
+                self.hint(note_hint(&reason));
                 return;
             }
             let note = self.ui().global::<s::ReviewVM>().get_note().to_string();
@@ -3502,36 +4066,26 @@ impl Shell {
                 (None, Some(s), _) => (s, true),
                 (None, None, kind) => {
                     drop(st);
-                    self.say(
-                        if kind == ReviewKind::Identity {
-                            "Choose a candidate (1–3), N (not on roster), or type the student \
-                             number"
-                        } else {
-                            "Choose what is marked first (blind verify shows no suggestion)"
-                        },
-                        s::Tone::Warning,
-                    );
+                    self.hint(if kind == ReviewKind::Identity {
+                        "Choose a candidate (1–3), N (not on roster), or type the student number"
+                    } else {
+                        "Choose what is marked first (blind verify shows no suggestion)"
+                    });
                     return;
                 }
             }
         };
         if self.reason_missing(decision) {
-            self.say(
-                // acknowledging a notice that needs a reason keeps a probable mis-key's key
-                if decision == Decision::Acknowledge {
-                    "Keeping the key needs a reason and a note: choose a reason first"
-                } else {
-                    "This overrides the engine's suggestion: choose a reason first"
-                },
-                s::Tone::Warning,
-            );
+            // acknowledging a notice that needs a reason keeps a probable mis-key's key
+            self.hint(if decision == Decision::Acknowledge {
+                "Keeping the key needs a reason and a note: choose a reason first"
+            } else {
+                "This overrides the suggestion: choose a reason first"
+            });
             return;
         }
         if let Some(reason) = self.note_missing() {
-            self.say(
-                format!("The reason \"{reason}\" needs a note: write why in the note field"),
-                s::Tone::Warning,
-            );
+            self.hint(note_hint(&reason));
             return;
         }
         let note = self.ui().global::<s::ReviewVM>().get_note().to_string();
@@ -3549,24 +4103,18 @@ impl Shell {
             if c.kind != ReviewKind::Mark || !c.group.allowed {
                 let reason = c.group.reason.clone();
                 drop(st);
-                self.say(reason, s::Tone::Warning);
+                self.hint(reason);
                 return;
             }
             st.pending.or(c.suggestion.as_ref().map(|s| s.decision))
         };
         if let Some(decision) = decision {
             if self.reason_missing(decision) {
-                self.say(
-                    "This overrides the engine's suggestion: choose a reason first",
-                    s::Tone::Warning,
-                );
+                self.hint("This overrides the suggestion: choose a reason first");
                 return;
             }
             if let Some(reason) = self.note_missing() {
-                self.say(
-                    format!("The reason \"{reason}\" needs a note: write why in the note field"),
-                    s::Tone::Warning,
-                );
+                self.hint(note_hint(&reason));
                 return;
             }
             self.act(ReviewAction::ApplyToGroup { decision });
@@ -3621,7 +4169,7 @@ impl Shell {
                 self.ui()
                     .global::<s::ReviewVM>()
                     .set_note(SharedString::new());
-                self.refresh_review();
+                // the next item, and the queue with it (one read of the lane)
                 self.select_item(out.next);
                 self.refresh_dashboard();
                 self.refresh_if_shown(s::Page::Results);
@@ -3635,19 +4183,21 @@ impl Shell {
         let result = self.backend.borrow_mut().undo(&exam);
         match result {
             Ok(Some(id)) => {
-                self.say(
-                    "Undone: the item is open again (compensating event)",
-                    s::Tone::Info,
-                );
-                // the re-opened item may sit in another lane
-                for lane in Lane::ALL {
+                // the re-opened item may sit in another lane, or in none: a question about the
+                // key closes when a key given since answers it
+                let lane = Lane::ALL.into_iter().find(|&lane| {
                     let q = self.backend.borrow().review_queue(&exam, lane);
-                    if q.groups.iter().any(|g| g.items.iter().any(|i| i.id == id)) {
-                        self.st.borrow_mut().lane = lane;
-                        break;
-                    }
+                    q.groups.iter().any(|g| g.items.iter().any(|i| i.id == id))
+                });
+                let said = match lane {
+                    Some(_) => "Undone: the item is open again",
+                    None => "Undone. The key has changed since, so the question is not open now",
+                };
+                self.say(said, s::Tone::Info);
+                if let Some(lane) = lane {
+                    self.st.borrow_mut().lane = lane;
                 }
-                self.select_item(Some(id));
+                self.select_item(lane.map(|_| id));
                 self.refresh_dashboard();
                 self.refresh_if_shown(s::Page::Results);
             }
@@ -3686,7 +4236,11 @@ impl Shell {
             .get(version)
             .map(|k| k.version.clone())
             .unwrap_or_default();
-        self.after_setup_edit(r, format!("Key Q{q:02} version {v}: {next}"));
+        self.after_setup_edit(
+            r,
+            &format!("Q{q:02} version {v} key"),
+            format!("Key Q{q:02} version {v}: {next}"),
+        );
     }
 
     fn set_key(&self, row: usize, version: usize, text: &str) {
@@ -3729,12 +4283,26 @@ impl Shell {
                 None => text.to_uppercase(),
             }
         };
+        // the answer the cell holds, typed again or held down, is no key change: it only takes
+        // back the entry refused before it
+        let holds = setup
+            .keys
+            .get(version)
+            .and_then(|k| k.answers.get(row))
+            .map_or("", String::as_str);
+        if answer == holds {
+            self.ui()
+                .global::<s::SetupVM>()
+                .set_error(SharedString::new());
+            return;
+        }
         let r = self
             .backend
             .borrow_mut()
             .set_key(&exam, version, q, &answer);
         self.after_setup_edit(
             r,
+            &format!("Q{q:02} version {v} key"),
             format!(
                 "Key Q{q:02} version {v}: {}",
                 if answer.is_empty() {
@@ -3767,6 +4335,7 @@ impl Shell {
             .unwrap_or_default();
         self.after_setup_edit(
             r,
+            &format!("Q{q:02} × {code}"),
             format!(
                 "Weight Q{q:02} × {code}: {}",
                 if text.trim().is_empty() {
@@ -3784,12 +4353,16 @@ impl Shell {
         let r = self.backend.borrow_mut().approve_mappings(&exam);
         match r {
             Ok(what) => {
+                // a mapping cell's refusal is older than the approval
+                self.ui()
+                    .global::<s::SetupVM>()
+                    .set_error(SharedString::new());
                 self.say(what, s::Tone::Success);
                 self.refresh_setup();
                 self.refresh_if_shown(s::Page::Outcomes);
                 self.refresh_dashboard();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => self.say(e.to_string(), tone_of(&e)),
         }
     }
 
@@ -3798,15 +4371,23 @@ impl Shell {
         let Some(exam) = self.exam() else { return };
         let path = self.path_in(PickTarget::SetupClo, path).unwrap_or_default();
         let r = self.backend.borrow_mut().replace_clos(&exam, &path);
+        let ui = self.ui();
+        let su = ui.global::<s::SetupVM>();
         match r {
             Ok(what) => {
-                self.ui().global::<s::SetupVM>().set_clo_path(ss(""));
+                su.set_clo_path(ss(""));
+                su.set_clo_error(SharedString::new());
+                // a mapping cell's refusal is the replaced mapping's
+                su.set_error(SharedString::new());
                 self.say(what, s::Tone::Success);
                 self.refresh_setup();
                 self.refresh_if_shown(s::Page::Outcomes);
                 self.refresh_dashboard();
             }
-            Err(e) => self.say(e.to_string(), s::Tone::Warning),
+            Err(e) => {
+                su.set_clo_error(ss(e.to_string()));
+                self.say(e.to_string(), tone_of(&e));
+            }
         }
     }
 
@@ -3823,10 +4404,17 @@ impl Shell {
             .get(clo)
             .map(|c| c.code.clone())
             .unwrap_or_default();
-        self.after_setup_edit(r, format!("Note saved for Q{q:02} × {code}"));
+        self.after_setup_edit(
+            r,
+            &format!("Q{q:02} × {code}"),
+            format!("Note saved for Q{q:02} × {code}"),
+        );
     }
 
-    fn after_setup_edit(&self, r: Result<(), b::BackendError>, ok: String) {
+    /// Says how the edit of `cell` ("Q01 × CLO2", "Q01 version A key") went. A refusal starts
+    /// with the cell, on the cell editor's line too: by then Tab, or a click elsewhere, may have
+    /// the selection on another cell.
+    fn after_setup_edit(&self, r: Result<(), b::BackendError>, cell: &str, ok: String) {
         let ui = self.ui();
         let su = ui.global::<s::SetupVM>();
         match r {
@@ -3835,8 +4423,9 @@ impl Shell {
                 self.say(ok, s::Tone::Success);
             }
             Err(e) => {
-                su.set_error(ss(e.to_string()));
-                self.say(e.to_string(), s::Tone::Error);
+                let said = format!("{cell}: {e}");
+                su.set_error(ss(&said));
+                self.say(said, s::Tone::Error);
             }
         }
         self.refresh_setup();
@@ -3852,14 +4441,26 @@ impl Shell {
         app.set_user_name(ss(&d.user.name));
         app.set_user_role(ss(&d.user.role));
         app.set_user_initials(ss(&d.user.initials));
-        app.set_engine(ss(&d.engine));
+        // the configuration of the exam on show, not of the one opened first
+        let engine = self.backend.borrow().engine_line_for(self.exam().as_ref());
+        app.set_engine(ss(&engine));
         app.set_workspace(ss(&d.workspace));
+        // Settings names the exams folder whole, as it names the folder of Mizan's own data
+        let ws = self.backend.borrow().workspace_dir();
+        app.set_workspace_path(ss(ws.as_deref().map(folder_text).unwrap_or_default()));
         app.set_data_note(ss(&d.data_note));
+        let data = self.backend.borrow().data_dir();
+        app.set_data_folder(ss(data_folder_text(data.as_deref())));
         app.set_demo(self.backend.borrow().is_demo());
 
         let ex = ui.global::<s::ExamsVM>();
         ex.set_can_create(self.backend.borrow().can_create_exam());
         ex.set_can_open_workspace(self.backend.borrow().can_open_workspace());
+        ex.set_unreadable(ss(self
+            .backend
+            .borrow()
+            .unreadable_exams()
+            .unwrap_or_default()));
         app.set_has_workspace(self.backend.borrow().workspace_dir().is_some());
         ex.set_new_note(ss(format!(
             "Give the scans: every value is proposed from them and the files you add, with where \
@@ -3946,8 +4547,9 @@ impl Shell {
         ex.set_filter(filter as i32);
         ex.set_search_applied(ss(&search));
         let wanted = statuses.get(filter).and_then(|x| x.1);
-        // the search: course code, titles or assessment containing it ("cs211" finds "CS 211")
-        let squash = |t: &str| t.to_lowercase().replace(' ', "");
+        // the search: course code, titles or assessment containing it ("cs211" finds "CS 211"),
+        // spelt as names are matched: hamza forms, ى and ي, ة and ه, Arabic-Indic digits alike
+        let squash = |t: &str| omr_app::normalize_name(t).replace(' ', "");
         let needle = squash(&search);
         let found = |e: &b::ExamSummary| {
             needle.is_empty()
@@ -4041,8 +4643,10 @@ impl Shell {
             // counts as a blocker, but nothing in Review lifts it (Setup does).
             let hold = self.backend.borrow().hold(&e.id);
             let blocking = open.blocking().saturating_sub(u32::from(hold.is_some()));
-            let plural =
-                |n: u32, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+            // a no-break space keeps each figure on the line of its word
+            let plural = |n: u32, one: &str, many: &str| {
+                format!("{n}\u{a0}{}", if n == 1 { one } else { many })
+            };
             let (title, text, t) = match (e.status, &hold) {
                 (s, Some(why)) if s != b::ExamStatus::Released => (
                     "Key waits for confirmation".to_string(),
@@ -4058,11 +4662,19 @@ impl Shell {
                 ),
                 (b::ExamStatus::InReview, _) if blocking > 0 => (
                     "Review required".to_string(),
-                    format!(
-                        "{} release, and {} a look.",
-                        plural(blocking, "ERROR exception blocks", "ERROR exceptions block"),
-                        plural(open.warn, "warning needs", "warnings need"),
-                    ),
+                    {
+                        let errors =
+                            plural(blocking, "ERROR exception blocks", "ERROR exceptions block");
+                        // the warnings are named only when some are open
+                        if open.warn == 0 {
+                            format!("{errors} release.")
+                        } else {
+                            format!(
+                                "{errors} release, and {} a look.",
+                                plural(open.warn, "warning needs", "warnings need"),
+                            )
+                        }
+                    },
                     b::Tone::Warning,
                 ),
                 (b::ExamStatus::InReview, _) => (
@@ -4098,9 +4710,10 @@ impl Shell {
                         .into(),
                     b::Tone::Success,
                 ),
+                // nothing stored yet, a new exam whose grading failed included
                 (b::ExamStatus::Setup, _) => (
-                    "Setup in progress".into(),
-                    "Publish the key and approve the CLO mapping before scanning.".into(),
+                    "Not graded".into(),
+                    "No sheets yet.".into(),
                     b::Tone::Neutral,
                 ),
             };
@@ -4228,7 +4841,7 @@ impl Shell {
                 kv("Cancel mode", t.cancel_mode.label().into()),
                 kv("Resolution", format!("{} dpi", t.dpi)),
                 kv("Page identity", t.page_identity.clone()),
-                kv("Digest", t.digest.clone()),
+                kv("Digest", t.digest.trim_start_matches("sha384 ").to_string()),
             ],
         ));
         su.set_versions(sync(
@@ -4256,7 +4869,7 @@ impl Shell {
         su.set_can_replace_key(self.backend.borrow().can_replace_key(&setup.exam));
         su.set_mapping_mode(ss(match setup.mapping_mode {
             b::MappingMode::Split => "Split mode: each row's weights sum to 1",
-            b::MappingMode::Full => "Full mode: each mapped CLO gets the full item",
+            b::MappingMode::Full => "Full mode: each mapped CLO counts the item at its weight",
         }));
         let total_points: f64 = setup
             .mapping
@@ -4286,7 +4899,7 @@ impl Shell {
                         title_ar: ss(&c.title_ar),
                         plo: ss(&c.plo),
                         share,
-                        share_text: ss(format!("{:.0}%", share * 100.0)),
+                        share_text: ss(format!("{:.0} %", share * 100.0)),
                         items: items as i32,
                     }
                 })
@@ -4489,9 +5102,11 @@ impl Shell {
             .other_versions
             .iter()
             .map(|(v, from)| {
-                ss(format!(
-                    "Version {v}: no key sheet; its key comes from {from}"
-                ))
+                ss(if sum.preview {
+                    format!("Version {v}: no key sheet among these files; {from}")
+                } else {
+                    format!("Version {v}: no key sheet; its key comes from {from}")
+                })
             })
             .collect();
         notes.extend(sum.notes.iter().map(ss));
@@ -4665,21 +5280,24 @@ impl Shell {
             .and_then(|e| self.backend.borrow().batch_progress(e));
         sc.set_available(p.is_some());
         sc.set_review_open(exam.as_ref().map_or(0, |e| self.lane_total(e) as i32));
-        let can_cancel = exam
+        let cancel = exam
             .as_ref()
-            .is_some_and(|e| self.backend.borrow().can_cancel(e));
-        sc.set_can_cancel(can_cancel);
-        if !can_cancel {
+            .and_then(|e| self.backend.borrow().can_cancel(e));
+        sc.set_can_cancel(cancel.is_some());
+        sc.set_cancel_roster(cancel == Some(b::RunKind::RosterMatch));
+        if cancel.is_none() {
             sc.set_cancel_confirm(false);
         }
         let Some(p) = p else {
             // nothing of a previous exam's batch stays (the top bar shows its label, its Pause
-            // and Stop, the status bar its engine)
+            // and Stop, the status bar its engine and state)
             sc.set_empty_text(ss(self.why_closed()));
             sc.set_batch_label(SharedString::new());
             sc.set_source(SharedString::new());
             sc.set_device(SharedString::new());
             sc.set_running(false);
+            sc.set_state_text(ss("Idle"));
+            sc.set_state_tone(s::Tone::Neutral);
             sc.set_pausable(false);
             sc.set_can_add(false);
             sc.set_add_open(false);
@@ -4701,17 +5319,48 @@ impl Shell {
         sc.set_batch_label(ss(&p.batch_label));
         sc.set_source(ss(&p.source));
         sc.set_device(ss(&p.device));
-        sc.set_running(p.running);
+        sc.set_running(p.running());
+        // a run that stopped reads as stopped, never as finished
+        let (state, state_tone) = match p.state {
+            b::BatchState::Running => ("Recognising", s::Tone::Info),
+            b::BatchState::Paused => ("Paused", s::Tone::Warning),
+            b::BatchState::Failed => ("Failed", s::Tone::Error),
+            b::BatchState::Cancelled => ("Cancelled", s::Tone::Neutral),
+            b::BatchState::Complete => ("Idle", s::Tone::Neutral),
+        };
+        sc.set_state_text(ss(state));
+        sc.set_state_tone(state_tone);
         sc.set_pps(p.pages_per_sec as f32);
         sc.set_pps_max(p.max_pages_per_sec as f32);
         sc.set_pps_floor(p.floor_pages_per_sec as f32);
         sc.set_pps_text(ss(format!("{:.0}", p.pages_per_sec)));
-        sc.set_pages_value(ss(thousands(p.pages_done)));
-        sc.set_pages_caption(ss(format!(
-            "of {} · {:.0} %",
-            thousands(p.pages_total),
-            100.0 * p.pages_done as f64 / total as f64
-        )));
+        // a caption wraps in a narrow tile: a no-break space (U+00A0) keeps each figure on the
+        // line of the word or sign it goes with ("0 refused", "77 %", "AR 0.6", "< 3 s")
+        match p.pages {
+            // a stored batch: the pages read, of the pages found (a blank back is no page read)
+            Some(t) => {
+                sc.set_pages_value(ss(thousands(t.read)));
+                let duplicates = match t.duplicates {
+                    0 => String::new(),
+                    1 => ", 1\u{a0}duplicate".to_string(),
+                    n => format!(", {}\u{a0}duplicates", thousands(n)),
+                };
+                sc.set_pages_caption(ss(format!(
+                    "of {}\u{a0}found · {}\u{a0}blank, {}\u{a0}refused{duplicates}",
+                    thousands(t.found),
+                    thousands(t.blank),
+                    thousands(t.refused)
+                )));
+            }
+            None => {
+                sc.set_pages_value(ss(thousands(p.pages_done)));
+                sc.set_pages_caption(ss(format!(
+                    "of {} · {:.0}\u{a0}%",
+                    thousands(p.pages_total),
+                    100.0 * p.pages_done as f64 / total as f64
+                )));
+            }
+        }
         // what is not known yet (no question read, no page done, no rate) reads "–", never a
         // value the batch has not reached
         sc.set_auto_value(ss(p
@@ -4719,34 +5368,40 @@ impl Shell {
             .map_or("–".to_string(), |a| format!("{:.1}", a * 100.0))));
         sc.set_auto_caption(ss(p
             .abstention_rate
-            .map_or("questions · AR –".to_string(), |ar| {
-                format!("questions · AR {:.1} %", ar * 100.0)
+            .map_or("questions · AR\u{a0}–".to_string(), |ar| {
+                format!("questions · AR\u{a0}{:.1}\u{a0}%", ar * 100.0)
             })));
         sc.set_first_value(ss(p
             .first_result
             .map_or("–".to_string(), |f| format!("{:.1}", f.as_secs_f64()))));
-        sc.set_first_caption(ss("target < 3 s"));
+        sc.set_first_caption(ss("target <\u{a0}3\u{a0}s"));
         // the time counts from the start, reading the inputs included: over 3 s is a warning
         sc.set_first_tone(match p.first_result {
             Some(f) if f.as_secs_f64() < 3.0 => s::Tone::Success,
             Some(_) => s::Tone::Warning,
             None => s::Tone::Neutral,
         });
-        sc.set_remaining_value(ss(p.remaining.map_or("–".to_string(), |r| {
-            let secs = r.as_secs();
-            format!("{}:{:02}", secs / 60, secs % 60)
-        })));
+        // a stopped run has no time left
+        let stopped = matches!(p.state, b::BatchState::Failed | b::BatchState::Cancelled);
+        sc.set_remaining_value(ss(match p.remaining {
+            Some(r) if !stopped => {
+                let secs = r.as_secs();
+                format!("{}:{:02}", secs / 60, secs % 60)
+            }
+            _ => "–".to_string(),
+        }));
         let waiting = p.queued + p.in_flight;
-        sc.set_remaining_caption(ss(if !p.running {
-            "batch complete".to_string()
-        } else if p.pages_total == 0 {
-            "reading inputs".to_string()
-        } else if waiting > 0 {
-            format!("m:ss · {} pages queued", thousands(waiting))
-        } else if !p.stage.is_empty() {
-            p.stage.clone()
-        } else {
-            "finishing".to_string()
+        sc.set_remaining_caption(ss(match p.state {
+            b::BatchState::Complete => "batch complete".to_string(),
+            b::BatchState::Failed => "the run failed: the log below says why".to_string(),
+            b::BatchState::Cancelled => "the run was cancelled".to_string(),
+            b::BatchState::Paused => format!("paused · {}\u{a0}pages wait", thousands(waiting)),
+            b::BatchState::Running if p.pages_total == 0 => "reading inputs".to_string(),
+            b::BatchState::Running if waiting > 0 => {
+                format!("time left · {}\u{a0}pages queued", thousands(waiting))
+            }
+            b::BatchState::Running if !p.stage.is_empty() => p.stage.clone(),
+            b::BatchState::Running => "finishing".to_string(),
         }));
         sc.set_done_frac(p.pages_done as f32 / total as f32);
         sc.set_flight_frac(p.in_flight as f32 / total as f32);
@@ -4757,7 +5412,8 @@ impl Shell {
                 .map(|st| s::KV {
                     label: ss(&st.stage),
                     value: ss(thousands(st.count)),
-                    tone: if st.stage == "Quarantined" && st.count > 0 {
+                    // the pages that could not be graded
+                    tone: if st.stage == "Not graded" && st.count > 0 {
                         s::Tone::Warning
                     } else {
                         s::Tone::Neutral
@@ -4882,7 +5538,7 @@ impl Shell {
         sc.set_auto_count(ss(thousands(p.sheets.auto)));
         sc.set_key_sheet_count(p.sheets.key_sheets as i32);
         sc.set_pausable(p.pausable);
-        sc.set_can_add(p.append.allowed && !p.running);
+        sc.set_can_add(p.append.allowed && !p.running());
         sc.set_add_note(ss(&p.append.note));
         sc.set_recon(sync(
             sc.get_recon(),
@@ -4923,6 +5579,7 @@ impl Shell {
             rv.set_two_person(false);
             rv.set_empty_title(SharedString::new());
             rv.set_empty_text(SharedString::new());
+            rv.set_other_lanes(sync(rv.get_other_lanes(), Vec::new()));
             ui.global::<s::App>().set_review_open(0);
             {
                 let mut st = self.st.borrow_mut();
@@ -4953,7 +5610,7 @@ impl Shell {
         rv.set_median(ss(q
             .median_secs_per_item
             .map_or("median time not recorded".to_string(), |m| {
-                format!("median {m:.1} s / item")
+                format!("median {m:.1} seconds an item")
             })));
         rv.set_audit_head(ss(&q.audit_head));
         rv.set_two_person(q.two_person_rule);
@@ -4967,8 +5624,7 @@ impl Shell {
         let mut entries = Vec::new();
         let mut order = Vec::new();
         let mut queue_ids = Vec::new();
-        let mut y = 0.0_f32;
-        let mut selected_y = 0.0_f32;
+        let mut selected_row = -1;
         for g in &q.groups {
             let expanded = !collapsed.contains(&g.code);
             entries.push(s::QueueEntry {
@@ -4980,7 +5636,10 @@ impl Shell {
                 expanded,
                 ..Default::default()
             });
-            y += 32.0;
+            // the item on show in a folded group is where its header is
+            if !expanded && g.items.iter().any(|it| Some(it.id) == current) {
+                selected_row = entries.len() as i32 - 1;
+            }
             for it in &g.items {
                 order.push(it.id);
                 if !expanded {
@@ -4988,9 +5647,10 @@ impl Shell {
                 }
                 let selected = Some(it.id) == current;
                 if selected {
-                    selected_y = y;
+                    selected_row = entries.len() as i32;
                 }
                 let blind = it.kind == ReviewKind::BlindVerify;
+                let detail = id_caps(&it.detail);
                 queue_ids.push(it.id);
                 entries.push(s::QueueEntry {
                     header: false,
@@ -4998,7 +5658,7 @@ impl Shell {
                     severity: severity(it.severity),
                     id: queue_ids.len() as i32 - 1,
                     label: ss(&it.label),
-                    detail: ss(&it.detail),
+                    detail: ss(&detail),
                     serial: ss(match it.kind {
                         ReviewKind::Mark | ReviewKind::BlindVerify => {
                             format!("Booklet {}", it.serial)
@@ -5014,9 +5674,9 @@ impl Shell {
                         "{}{}, {}{}{}",
                         it.label,
                         if it.question > 0 {
-                            format!(" {}, booklet {}", it.detail, it.serial)
+                            format!(" {detail}, booklet {}", it.serial)
                         } else {
-                            format!(", {}", it.detail)
+                            format!(", {detail}")
                         },
                         g.code,
                         if blind { ", blind verify" } else { "" },
@@ -5024,36 +5684,34 @@ impl Shell {
                     )),
                     ..Default::default()
                 });
-                y += 62.0;
             }
         }
         rv.set_queue(sync_with(rv.get_queue(), entries, |o, n| {
             adopt(&o.fills, &mut n.fills)
         }));
-        rv.set_selected_y(selected_y);
+        rv.set_selected_row(selected_row);
         match &q.unavailable {
             Some(why) => {
                 rv.set_empty_title(ss("No review queue"));
                 rv.set_empty_text(ss(why));
+                rv.set_other_lanes(sync(rv.get_other_lanes(), Vec::new()));
             }
             None => {
                 rv.set_empty_title(ss("Lane clear"));
-                // where the items left are (the lanes above)
-                let others: Vec<String> = q
-                    .lanes
-                    .iter()
-                    .filter(|c| c.lane != lane && c.open > 0)
-                    .map(|c| format!("{} {}", c.lane.label(), c.open))
-                    .collect();
-                rv.set_empty_text(ss(if others.is_empty() {
-                    format!("No open items in the {} lane", lane.label())
+                rv.set_empty_text(ss(format!("No open items in the {} lane", lane.label())));
+                // a cleared lane leads on to the other lanes with open items (as indices of
+                // their chips)
+                let others: Vec<i32> = if q.groups.is_empty() {
+                    q.lanes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.lane != lane && c.open > 0)
+                        .map(|(i, _)| i as i32)
+                        .collect()
                 } else {
-                    format!(
-                        "No open items in the {} lane; still open: {} (choose the lane above)",
-                        lane.label(),
-                        others.join(", ")
-                    )
-                }));
+                    Vec::new()
+                };
+                rv.set_other_lanes(sync(rv.get_other_lanes(), others));
             }
         }
         {
@@ -5079,12 +5737,16 @@ impl Shell {
         let st = self.st.borrow();
         rv.set_overlay(st.overlay);
         rv.set_show_all(st.show_all);
-        rv.set_registered(st.registered);
+        // an item kept with no original shows its registered crop, overlays and all
+        rv.set_registered(
+            st.registered || st.current.as_ref().is_some_and(|c| c.original.is_none()),
+        );
         rv.set_zoom(st.zoom);
         rv.set_help_open(st.help);
         let Some(c) = st.current.as_ref() else {
             // nothing of the last item stays (its crop, a previous exam's booklet even)
             rv.set_has_item(false);
+            rv.set_item_key(SharedString::new());
             rv.set_code(SharedString::new());
             rv.set_code_title(SharedString::new());
             rv.set_sub_reason(SharedString::new());
@@ -5093,6 +5755,7 @@ impl Shell {
             rv.set_crop(Image::default());
             rv.set_original(Image::default());
             rv.set_has_original(false);
+            rv.set_has_overlays(false);
             rv.set_bubbles(model(Vec::new()));
             rv.set_fill_bars(model(Vec::new()));
             rv.set_other_fills(model(Vec::new()));
@@ -5106,8 +5769,30 @@ impl Shell {
             return;
         };
         rv.set_has_item(true);
-        let remedy = self.backend.borrow().remedy(&c.code);
-        rv.set_help_text(ss(help_for(&c.code, &c.code_title, remedy.as_deref())));
+        // item ids are the exam's own: the exam is in the key, so another exam's item with the
+        // same id is a new item too
+        let exam = st
+            .exam
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        rv.set_item_key(ss(format!("{exam}/{}", c.id)));
+        let (remedy, demo, duplicates) = {
+            let b = self.backend.borrow();
+            (b.remedy(&c.code), b.is_demo(), b.records_duplicates())
+        };
+        // every help ends where the keys are all listed, its shortcut as the system writes it
+        let settings = platform::shortcut(st.platform, &[Modifier::Ctrl], ShortcutKey::Comma);
+        rv.set_help_text(ss(format!(
+            "{} Every key is listed in Settings ({settings}).",
+            help_for(
+                &c.code,
+                &c.code_title,
+                remedy.as_deref(),
+                c.original.is_some(),
+                demo,
+            )
+        )));
         // an item with no scan (an exam-level notice): no paper, view chips or rescan
         rv.set_has_scan(c.has_scan);
         let kind = match c.kind {
@@ -5118,6 +5803,12 @@ impl Shell {
             ReviewKind::Notice => 3,
         };
         rv.set_kind(kind);
+        rv.set_version_item(c.kind == ReviewKind::Form);
+        // an item with no scan, a blind item and a notice show no overlays, so Space has none to
+        // toggle there (its key is refused there too)
+        rv.set_has_overlays(
+            c.has_scan && !matches!(c.kind, ReviewKind::BlindVerify | ReviewKind::Notice),
+        );
         rv.set_code(ss(&c.code));
         rv.set_code_title(ss(&c.code_title));
         rv.set_sub_reason(ss(&c.sub_reason));
@@ -5130,7 +5821,7 @@ impl Shell {
         };
         rv.set_caption(ss(match c.kind {
             ReviewKind::Mark | ReviewKind::BlindVerify => format!(
-                "Question {} · Form {} · booklet {} · page {} · {view}, {} dpi",
+                "Question {} · Version {} · booklet {} · page {} · {view}, {} dpi",
                 c.question, c.form, c.serial, c.page, c.dpi
             ),
             ReviewKind::Form => format!(
@@ -5211,15 +5902,19 @@ impl Shell {
             rv.set_suggestion_word(ss(decision_word(sg.decision, &labels)));
             rv.set_suggestion_source(ss(match &sg.source {
                 b::SuggestionSource::Engine => "Engine suggestion".to_string(),
+                b::SuggestionSource::Reviewer(_) => "Decided before".to_string(),
                 b::SuggestionSource::Rule(r) => format!("Rule suggestion · {r}"),
                 b::SuggestionSource::Ai { model } => format!("AI suggestion · {model}"),
             }));
-            rv.set_suggestion_detail(ss(match (c.kind, sg.decision) {
+            let detail = match (c.kind, sg.decision) {
+                _ if let b::SuggestionSource::Reviewer(Some(now)) = &sg.source => {
+                    format!("This run reads {now}")
+                }
                 (ReviewKind::Identity, Decision::Candidate(i)) => c
                     .identity
                     .as_ref()
                     .and_then(|e| e.candidates.get(i as usize))
-                    .map(|cd| format!("Candidate {} · {} · {:.2}", i + 1, cd.name, cd.posterior))
+                    .map(|cd| identity_detail(i as usize + 1, cd))
                     .unwrap_or_default(),
                 (ReviewKind::Identity, d) => {
                     format!("{} · posterior {:.2}", decision_word(d, &labels), sg.fill)
@@ -5232,31 +5927,42 @@ impl Shell {
                     format!("Filled {:.2} · margin {:.2}", sg.fill, sg.margin)
                 }
                 _ => format!("Top fill {:.2} · margin {:.2}", sg.fill, sg.margin),
-            }));
-            rv.set_suggestion_tag(ss(join(&[&c.code, &c.sub_reason.replace('_', " ")], " · ")));
+            };
+            // a name in Arabic letters is drawn in the Arabic face: the faces of names and codes
+            // have none
+            rv.set_suggestion_arabic(detail.chars().any(arabic_letter));
+            rv.set_suggestion_detail(ss(detail));
+            rv.set_suggestion_tag(ss(join(
+                &[&c.code, &id_caps(&c.sub_reason.replace('_', " "))],
+                " · ",
+            )));
         }
         let pending = st.pending;
-        rv.set_options(sync(
-            rv.get_options(),
-            labels
-                .iter()
-                .enumerate()
-                .map(|(i, l)| s::ChipVM {
-                    label: ss(l),
-                    key: ss(l),
-                    suggested: sugg == Some(Decision::Option(i as u8)),
-                    selected: pending == Some(Decision::Option(i as u8)),
-                })
-                .collect(),
-        ));
+        let mut options: Vec<s::ChipVM> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| s::ChipVM {
+                label: ss(l),
+                key: ss(l),
+                suggested: sugg == Some(Decision::Option(i as u8)),
+                selected: pending == Some(Decision::Option(i as u8)),
+            })
+            .collect();
+        // the pane's column holds five chips a row: options six to ten take a row of their own
+        let more = options.split_off(options.len().min(5));
+        rv.set_options(sync(rv.get_options(), options));
+        rv.set_options_more(sync(rv.get_options_more(), more));
+        rv.set_arabic_labels(labels.iter().any(|l| l.chars().any(arabic_letter)));
         // a Ctrl shortcut as the window's system writes it ("⌘M" on a Mac)
         let ctrl =
             |letter| platform::shortcut(st.platform, &[Modifier::Ctrl], ShortcutKey::Char(letter));
         let specials: Vec<(Decision, &str, String)> = match c.kind {
-            ReviewKind::Identity => vec![
+            ReviewKind::Identity if duplicates => vec![
                 (Decision::NotOnRoster, "Not on roster", "N".into()),
                 (Decision::Duplicate, "Duplicate", "D".into()),
             ],
+            // a real exam records no duplicate: a chip it could only refuse is not offered
+            ReviewKind::Identity => vec![(Decision::NotOnRoster, "Not on roster", "N".into())],
             // a booklet has exactly one form: only a version letter decides it
             ReviewKind::Form => Vec::new(),
             _ => vec![
@@ -5293,27 +5999,15 @@ impl Shell {
                     .enumerate()
                     .map(|(i, cd)| s::Candidate {
                         rank: i as i32 + 1,
-                        name: ss(&cd.name),
-                        name_ar: ss(&cd.name_ar),
+                        name: ss(candidate_names(cd).0),
+                        // a name that mixes Latin and Arabic letters stays here, and is drawn in
+                        // the Arabic face, which has both
+                        name_arabic: candidate_names(cd).0.chars().any(arabic_letter),
+                        name_ar: ss(candidate_names(cd).1),
                         student_id: ss(&cd.student_id),
                         national_id: ss(&cd.national_id_masked),
-                        meta: ss(join(
-                            &[
-                                &if cd.section.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("Sec {}", cd.section)
-                                },
-                                &cd.campus,
-                                &cd.track,
-                                &if cd.seat.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("seat {}", cd.seat)
-                                },
-                            ],
-                            " · ",
-                        )),
+                        meta: ss(candidate_meta(cd)),
+                        description: ss(candidate_description(cd)),
                         posterior: ss(format!("{:.2}", cd.posterior)),
                         channels: model(
                             cd.channels
@@ -5439,25 +6133,18 @@ impl Shell {
         );
         let reason_given = st.reason.is_some();
         rv.set_typed_student(ss(typed.unwrap_or("")));
-        let (label, enabled) = match (c.kind, pending) {
+        // Accept names the answer it records: the one chosen, else the suggestion (a blind
+        // item has none)
+        let (label, enabled) = match (c.kind, pending.or(sugg)) {
             _ if needs && !reason_given => ("Choose a reason".to_string(), false),
             (ReviewKind::Identity, _) if typed.is_some() => (
                 format!("Accept student {}", typed.unwrap_or_default()),
                 true,
             ),
             (ReviewKind::Notice, _) => ("Acknowledge".to_string(), true),
-            (ReviewKind::BlindVerify, None) => ("Choose what is marked".to_string(), false),
-            (ReviewKind::Identity, None) => match sugg {
-                Some(Decision::Candidate(i)) => (format!("Accept candidate {}", i + 1), true),
-                Some(d) => (format!("Accept: {}", decision_word(d, &labels)), true),
-                None => ("Choose a candidate".into(), false),
-            },
-            (_, None) => ("Accept suggestion".to_string(), sugg.is_some()),
-            (_, Some(p)) if Some(p) == sugg => ("Accept suggestion".to_string(), true),
-            (ReviewKind::Identity, Some(p)) => {
-                (format!("Accept {}", decision_word(p, &labels)), true)
-            }
-            (_, Some(p)) => (format!("Accept {}", decision_word(p, &labels)), true),
+            (ReviewKind::Identity, None) => ("Choose a candidate".into(), false),
+            (_, None) => ("Choose what is marked".to_string(), false),
+            (_, Some(d)) => (format!("Accept {}", decision_word(d, &labels)), true),
         };
         rv.set_accept_label(ss(label));
         rv.set_accept_enabled(enabled);
@@ -5488,9 +6175,18 @@ impl Shell {
                 }
             }
         }
+        // the title counts the whole group, which Apply to group confirms; the caption says how
+        // many of its crops the sheet shows
+        let (n, shown) = (c.group.members.len(), tiles.len());
+        rv.set_contact_total(n as i32);
         rv.set_contact_caption(ss(format!(
-            "{} open items share this group (code, question, suggestion, fill bucket)",
-            c.group.members.len()
+            "{n} open items look alike: same problem, question and suggestion, and a similar \
+             fill{}",
+            if n > shown {
+                format!(". The first {shown} are shown")
+            } else {
+                String::new()
+            }
         )));
         rv.set_contact(sync(rv.get_contact(), tiles));
         drop(st);
@@ -5500,6 +6196,16 @@ impl Shell {
     }
 
     // -------------------------------------------------------------------------- refresh: results
+
+    /// Selects the item row of question `q` ("" none), with its place in the rows.
+    fn select_item_row(rs: &s::ResultsVM, q: SharedString) {
+        let at = rs
+            .get_items()
+            .iter()
+            .position(|r| !q.is_empty() && r.q == q);
+        rs.set_selected_index(at.map_or(-1, |i| i as i32));
+        rs.set_selected_q(q);
+    }
 
     fn refresh_results(&self) {
         let ui = self.ui();
@@ -5511,6 +6217,7 @@ impl Shell {
             // a previous exam's release block is never shown on this one
             rs.set_release_blocked(false);
             rs.set_release_reason(SharedString::new());
+            rs.set_released(false);
             // why there is nothing to show, and where to go (a held key, §10.1)
             let closed = exam.as_ref().and_then(|e| self.backend.borrow().closed(e));
             let hold = exam.as_ref().and_then(|e| self.backend.borrow().hold(e));
@@ -5538,17 +6245,35 @@ impl Shell {
         let st = &r.stats;
         rs.set_key_label(ss(&r.key_label));
         rs.set_students(ss(thousands(st.students)));
+        let present = st.roster.saturating_sub(st.absent);
         rs.set_students_caption(ss(if st.roster == 0 {
             "no roster: absences are unknown".to_string()
-        } else {
+        } else if present == st.students {
             format!("of {} on roster · {} absent", st.roster, st.absent)
+        } else {
+            // a sheet whose student is not on the roster counts in the tile, not here
+            format!(
+                "{present} of {} on roster · {} absent",
+                st.roster, st.absent
+            )
         }));
-        rs.set_mean(ss(format!("{:.1}", st.mean_pct)));
-        rs.set_mean_caption(ss(format!(
-            "median {:.0} % · SD {:.1}",
-            st.median_pct, st.sd_pct
-        )));
-        rs.set_pass_rate(ss(format!("{:.1}", st.pass_rate * 100.0)));
+        // no student scored: no mean and no pass rate, never 0.0 % as if each scored nothing
+        let scored = st.students > 0;
+        rs.set_mean(ss(if scored {
+            format!("{:.1}", st.mean_pct)
+        } else {
+            "–".to_string()
+        }));
+        rs.set_mean_caption(ss(if scored {
+            format!("median {:.0} % · SD {:.1}", st.median_pct, st.sd_pct)
+        } else {
+            "no student has a score yet".to_string()
+        }));
+        rs.set_pass_rate(ss(if scored {
+            format!("{:.1}", st.pass_rate * 100.0)
+        } else {
+            "–".to_string()
+        }));
         // the lowest passing band of the scale in force (Saudi scale: D, 60 %)
         let lowest_pass = r
             .grades
@@ -5587,7 +6312,7 @@ impl Shell {
                 .iter()
                 .map(|g| s::GradeBar {
                     letter: ss(&g.letter),
-                    letter_ar: ss(&g.letter_ar),
+                    letter_ar: ss(crate::bidi::isolate(&g.letter_ar)),
                     band: ss(match g.hi {
                         None => format!("≥ {:.0}", g.lo),
                         Some(h) if g.fail => format!("< {h:.0}"),
@@ -5627,11 +6352,46 @@ impl Shell {
         ));
         rs.set_pass_mark(r.histogram.pass_mark as f32);
         rs.set_mean_pct(r.histogram.mean as f32);
+        rs.set_has_mean(scored);
         rs.set_sem_pct(r.histogram.sem as f32);
+        // no student scored: no mean to give or mark (▲), as the MEAN tile says
+        let mean = if scored {
+            format!("mean {:.1} % (▲)", r.histogram.mean)
+        } else {
+            "no student has a score yet".to_string()
+        };
         rs.set_histogram_caption(ss(format!(
-            "N = {} · {:.0} % bins · mean {:.1} % (▲) · pass mark {:.0} % with ±1.96 SEM",
-            st.students, r.histogram.bin_width, r.histogram.mean, r.histogram.pass_mark
+            "N = {} · {:.0} % bins · {mean} · pass mark {:.0} % with ±1.96 SEM",
+            st.students, r.histogram.bin_width, r.histogram.pass_mark
         )));
+        // the bars' counts in words, one clause a band: "0 to 5 %: 0 students · 5 to 10 %: 2"
+        let w = r.histogram.bin_width;
+        let edge = |x: f64| {
+            if (x - x.round()).abs() < 1e-6 {
+                format!("{x:.0}")
+            } else {
+                format!("{x:.1}")
+            }
+        };
+        rs.set_histogram_description(ss(r
+            .histogram
+            .counts
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| {
+                let count = match (i, n) {
+                    (0, 1) => "1 student".to_string(),
+                    (0, _) => format!("{} students", thousands(n)),
+                    _ => thousands(n),
+                };
+                format!(
+                    "{} to {} %: {count}",
+                    edge(i as f64 * w),
+                    edge((i + 1) as f64 * w)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")));
         // Flagged items first: mis-key and flawed-item flags (ranks 1–4) with high confidence,
         // then those of low confidence "(proposed)", then the informational ones; within each
         // by rank, then stability (§12.2 "sort by rank, then stability"; the backend lists each
@@ -5672,41 +6432,70 @@ impl Shell {
                         })
                         .unwrap_or_default();
                     let pct = |s: &Option<f64>| s.map(|x| format!("{:.0} %", x * 100.0));
-                    // (cell text, tone, kind, words for the row's label)
-                    let (stab, stab_tone, stab_kind, stab_words) = match flag.map(|f| &f.stability)
-                    {
-                        Some(b::FlagStability::High { share, note }) => (
-                            pct(share).unwrap_or_else(|| "high".into()),
-                            s::Tone::Success,
-                            1,
-                            format!("high confidence: {note}"),
-                        ),
-                        Some(b::FlagStability::Low { share, note }) => (
-                            match pct(share) {
-                                Some(p) => format!("{p} · proposed"),
-                                None => "proposed".into(),
-                            },
-                            s::Tone::Accent,
-                            2,
-                            format!("low confidence, proposed: {note}"),
-                        ),
-                        Some(b::FlagStability::Computing) => (
-                            "computing…".into(),
-                            s::Tone::Neutral,
-                            3,
-                            "stability computing".into(),
-                        ),
-                        _ => (String::new(), s::Tone::Neutral, 0, String::new()),
-                    };
+                    // (cell text, tone, kind, words for the row's label, the line under the
+                    // table)
+                    let (stab, stab_tone, stab_kind, stab_words, stab_note) =
+                        match flag.map(|f| &f.stability) {
+                            Some(b::FlagStability::High { share, note }) => (
+                                pct(share).unwrap_or_else(|| "high".into()),
+                                s::Tone::Success,
+                                1,
+                                format!("high confidence: {note}"),
+                                format!("High confidence: {note}"),
+                            ),
+                            Some(b::FlagStability::Low { share, note }) => (
+                                match pct(share) {
+                                    Some(p) => format!("{p} · proposed"),
+                                    None => "proposed".into(),
+                                },
+                                s::Tone::Accent,
+                                2,
+                                format!("low confidence, proposed: {note}"),
+                                format!("Low confidence, proposed: {note}"),
+                            ),
+                            Some(b::FlagStability::Computing) => (
+                                "computing…".into(),
+                                s::Tone::Neutral,
+                                3,
+                                "stability computing".into(),
+                                "Stability: computing…".into(),
+                            ),
+                            _ => (
+                                String::new(),
+                                s::Tone::Neutral,
+                                0,
+                                String::new(),
+                                String::new(),
+                            ),
+                        };
                     let q = if it.label.is_empty() {
                         format!("Q{:02}", it.question)
                     } else {
                         it.label.clone()
                     };
-                    // what was not computed reads "–", never 0
+                    // what was not computed reads "–", never 0, and in the row's label, which
+                    // a screen reader reads out, "not computed"
                     let p = it.p.map_or("–".to_string(), |p| format!("{p:.2}"));
                     let r = it.r_ir.map_or("–".to_string(), |r| signed(r, 2));
-                    let band = it.band.map_or("not computed", |b| b.word());
+                    let band = it.band.map_or("–", |b| b.word());
+                    let figures = format!(
+                        "p {}, r {}, {}",
+                        if it.p.is_some() {
+                            p.as_str()
+                        } else {
+                            "not computed"
+                        },
+                        if it.r_ir.is_some() {
+                            r.as_str()
+                        } else {
+                            "not computed"
+                        },
+                        if it.band.is_some() {
+                            band
+                        } else {
+                            "discrimination not computed"
+                        },
+                    );
                     s::ItemRow {
                         q: ss(&q),
                         p: ss(&p),
@@ -5737,7 +6526,7 @@ impl Shell {
                         stability_kind: stab_kind,
                         selected: false,
                         label: ss(format!(
-                            "{q}, p {p}, r {r}, {band}{}{}",
+                            "{q}, {figures}{}{}",
                             if flag_text.is_empty() {
                                 String::new()
                             } else {
@@ -5749,11 +6538,19 @@ impl Shell {
                                 format!(", {stab_words}")
                             }
                         )),
+                        flag_full: ss(if flag_text.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{q} · {flag_text}")
+                        }),
+                        stability_note: ss(&stab_note),
                     }
                 })
                 .collect(),
             |o, n| adopt(&o.shares, &mut n.shares),
         ));
+        // the selected question keeps its row wherever the rows moved
+        Self::select_item_row(&rs, rs.get_selected_q());
         rs.set_option_labels(sync(
             rs.get_option_labels(),
             r.option_labels.iter().map(ss).collect(),
@@ -5771,6 +6568,10 @@ impl Shell {
         ));
         rs.set_release_blocked(r.release_blocked.is_some());
         rs.set_release_reason(ss(r.release_blocked.unwrap_or_default()));
+        rs.set_released(
+            exam.as_ref()
+                .is_some_and(|e| self.backend.borrow().released(e)),
+        );
         rs.set_can_export(true);
         let older = exam
             .as_ref()
@@ -5819,8 +6620,9 @@ impl Shell {
                     .collect();
                 rm.set_new_using(true);
                 rm.set_new_using_text(ss(format!(
-                    "From the Remark import ({files}): the key with exact points of versions {}{} \
-                     · {} key-sheet row(s) excluded",
+                    "From the Remark import ({files}): the key with exact points of version{} \
+                     {}{} · {} excluded",
+                    if v.versions.len() == 1 { "" } else { "s" },
                     v.versions
                         .iter()
                         .map(|x| x.form.as_str())
@@ -5830,11 +6632,11 @@ impl Shell {
                         String::new()
                     } else {
                         format!(
-                            " · {} learning objective(s) as CLO mappings, imported, needs review",
-                            objectives.len()
+                            " · {} as CLO mappings, imported, needs review",
+                            plural(objectives.len(), "learning objective")
                         )
                     },
-                    v.key_sheets.len()
+                    plural(v.key_sheets.len(), "key-sheet row")
                 )));
             }
             _ => {
@@ -5914,8 +6716,8 @@ impl Shell {
         let vi = version.min(v.versions.len().saturating_sub(1));
         rm.set_version(vi as i32);
         rm.set_title(ss(format!(
-            "Remark import · {} workbook(s) · version{} {} · {} questions",
-            v.workbooks.len(),
+            "Remark import · {} · version{} {} · {} questions",
+            plural(v.workbooks.len(), "workbook"),
             if v.versions.len() == 1 { "" } else { "s" },
             v.versions
                 .iter()
@@ -5951,8 +6753,15 @@ impl Shell {
             let mut facts = vec![
                 kv("Points", x.points_source.clone(), s::Tone::Neutral),
                 kv(
-                    "Total · values",
-                    format!("{} points · {}", x.total, x.distinct),
+                    "Total",
+                    format!(
+                        "{} points · {}",
+                        x.total,
+                        match x.distinct.rsplit_once(", ") {
+                            Some((rest, last)) => format!("questions worth {rest} or {last}"),
+                            None => format!("each question worth {}", x.distinct),
+                        }
+                    ),
                     s::Tone::Neutral,
                 ),
                 kv(
@@ -5979,8 +6788,9 @@ impl Shell {
                 kv(
                     "Rows",
                     format!(
-                        "{} students · {} key-sheet row(s) excluded",
-                        x.students, x.key_sheet_rows
+                        "{} · {} excluded",
+                        plural(x.students, "student"),
+                        plural(x.key_sheet_rows, "key-sheet row")
                     ),
                     s::Tone::Neutral,
                 ),
@@ -6076,8 +6886,10 @@ impl Shell {
                 .map(|w| s::KV {
                     label: ss(&w.file),
                     value: ss(format!(
-                        "{} · {} students · {} key sheet(s)",
-                        w.form, w.students, w.key_sheets
+                        "{} · {} · {}",
+                        w.form,
+                        plural(w.students, "student"),
+                        plural(w.key_sheets, "key sheet")
                     )),
                     tone: s::Tone::Neutral,
                 })
@@ -6290,8 +7102,8 @@ impl Shell {
         if !v.points_differences.is_empty() {
             totals.push(line(
                 format!(
-                    "Points differ on {} question(s)",
-                    v.points_differences.len()
+                    "Points differ on {}",
+                    plural(v.points_differences.len(), "question")
                 ),
                 v.points_differences
                     .iter()
@@ -6333,7 +7145,7 @@ impl Shell {
                 .iter()
                 .map(|k| {
                     line(
-                        format!("{}: {} key-sheet row(s)", k.workbook, k.rows),
+                        format!("{}: {}", k.workbook, plural(k.rows, "key-sheet row")),
                         format!(
                             "Remark reported {} · without them {}",
                             k.reported, k.without
@@ -6350,8 +7162,12 @@ impl Shell {
                 if w.in_scope {
                     line(
                         format!(
-                            "{} · {} · {}/{} paired · {} key sheet(s)",
-                            w.file, w.form, w.paired, w.rows, w.key_sheets
+                            "{} · {} · {}/{} paired · {}",
+                            w.file,
+                            w.form,
+                            w.paired,
+                            w.rows,
+                            plural(w.key_sheets, "key sheet")
                         ),
                         String::new(),
                         s::Tone::Success,
@@ -6453,7 +7269,23 @@ impl Shell {
             b::ClassMethod::ThresholdProportion => 1,
             b::ClassMethod::PerQuestion | b::ClassMethod::Levels | b::ClassMethod::Eamu => -1,
         };
-        let ci = |(lo, hi): (f64, f64)| format!("{:.0}–{:.0} %", lo * 100.0, hi * 100.0);
+        // a figure not computed (a CLO with no evidence has none) reads "–", never 0 %
+        let pct0 = |v: Option<f64>| v.map_or_else(|| "–".into(), |v| format!("{:.0} %", v * 100.0));
+        let ci = |c: Option<(f64, f64)>| {
+            c.map_or_else(
+                || "–".into(),
+                |(lo, hi)| format!("{:.0}–{:.0} %", lo * 100.0, hi * 100.0),
+            )
+        };
+        let value = |sym: &str, v: Option<f64>| {
+            v.map_or_else(|| format!("{sym} –"), |v| format!("{sym} {}", pct(v)))
+        };
+        // no whisker without a CI
+        let lo = |c: Option<(f64, f64)>| c.map_or(-1.0, |c| c.0 as f32);
+        let hi = |c: Option<(f64, f64)>| c.map_or(-1.0, |c| c.1 as f32);
+        // a CLO not assessed has no verdict to hold
+        let provisional =
+            |c: &b::CloAttainment| c.provisional && c.verdict != b::Verdict::NotAssessed;
         let rows: Vec<s::CloRow> = o
             .clos
             .iter()
@@ -6462,6 +7294,7 @@ impl Shell {
                     b::Verdict::Attained => ("Attained", s::Tone::Success),
                     b::Verdict::NotAttained => ("Not attained", s::Tone::Error),
                     b::Verdict::InsufficientEvidence => ("Insufficient evidence", s::Tone::Warning),
+                    b::Verdict::NotAssessed => ("Not assessed", s::Tone::Neutral),
                 };
                 s::CloRow {
                     code: ss(&c.code),
@@ -6469,14 +7302,14 @@ impl Shell {
                     title: ss(&c.title),
                     title_ar: ss(&c.title_ar),
                     target: c.target as f32,
-                    average: c.average as f32,
-                    average_text: ss(format!("μ {:.0}%", c.average * 100.0)),
-                    average_lo: c.average_ci.0 as f32,
-                    average_hi: c.average_ci.1 as f32,
-                    proportion: c.proportion as f32,
-                    proportion_text: ss(format!("π {:.0}%", c.proportion * 100.0)),
-                    proportion_lo: c.proportion_ci.0 as f32,
-                    proportion_hi: c.proportion_ci.1 as f32,
+                    average: c.average.unwrap_or_default() as f32,
+                    average_text: ss(value("μ", c.average)),
+                    average_lo: lo(c.average_ci),
+                    average_hi: hi(c.average_ci),
+                    proportion: c.proportion.unwrap_or_default() as f32,
+                    proportion_text: ss(value("π", c.proportion)),
+                    proportion_lo: lo(c.proportion_ci),
+                    proportion_hi: hi(c.proportion_ci),
                     average_ci_text: ss(format!("μ CI {}", ci(c.average_ci))),
                     proportion_ci_text: ss(format!("π CI {}", ci(c.proportion_ci))),
                     deciding,
@@ -6484,16 +7317,21 @@ impl Shell {
                     verdict: ss(verdict),
                     verdict_tone: vt,
                     badge: c.ci_contains_target,
-                    note: ss(&c.mapping_note),
+                    note: ss(if provisional(c) {
+                        format!("{} · provisional", c.mapping_note)
+                    } else {
+                        c.mapping_note.clone()
+                    }),
                     label: ss(format!(
-                        "{} {}, domain {}, average {:.0} % (95 % CI {}), share at or above threshold {:.0} % (95 % CI {}), verdict on {method}: {verdict}{}, n {}",
+                        "{} {}, domain {}, average {} (95 % CI {}), share at or above threshold {} (95 % CI {}), verdict on {method}: {verdict}{}{}, n {}",
                         c.code,
                         c.title,
                         c.domain.letter(),
-                        c.average * 100.0,
+                        pct0(c.average),
                         ci(c.average_ci),
-                        c.proportion * 100.0,
+                        pct0(c.proportion),
                         ci(c.proportion_ci),
+                        if provisional(c) { ", provisional" } else { "" },
                         if c.ci_contains_target { ", within the 95 % CI of the target" } else { "" },
                         c.n
                     )),
@@ -6512,8 +7350,13 @@ impl Shell {
             .filter(|c| c.verdict == b::Verdict::NotAttained)
             .map(|c| c.code.as_str())
             .collect();
+        let unassessed = o
+            .clos
+            .iter()
+            .filter(|c| c.verdict == b::Verdict::NotAssessed)
+            .count();
         ov.set_attained_summary(ss(format!(
-            "{attained} of {} CLOs attained · {near} within the 95 % CI of the target{}",
+            "{attained} of {} CLOs attained · {near} within the 95 % CI of the target{}{}{}",
             o.clos.len(),
             if missing.is_empty() {
                 String::new()
@@ -6523,14 +7366,28 @@ impl Shell {
                     missing.join(", "),
                     if missing.len() == 1 { "s" } else { "" }
                 )
+            },
+            if unassessed > 0 {
+                format!(" · {unassessed} not assessed")
+            } else {
+                String::new()
+            },
+            if o.clos.iter().any(provisional) {
+                " · provisional while answers wait in Review"
+            } else {
+                ""
             }
         )));
         ov.set_clos(sync(ov.get_clos(), rows));
         // §11.4: the TP-154 Actual level prints μ and π; the footnote names the deciding method,
-        // τ and T (and the policy version the result is bound to)
+        // τ and T (and the policy version the result is bound to). The core marks the figures
+        // of an Actual level with " *", as its exported sheet does: the footnote they point to
+        // starts with "* ".
+        let marked = o.tp154_b1.iter().any(|r| r.actual.contains(" *"));
         ov.set_footnote(ss(format!(
-            "Actual level: π is the share of students with P ≥ τ = {}; μ is the class average. \
+            "{}Actual level: π is the share of students with P ≥ τ = {}; μ is the class average. \
              The verdict uses {method} against T = {} ({} basis) · {}.",
+            if marked { "* " } else { "" },
             pct(p.tau),
             pct(p.target),
             p.verdict_basis,
@@ -6554,21 +7411,8 @@ impl Shell {
                 });
                 last = Some(r.domain);
             }
-            // characters per line of each wrapping column at its width (text-xs)
-            let lines = [
-                (&r.clo, 48),
-                (&r.methods, 24),
-                (&r.actual, 23),
-                (&r.comment, 36),
-            ]
-            .iter()
-            .map(|(t, per)| t.chars().count().div_ceil(*per))
-            .max()
-            .unwrap_or(1)
-            .clamp(1, 4);
             b1.push(s::B1Row {
                 header: false,
-                lines: lines as i32,
                 number: ss(&r.number),
                 clo: ss(&r.clo),
                 plo: ss(&r.plo),
@@ -6609,6 +7453,24 @@ impl Shell {
             self.propose_card();
         } else {
             self.refresh_card();
+        }
+    }
+
+    /// Shows Results' grades as a table or as the chart, and opens its Release bar or its
+    /// Compare bar where their buttons would, else closes them (screenshots: Results shows the
+    /// exam already). The Compare bar opens as it first does, its field empty.
+    pub fn set_results_view(&self, table: bool, release: bool, compare: bool) {
+        let ui = self.ui();
+        let rs = ui.global::<s::ResultsVM>();
+        let rm = ui.global::<s::RemarkVM>();
+        let shown = rs.get_available();
+        rs.set_grade_table(table);
+        rs.set_release_open(release && shown && !rs.get_release_blocked() && !rs.get_released());
+        let compare = compare && shown && rm.get_can_compare();
+        rm.set_cmp_bar(compare);
+        if compare {
+            rm.set_cmp_path(SharedString::new());
+            rm.set_cmp_error(SharedString::new());
         }
     }
 
@@ -6737,16 +7599,27 @@ mod tests {
         // the fallback named "Appendix A of the specification", a document reviewers do not have
         for def in omr_model::catalogue::CATALOGUE {
             for remedy in [None, Some("rescan the sheet and add it")] {
-                let help = help_for(def.code, def.title, remedy);
-                assert!(help.starts_with(def.code), "{help}");
-                for w in ["Appendix", "specification", "§"] {
-                    assert!(!help.contains(w), "{}: {help}", def.code);
+                for (original, demo) in [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let help = help_for(def.code, def.title, remedy, original, demo);
+                    assert!(help.starts_with(def.code), "{help}");
+                    for w in ["Appendix", "specification", "§"] {
+                        assert!(!help.contains(w), "{}: {help}", def.code);
+                    }
+                    // F2 has nothing to switch to without an original
+                    assert!(original || !help.contains("F2"), "{help}");
                 }
             }
         }
-        let fallback = help_for("REG-004", "Print scale off", Some("rescan it flat"));
-        assert_eq!(fallback, "REG-004 Print scale off. Rescan it flat.");
-        assert!(help_for("SCO-003", "", None).contains("Replace key"));
+        let fallback = help_for(
+            "CAP-009",
+            "Torn corner",
+            Some("rescan it flat"),
+            false,
+            false,
+        );
+        assert_eq!(fallback, "CAP-009 Torn corner. Rescan it flat.");
+        assert!(help_for("SCO-003", "", None, false, false).contains("Replace key"));
     }
 
     /// IDN-003 is raised only when the sheet's own version (bubbled, or printed and verified)
@@ -6754,11 +7627,90 @@ mod tests {
     /// SCO-005, whose help says so.
     #[test]
     fn the_version_codes_help_says_when_each_is_raised() {
-        let h = help_for("IDN-003", "Declared-form conflict", None);
+        let h = help_for("IDN-003", "Version conflict", None, false, false);
         assert!(h.contains("another version's key"), "{h}");
         assert!(!h.contains("blank") && !h.contains("doubly"), "{h}");
-        let h = help_for("SCO-005", "", None);
+        let h = help_for("SCO-005", "", None, false, false);
         assert!(h.contains("blank or unclear"), "{h}");
+    }
+
+    /// A real exam reads the student number alone (no write-in boxes or seat map) and does not
+    /// record a duplicate (D): an unresolved identity's help names what it has. The demo keeps
+    /// every channel and D.
+    #[test]
+    fn an_unresolved_identity_names_what_the_session_has() {
+        let real = help_for("IDN-004", "Identity unresolved", None, false, false);
+        assert!(
+            real.contains("student number read from the sheet"),
+            "{real}"
+        );
+        for w in ["write-in", "seat map", "D = duplicate"] {
+            assert!(!real.contains(w), "{real}");
+        }
+        let demo = help_for("IDN-004", "Identity unresolved", None, false, true);
+        assert!(
+            demo.contains("seat map") && demo.contains("D = duplicate"),
+            "{demo}"
+        );
+    }
+
+    /// A page the core did not read: a file that cannot be read, a compact PDF, a sheet whose
+    /// printed bubbles or corner marks are not found, one printed or scanned at the wrong size,
+    /// one whose page code cannot be read or names another exam, a second copy that differs. Its
+    /// help says what was found and what to do in this window, never in the core's own words.
+    #[test]
+    fn a_page_that_was_not_read_has_help_in_the_windows_words() {
+        for code in [
+            "CAP-001", "CAP-004", "REG-001", "REG-004", "IDN-001", "IDN-002", "COL-004",
+        ] {
+            let def = omr_model::catalogue::CATALOGUE
+                .iter()
+                .find(|d| d.code == code)
+                .expect("a catalogue code");
+            for demo in [false, true] {
+                let help = help_for(code, def.title, omr_app::review::remedy(code), false, demo);
+                let lower = help.to_lowercase();
+                for w in ["regrade", "template", "fiducial", "quarantine", "jbig2"] {
+                    assert!(!lower.contains(w), "{code} says {w:?}: {help}");
+                }
+            }
+        }
+    }
+
+    /// A page scanned at too low a resolution is rescanned at the resolutions the core names:
+    /// a greyscale scan and a black-and-white one each have their own.
+    #[test]
+    fn a_page_scanned_too_coarse_is_rescanned_at_both_resolutions() {
+        let both = "200 to 300 dpi in greyscale, or 600 dpi in black and white";
+        let core = omr_app::review::remedy("CAP-002").expect("a remedy");
+        assert!(core.contains(both), "{core}");
+        for demo in [false, true] {
+            let help = help_for("CAP-002", "Effective DPI too low", Some(core), false, demo);
+            assert!(help.contains(both), "{help}");
+        }
+    }
+
+    /// A file that cannot be read because Mizan is not allowed to open it ("Mizan is not allowed
+    /// to use it", the core says beside the help) or because another program has it open is
+    /// helped for those causes too, with what to do about the second.
+    #[test]
+    fn a_file_mizan_may_not_open_or_another_program_has_open_has_help() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            omr_app::export::io_words(&denied),
+            "Mizan is not allowed to use it"
+        );
+        let core = omr_app::review::remedy("CAP-001");
+        for demo in [false, true] {
+            let help = help_for("CAP-001", "File that cannot be read", core, false, demo);
+            for cause in [
+                "another program has it open",
+                "Mizan is not allowed to open it",
+                "Close the program that has it open",
+            ] {
+                assert!(help.contains(cause), "{cause:?}: {help}");
+            }
+        }
     }
 
     #[test]
@@ -6799,6 +7751,24 @@ mod tests {
         assert_eq!(home_path(&elsewhere), elsewhere.display().to_string());
     }
 
+    /// Settings names the folder of Mizan's own data whole, as one left-to-right run when it
+    /// holds Arabic, so its folders stay in their order; a path in Latin letters as it is; an
+    /// account with no such folder is told so.
+    #[test]
+    fn the_folder_of_mizans_own_data_keeps_its_folders_in_order() {
+        let root = std::path::MAIN_SEPARATOR_STR;
+        let arabic: PathBuf = [root, "بيانات", "ميزان"].iter().collect();
+        let said = data_folder_text(Some(&arabic));
+        assert!(
+            said.contains('\u{2066}') && said.contains('\u{2069}'),
+            "{said:?}"
+        );
+        assert_eq!(crate::bidi::plain(&said), home_path(&arabic));
+        let latin: PathBuf = [root, "srv", "mizan"].iter().collect();
+        assert_eq!(data_folder_text(Some(&latin)), home_path(&latin));
+        assert_eq!(data_folder_text(None), "No folder for this account");
+    }
+
     #[test]
     fn one_path_keeps_the_whole_name() {
         // Explorer's "Copy as path" quotes it; a ; is part of a file name
@@ -6823,5 +7793,86 @@ mod tests {
         assert_eq!(fmt_weight(Some(1.0)), "1");
         assert_eq!(fmt_weight(Some(0.5)), "0.5");
         assert_eq!(fmt_weight(None), "");
+    }
+
+    /// An identity suggestion's line is cut at its end: the posterior comes before the name,
+    /// which a long name would otherwise take off the line, and the name stays a run of its own.
+    #[test]
+    fn an_identity_suggestion_gives_the_posterior_before_the_name() {
+        let candidate = |name: &str, name_ar: &str| b::IdentityCandidate {
+            name: name.into(),
+            name_ar: name_ar.into(),
+            student_id: String::new(),
+            national_id_masked: String::new(),
+            section: String::new(),
+            campus: String::new(),
+            track: String::new(),
+            seat: String::new(),
+            posterior: 0.91,
+            channels: Vec::new(),
+        };
+        let long = "Test Student Example Northern Second Name Longer Than A Line";
+        assert_eq!(
+            identity_detail(1, &candidate(long, "طالب تجريبي")),
+            format!("Candidate 1 · 0.91 · \u{2068}{long}\u{2069}")
+        );
+        assert_eq!(
+            identity_detail(2, &candidate("", "طالب تجريبي")),
+            "Candidate 2 · 0.91 · \u{2068}طالب تجريبي\u{2069}"
+        );
+        assert_eq!(identity_detail(3, &candidate("", "")), "Candidate 3 · 0.91");
+    }
+
+    /// A candidate row says, after its label, what its lines show, in their order: the student
+    /// number, the national ID when there is one, the section, campus, track and seat, and
+    /// whether each channel agrees.
+    #[test]
+    fn a_candidate_row_says_what_its_lines_show() {
+        let channel = |channel: &str, agrees: bool| b::ChannelEvidence {
+            channel: channel.into(),
+            agrees,
+            detail: String::new(),
+        };
+        let mut cd = b::IdentityCandidate {
+            name: "Test Student".into(),
+            name_ar: String::new(),
+            student_id: "9261000001".into(),
+            national_id_masked: "••••••0001".into(),
+            section: "101".into(),
+            campus: "Test campus".into(),
+            track: "Test track".into(),
+            seat: "A-01".into(),
+            posterior: 0.91,
+            channels: vec![channel("ID grid", false), channel("Name", true)],
+        };
+        assert_eq!(
+            candidate_description(&cd),
+            "Student number 9261000001, national ID ••••••0001. Sec 101 · Test campus · \
+             Test track · seat A-01. ID grid disagrees, Name agrees"
+        );
+        // as a real exam gives it: no national ID, the section alone, the grid's vote alone
+        cd.national_id_masked.clear();
+        (cd.campus, cd.track, cd.seat) = (String::new(), String::new(), String::new());
+        cd.channels = vec![channel("ID grid", true)];
+        assert_eq!(
+            candidate_description(&cd),
+            "Student number 9261000001. Sec 101. ID grid agrees"
+        );
+        // the number alone
+        cd.section.clear();
+        cd.channels.clear();
+        assert_eq!(candidate_description(&cd), "Student number 9261000001");
+    }
+
+    /// The sheet's student number is its ID, in capitals: a reason chip said "Id correction",
+    /// and a queue row and a suggestion's tag "id blank". A word that only holds the letters
+    /// keeps its own.
+    #[test]
+    fn a_student_number_is_its_id_in_capitals() {
+        assert_eq!(id_caps("id blank"), "ID blank");
+        assert_eq!(id_caps("not on roster"), "not on roster");
+        assert_eq!(id_caps("identity said"), "identity said");
+        assert_eq!(reason_words("ID_CORRECTION"), "ID correction");
+        assert_eq!(reason_words("AMBIGUOUS_MARK"), "Ambiguous mark");
     }
 }

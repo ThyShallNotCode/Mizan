@@ -1,6 +1,7 @@
 //! Report metadata: classification label, language and the provenance footer (spec §16.3,
 //! §17.1, §11.7).
 
+use crate::text::utc_time;
 use serde::{Deserialize, Serialize};
 
 /// The DMO-configured data classification (NDMO levels). Every export carries the highest
@@ -111,13 +112,17 @@ pub struct ReportMeta {
     pub policy_version: Option<u32>,
     /// Roster snapshot hash.
     pub roster_snapshot: Option<String>,
+    /// The program that wrote it, as its build names itself: "Mizan", the version, then
+    /// whether it is a test build and its commit, e.g. `Mizan 0.1.0-preview.5 (test build,
+    /// 8fca75d)`.
+    pub program: Option<String>,
     /// Engine manifest hash.
     pub engine_manifest: Option<String>,
     /// Report template hash.
     pub template_hash: Option<String>,
     /// Audit-chain head (§14.4).
     pub chain_head: Option<String>,
-    /// AI label: "no AI" or the AI-generated sections (§18.5).
+    /// AI label: "none" or the AI-generated sections (§18.5).
     pub ai_label: String,
     /// "Draft mappings" watermark (SCO-032 open).
     pub draft: bool,
@@ -126,7 +131,7 @@ pub struct ReportMeta {
 }
 
 impl ReportMeta {
-    /// Minimal metadata: Restricted, English, "no AI".
+    /// Minimal metadata: Restricted, English, no AI used.
     pub fn new(title: &str, snapshot_utc: &str) -> Self {
         Self {
             title: title.into(),
@@ -144,10 +149,11 @@ impl ReportMeta {
             key_version: None,
             policy_version: None,
             roster_snapshot: None,
+            program: None,
             engine_manifest: None,
             template_hash: None,
             chain_head: None,
-            ai_label: "no AI".into(),
+            ai_label: "none".into(),
             draft: false,
             superseded_by: None,
         }
@@ -164,27 +170,31 @@ impl ReportMeta {
             v.push(("Key version", k.to_string()));
         }
         if let Some(k) = self.policy_version {
-            v.push(("Policy version", k.to_string()));
+            v.push(("Scoring rules version", k.to_string()));
         }
         if let Some(x) = &self.roster_snapshot {
-            v.push(("Roster snapshot", short(x)));
+            v.push(("Roster version", short(x)));
+        }
+        if let Some(x) = &self.program {
+            v.push(("Program", x.clone()));
         }
         if let Some(x) = &self.engine_manifest {
-            v.push(("Engine manifest", short(x)));
+            v.push(("Program settings (fingerprint)", short(x)));
         }
         if let Some(x) = &self.template_hash {
-            v.push(("Template", short(x)));
+            v.push(("Answer-sheet layout (fingerprint)", short(x)));
         }
         if let Some(x) = &self.chain_head {
-            v.push(("Chain head", short(x)));
+            v.push(("Audit trail (fingerprint)", short(x)));
         }
-        v.push(("Snapshot (UTC)", self.snapshot_utc.clone()));
-        v.push(("AI", self.ai_label.clone()));
+        v.push(("Data as of", utc_time(&self.snapshot_utc)));
+        v.push(("AI used", self.ai_label.clone()));
         v
     }
 
     /// A compact provenance line for space-limited places (XLSX page footers, 255 characters):
-    /// `Run 9f2c… · Key 1 · Policy 1 · Roster 5ad1… · Engine e1e2… · Chain c4a1… · <UTC> · no AI`.
+    /// `Run 9f2c… · Key 1 · Rules 1 · Roster 5ad1… · Mizan 0.1.0 (…) · Settings e1e2… · Audit
+    /// c4a1… · <UTC> · no AI used`.
     pub fn compact_footer(&self) -> String {
         let short = |h: &str, n: usize| h.chars().take(n).collect::<String>();
         let mut v = Vec::new();
@@ -195,22 +205,29 @@ impl ReportMeta {
             v.push(format!("Key {k}"));
         }
         if let Some(k) = self.policy_version {
-            v.push(format!("Policy {k}"));
+            v.push(format!("Rules {k}"));
         }
         if let Some(x) = &self.roster_snapshot {
             v.push(format!("Roster {}", short(x, 8)));
         }
+        if let Some(x) = &self.program {
+            v.push(x.clone());
+        }
         if let Some(x) = &self.engine_manifest {
-            v.push(format!("Engine {}", short(x, 8)));
+            v.push(format!("Settings {}", short(x, 8)));
         }
         if let Some(x) = &self.template_hash {
-            v.push(format!("Template {}", short(x, 8)));
+            v.push(format!("Layout {}", short(x, 8)));
         }
         if let Some(x) = &self.chain_head {
-            v.push(format!("Chain {}", short(x, 16)));
+            v.push(format!("Audit {}", short(x, 16)));
         }
-        v.push(format!("{} UTC", self.snapshot_utc));
-        v.push(self.ai_label.clone());
+        v.push(utc_time(&self.snapshot_utc));
+        v.push(if self.ai_label == "none" {
+            "no AI used".to_string()
+        } else {
+            format!("AI used: {}", self.ai_label)
+        });
         v.join(" · ")
     }
 
@@ -249,7 +266,7 @@ mod tests {
         assert_eq!(
             m.footer_line(),
             "Classification: Restricted / مقيد · Score run: 0123456789abcdef · Key version: 2 · \
-             Snapshot (UTC): 2026-10-15T09:00:00Z · AI: no AI"
+             Data as of: 2026-10-15 09:00 UTC · AI used: none"
         );
     }
 }

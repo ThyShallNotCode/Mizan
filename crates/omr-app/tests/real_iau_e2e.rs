@@ -7,6 +7,8 @@
 //! Two exams, as in the brief: CS 522 (Full_Batch_A/B, 29 questions) and ARTI 503 (three
 //! files, 28 questions), both with `--infer-key` (no keys were supplied).
 
+mod common;
+
 use omr_app::model::ResponseStatus;
 use omr_app::{ExamDefinition, ExamProject, GradeOptions, KeySource, TemplateChoice};
 use omr_model::{CancelMode, Response};
@@ -76,6 +78,7 @@ fn run_exam(
         CancelMode::EraseOnly,
     );
     def.key = KeySource::Inferred;
+    common::private_key_dir();
     let opts = GradeOptions {
         threads: 4,
         project_dir: Some(out.join("project.omrproj")),

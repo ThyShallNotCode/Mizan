@@ -4,8 +4,9 @@
 use crate::AppError;
 use crate::engine::Recognizer;
 use crate::exam::{ExamDefinition, parse_key_entry};
+use crate::export::io_at;
 use crate::ingest::{self, SourceFile};
-use crate::model::{FormSource, KeyCell, ResponseStatus, Session};
+use crate::model::{EffectiveKey, FormSource, KeyCell, KeyRowDecision, ResponseStatus, Session};
 use crate::outcomes::OutcomeReport;
 use crate::pipeline::{GradeOptions, Graded, Progress};
 use crate::review::{
@@ -20,13 +21,73 @@ use omr_analytics::{AnalysisData, AnalyticsConfig, AnalyticsReport};
 use omr_imaging::GrayImage;
 use omr_model::{Response, Severity};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Takes back the answers, students and review items that the store holds and the exam `s` does
+/// not (a key or a release stays in the log; the exam's own state counts). An older build
+/// recorded a decision before it saved the exam with it, so a save that stopped left the decision
+/// there: the next save would pass it by, and the exam be refused for good
+/// ([`crate::audit::against_store`], which has just checked the decisions recorded before the last
+/// save, `saved`). Compensated as an undo is, and kept at once.
+fn take_back(s: &Session, st: &mut StoreWriter, saved: Option<i64>) -> Result<(), AppError> {
+    let failed = crate::store::store_error;
+    let booklets: BTreeMap<&str, &crate::model::Booklet> =
+        (s.booklets.iter().map(|b| (b.booklet_id.as_str(), b))).collect();
+    let why = store_reason("CLERICAL_CORRECTION", "");
+    let n_answers = st.log_answers(s, &why)?;
+    let mut n_students = 0;
+    // The latest of each, in event order.
+    let mut students = BTreeMap::new();
+    for (booklet, _, student) in st.reader().identity_log().map_err(failed)? {
+        students.insert(booklet, student);
+    }
+    for (booklet, student) in &students {
+        if let Some(id) = booklets.get(booklet.as_str()).map(|b| &b.identity)
+            && *student != id.student
+        {
+            st.restore_identity(booklet, id.student.as_deref(), id.status, id.confirmed)?;
+            n_students += 1;
+        }
+    }
+    // What waits, for review or for the key's confirmation, is open in the store; what is decided
+    // is not.
+    let rows = |open: bool| {
+        let items = s.review.items.iter().filter(move |i| i.is_open() == open);
+        items.flat_map(|i| i.store_exceptions.iter().copied())
+    };
+    let waiting: BTreeSet<i64> = rows(true)
+        .chain(s.key_sheets.hold_rows.iter().copied())
+        .collect();
+    let decided: BTreeSet<i64> = rows(false).filter(|x| !waiting.contains(x)).collect();
+    let (mut reopened, mut resolved) = (Vec::new(), Vec::new());
+    for e in st.reader().exceptions(None).map_err(failed)? {
+        match e.state.as_str() {
+            "resolved" if waiting.contains(&e.exception_id) => reopened.push(e.exception_id),
+            "open" if decided.contains(&e.exception_id) => resolved.push(e.exception_id),
+            _ => {}
+        }
+    }
+    st.reopen(&reopened)?;
+    st.resolve(&resolved, &why, "undo_not_saved")?;
+    // The store takes a decision from a person only, so the entries above name whoever opened the
+    // exam: this one says that the program wrote them.
+    if st.unkept() {
+        let what = json!({
+            "snapshot_seq": saved,
+            "answers": n_answers,
+            "students": n_students,
+            "review_rows": reopened.len() + resolved.len(),
+        });
+        st.own_event(crate::store::REALIGNED_EVENT, what)?;
+    }
+    st.keep()
+}
+
 /// Re-infers the form of booklets whose form came from inference (SCO-005 `inferred`) under
 /// `key` (§10.3) and refreshes the proposal of their open form items.
-fn refresh_inferred_forms(session: &mut Session, key: &crate::model::EffectiveKey) {
+fn refresh_inferred_forms(session: &mut Session, key: &EffectiveKey) {
     let def = &session.definition;
     if def.forms.len() < 2 {
         return;
@@ -100,6 +161,12 @@ pub struct ExamProject {
 /// session header and one chunk, not the whole exam (CR-14).
 pub const BOOKLET_CHUNK: usize = 64;
 
+/// Why a key that tells the versions apart does not fit an exam graded with one key for all.
+const ONE_ITEM_SET: &str = "the new key gives the forms different answers or points, but the \
+                            exam was graded with one item set shared by every form; give a \
+                            change for every form in a key file (omr key replace), or grade the \
+                            exam again with this key (omr grade --key)";
+
 /// The chunk index (`booklets.json`): the SHA-384 of every chunk file, in order.
 pub const BOOKLET_INDEX_FILE: &str = "booklets.json";
 
@@ -116,11 +183,13 @@ struct Bound {
     chunks: Vec<String>,
 }
 
-/// Which booklets changed since the last save.
+/// What the last save left to the next one: the booklets changed since, and the files it kept but
+/// could not put in place ([`ExamProject::place`]).
 #[derive(Clone, Debug, Default)]
 struct Dirty {
     all: bool,
     booklets: std::collections::BTreeSet<usize>,
+    placing: Vec<String>,
 }
 
 /// A temporary snapshot file beside `name` (written, synced, then renamed into place).
@@ -142,7 +211,7 @@ fn read_bound(
     let main = match std::fs::read(&path) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(io_at(&path, e)),
     };
     let Some(want) = want else {
         return Ok(main.map(|b| {
@@ -159,7 +228,7 @@ fn read_bound(
     match std::fs::read(&tmp) {
         Ok(b) if omr_store::jcs::sha384_hex(&b) == want => {
             if recover {
-                std::fs::rename(&tmp, &path)?;
+                std::fs::rename(&tmp, &path).map_err(|e| io_at(&path, e))?;
                 sync_dir(cache);
             }
             Ok(Some((b, want.to_string())))
@@ -183,7 +252,8 @@ fn sync_dir(dir: &Path) {
 /// Writes `bytes` to `dir/name` durably: a private temporary file, synced, then renamed.
 fn write_durable(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), AppError> {
     stage(dir, name, bytes)?;
-    std::fs::rename(dir.join(tmp_name(name)), dir.join(name))?;
+    let path = dir.join(name);
+    std::fs::rename(dir.join(tmp_name(name)), &path).map_err(|e| io_at(&path, e))?;
     sync_dir(dir);
     Ok(())
 }
@@ -192,7 +262,7 @@ fn write_durable(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), AppError> {
 fn stage(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), AppError> {
     let tmp = dir.join(tmp_name(name));
     let _ = std::fs::remove_file(&tmp);
-    crate::keys::write_private_new(&tmp, bytes)?;
+    crate::keys::write_private_new(&tmp, bytes).map_err(|e| io_at(&tmp, e))?;
     Ok(())
 }
 
@@ -213,6 +283,27 @@ fn no_exam(project_dir: &Path) -> AppError {
              at DIR",
             project_dir.display()
         ))
+    }
+}
+
+/// A run that graded the exam again, saved with the exam: what it did, and whether its
+/// checkpoint was kept on this computer once the exam was saved (the error says why not).
+struct Saved<T> {
+    report: T,
+    checkpoint: Result<(), AppError>,
+}
+
+impl<T> Saved<T> {
+    /// The report, or the error of a run saved whole whose checkpoint was not kept, which says
+    /// what was saved (`saved`: "the scans were added and saved") and why it was not kept.
+    fn kept(self, saved: &str) -> Result<T, AppError> {
+        match self.checkpoint {
+            Ok(()) => Ok(self.report),
+            Err(e) => Err(AppError::Store(format!(
+                "{saved}, but this computer's copy of the exam's checkpoint was not kept: {}",
+                e.message()
+            ))),
+        }
     }
 }
 
@@ -263,7 +354,7 @@ impl ExamProject {
             .filter(|d| !d.as_os_str().is_empty() && !d.exists())
             .map(Path::to_path_buf);
         if let Some(parent) = &parent {
-            crate::keys::create_private_dir(parent)?;
+            crate::keys::create_private_dir(parent).map_err(|e| io_at(parent, e))?;
         }
         let result = run().and_then(|g| {
             let mut p = Self::from_graded(g);
@@ -412,18 +503,19 @@ impl ExamProject {
                 Some(String::from_utf8_lossy(&key).trim().to_string());
         }
         crate::audit::validate(&session)?;
+        crate::review::propose_decided(&mut session);
         Ok((session, bound))
     }
 
     /// Reopens a graded exam from its project package: the store (location, lock, chain,
     /// decision projections, this device's checkpoint), then the snapshot bound to it and
     /// checked against the store's decisions (SYS-011 when it was edited behind the app's
-    /// back).
+    /// back). Decisions an older build left in the store without the exam are taken back.
     pub fn open(project_dir: &Path, operator: &str) -> Result<Self, AppError> {
         if !project_dir.join("project.omr").exists() {
             return Err(no_exam(project_dir));
         }
-        let store = match StoreWriter::open(project_dir, operator) {
+        let mut store = match StoreWriter::open(project_dir, operator) {
             Ok(s) => s,
             // A grading run that stopped before its first snapshot: name it as such.
             Err(_) if !project_dir.join("cache").join(SESSION_FILE).exists() => {
@@ -440,6 +532,7 @@ impl ExamProject {
             Some(store.recog_run()),
             binding.as_ref().map(|b| b.seq),
         )?;
+        take_back(&session, &mut store, binding.as_ref().map(|b| b.seq))?;
         let scoring = Scoring::build(&session)?;
         Ok(Self {
             session,
@@ -537,31 +630,38 @@ impl ExamProject {
     /// Saves the session snapshot into the package's `cache/` and binds it to the chain
     /// (§14.4). The snapshot is the session header (`session.json`), the booklets in chunks of
     /// [`BOOKLET_CHUNK`] (`booklets-NNNNN.json`, listed with their SHA-384 in
-    /// `booklets.json`) and the pages (`pages.json`, written once). Only what changed is
+    /// `booklets.json`) and the pages (`pages.json`, written once a run). Only what changed is
     /// rewritten: a review action costs the header and one chunk, not the whole exam (CR-14).
     /// Every new file is written to a private temporary file and synced, a `SnapshotSaved`
     /// event records the SHA-384 of the header, the chunk index, the pages and the page-code
     /// secret, then the files are renamed into place and the folder synced. An interrupted save
-    /// is completed on the next open; a snapshot edited outside the app no longer opens
-    /// (SYS-011). Nothing is written when nothing changed.
+    /// is completed by the next one, or on the next open; a snapshot edited outside the app no
+    /// longer opens (SYS-011). What the exam's actions wrote to the store since the last save is
+    /// kept with it, in one transaction, or not at all: an exam never saved again opens as it
+    /// last was. No snapshot is written when nothing changed.
     pub fn save(&mut self) -> Result<(), AppError> {
         // The release gate's mis-key check follows the score run (§12.2): a new run reads
         // "computing…" until `judge_flags` has run for it.
         self.session.flags.current_run = self.current_run_id();
+        // First, as what is staged below takes the place of their only copy.
+        self.place()?;
         let Some(st) = self.store.as_mut() else {
             return Ok(());
         };
+        if st.lost() {
+            return st.keep(); // refused, and nothing is written
+        }
         let sha = omr_store::jcs::sha384_hex;
         let dir = st.cache_dir();
-        crate::keys::create_private_dir(&dir)?;
-        let pages_path = dir.join(PAGES_FILE);
-        let pages_sha = match (&self.bound, pages_path.exists()) {
-            (Some(b), true) if !b.pages.is_empty() => b.pages.clone(),
-            (_, true) => sha(&std::fs::read(&pages_path)?),
-            (_, false) => {
+        crate::keys::create_private_dir(&dir).map_err(|e| io_at(&dir, e))?;
+        let mut staged: Vec<String> = Vec::new();
+        let pages_sha = match &self.bound {
+            Some(b) if !b.pages.is_empty() && dir.join(PAGES_FILE).exists() => b.pages.clone(),
+            _ => {
                 let bytes = serde_json::to_vec(&self.session.pages)
                     .map_err(|e| AppError::Internal(format!("page snapshot: {e}")))?;
-                write_durable(&dir, PAGES_FILE, &bytes)?;
+                stage(&dir, PAGES_FILE, &bytes)?;
+                staged.push(PAGES_FILE.into());
                 sha(&bytes)
             }
         };
@@ -571,10 +671,10 @@ impl ExamProject {
                 let sdir = st.root().join(SECRETS_DIR);
                 let path = sdir.join(PAGE_CODE_KEY_FILE);
                 if !path.exists() {
-                    crate::keys::create_private_dir(&sdir)?;
+                    crate::keys::create_private_dir(&sdir).map_err(|e| io_at(&sdir, e))?;
                     write_durable(&sdir, PAGE_CODE_KEY_FILE, k.as_bytes())?;
                 }
-                Some(sha(&std::fs::read(&path)?))
+                Some(sha(&std::fs::read(&path).map_err(|e| io_at(&path, e))?))
             }
             None => None,
         };
@@ -603,7 +703,6 @@ impl ExamProject {
             serde_json::to_vec(&booklets[c * BOOKLET_CHUNK..end])
                 .map_err(|e| AppError::Internal(format!("booklet snapshot: {e}")))
         };
-        let mut staged: Vec<String> = Vec::new();
         for c in rewrite {
             let bytes = chunk_bytes(c)?;
             let h = sha(&bytes);
@@ -636,9 +735,9 @@ impl ExamProject {
         let on_disk = [SESSION_FILE, BOOKLET_INDEX_FILE]
             .iter()
             .all(|f| dir.join(f).exists());
-        if self.bound.as_ref() == Some(&now) && on_disk {
+        if self.bound.as_ref() == Some(&now) && on_disk && staged.is_empty() {
             self.dirty = Dirty::default();
-            return Ok(());
+            return st.keep();
         }
         let prev = self.bound.clone().unwrap_or_default();
         if prev.index != now.index || !dir.join(BOOKLET_INDEX_FILE).exists() {
@@ -650,17 +749,41 @@ impl ExamProject {
             staged.push(SESSION_FILE.into());
         }
         st.record_snapshot(&now.session, &now.pages, &now.index, secret.as_deref())?;
-        for name in &staged {
-            std::fs::rename(dir.join(tmp_name(name)), dir.join(name))?;
-        }
-        sync_dir(&dir);
+        st.keep()?;
+        self.bound = Some(now);
+        self.dirty = Dirty {
+            placing: staged,
+            ..Dirty::default()
+        };
+        self.place()?;
         // Chunks past the end (fewer booklets after a regrade) are no longer listed.
         let mut c = n_chunks;
         while std::fs::remove_file(dir.join(chunk_name(c))).is_ok() {
             c += 1;
         }
-        self.bound = Some(now);
-        self.dirty = Dirty::default();
+        Ok(())
+    }
+
+    /// Puts the files of the last kept save in place. One that cannot be (another program holds
+    /// it) waits with the rest for the next save, or the next open.
+    fn place(&mut self) -> Result<(), AppError> {
+        let Some(st) = &self.store else {
+            return Ok(());
+        };
+        let dir = st.cache_dir();
+        while let Some(name) = self.dirty.placing.first() {
+            let (tmp, path) = (dir.join(tmp_name(name)), dir.join(name));
+            if tmp.exists() {
+                std::fs::rename(&tmp, &path).map_err(|e| io_at(&path, e))?;
+            } else {
+                // Taken away meanwhile: the next save writes every file again.
+                self.bound = None;
+            }
+            self.dirty.placing.remove(0);
+            if self.dirty.placing.is_empty() {
+                sync_dir(&dir);
+            }
+        }
         Ok(())
     }
 
@@ -673,6 +796,11 @@ impl ExamProject {
     /// Marks every booklet changed.
     fn touch_all(&mut self) {
         self.dirty.all = true;
+    }
+
+    /// True once the store refused a change: nothing is saved until the exam is opened again.
+    pub fn lost(&self) -> bool {
+        self.store.as_ref().is_some_and(StoreWriter::lost)
     }
 
     /// Closes the store (snapshot saved, signed checkpoint written).
@@ -789,8 +917,8 @@ impl ExamProject {
                 .expect("checked by overrides_engine");
             let def = &self.session.definition;
             let codes = crate::review::reasons_for(it.kind, it.lane);
-            return Err(AppError::Review(format!(
-                "{} overrides the engine's proposal ({}): give a reason code (§13.4), e.g. {} \
+            return Err(AppError::Review(crate::export::mask_numbers(&format!(
+                "{} overrides the proposal ({}): give a reason code (§13.4), e.g. {} \
                  (CLI: --reason CODE [--note TEXT])",
                 d.text(&def.option_labels(), &def.forms),
                 it.suggestion
@@ -798,7 +926,7 @@ impl ExamProject {
                     .map(|s| s.text(&def.option_labels(), &def.forms))
                     .unwrap_or_default(),
                 codes.join(", ")
-            )));
+            ))));
         }
         let item = self
             .session
@@ -901,7 +1029,8 @@ impl ExamProject {
                 for m in &members {
                     match self.resolve_one(m, decision, given.as_ref()) {
                         Ok(c) => changes.push(c),
-                        Err(e) if !changes.is_empty() => {
+                        // What the store lost needs no reverting: its reason is returned.
+                        Err(e) if !changes.is_empty() && !self.lost() => {
                             refused = Some((m.id, e));
                             break;
                         }
@@ -920,6 +1049,7 @@ impl ExamProject {
                     identity_before: None,
                     form_before: None,
                     hold_before: None,
+                    key_change: None,
                     resolved_rows: Vec::new(),
                 });
                 let (state, ty) = match action {
@@ -1015,6 +1145,7 @@ impl ExamProject {
             identity_before: None,
             form_before: None,
             hold_before: None,
+            key_change: None,
             resolved_rows: Vec::new(),
         };
         let decision = match decision {
@@ -1035,24 +1166,21 @@ impl ExamProject {
                     Decision::Multi(v) if v.len() >= 2 && v.iter().all(|&o| o < def.options) => {
                         Response::Multi(v.clone())
                     }
-                    // "Multi" without options (the shell's key `M`): the proposal's marks, or
-                    // every option whose fill reaches the review band.
+                    // "Multi" without options (the shell's key `M`): the marks that were read, or
+                    // decided before, else every option whose fill reaches the review band.
                     Decision::Multi(v) if v.is_empty() => {
-                        let bi = item.booklet.unwrap_or(0);
-                        let q = usize::from(item.question.unwrap_or(0));
-                        let marked: Vec<u8> =
-                            match &self.session.booklets[bi].questions[q].recognized.response {
-                                Response::Multi(m) => m.clone(),
-                                _ => {
-                                    let lo = item.crop.as_ref().map_or(0.08, |c| c.band.0);
-                                    item.fills
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, f)| **f >= lo)
-                                        .map(|(o, _)| o as u8)
-                                        .collect()
-                                }
-                            };
+                        let marked = match &self.session.booklets[bi].questions[q].current {
+                            Response::Multi(m) => m.clone(),
+                            _ => {
+                                let lo = item.crop.as_ref().map_or(0.08, |c| c.band.0);
+                                item.fills
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, f)| **f >= lo)
+                                    .map(|(o, _)| o as u8)
+                                    .collect()
+                            }
+                        };
                         if marked.len() < 2 {
                             return Err(AppError::Review(
                                 "fewer than two marked options: choose the options of the multi"
@@ -1141,6 +1269,11 @@ impl ExamProject {
                     .ok_or_else(|| AppError::Internal("identity item without booklet".into()))?;
                 let b = &mut self.session.booklets[bi];
                 let student = match &decision {
+                    // With no roster to find it on, a number is taken by its digits.
+                    Decision::Student(s) if def.roster.is_none() => {
+                        let none = || AppError::Review(format!("{s:?} is not a student number"));
+                        Some(omr_identity::digits_only(s).ok_or_else(none)?)
+                    }
                     Decision::Student(s) => Some(omr_identity::normalize_id(s)),
                     Decision::Option(n) => Some(
                         b.identity
@@ -1157,11 +1290,7 @@ impl ExamProject {
                         )));
                     }
                 };
-                if let (Some(s), Some(roster)) = (&student, &def.roster)
-                    && !roster
-                        .iter()
-                        .any(|r| omr_identity::normalize_id(&r.id) == *s)
-                {
+                if let Some(s) = student.as_ref().filter(|s| !def.on_roster(s)) {
                     return Err(AppError::Review(format!(
                         "{s} is not on the roster; choose N (not on roster) instead"
                     )));
@@ -1310,7 +1439,8 @@ impl ExamProject {
                         } else {
                             "KEY_ERROR"
                         });
-                        self.change_key_entry(form, q, c, &r)?;
+                        self.change_key_entry(form, q, c.clone(), &r)?;
+                        change.key_change = Some((form, q, cur, c));
                     }
                     None => {
                         if let Some(st) = self.store.as_mut() {
@@ -1382,7 +1512,8 @@ impl ExamProject {
         Ok(())
     }
 
-    /// Compensates the latest not-undone review event; returns the item it re-opened.
+    /// Compensates the latest not-undone review event; returns its item, open again unless the key
+    /// has changed since and answers the question.
     pub fn undo(&mut self) -> Result<Option<u64>, AppError> {
         let sealed = self.session.review.sealed;
         let Some(pos) = self.session.review.history.iter().rposition(|r| !r.undone) else {
@@ -1391,8 +1522,7 @@ impl ExamProject {
         if pos < sealed {
             return Err(AppError::Review(
                 "the latest review event belongs to the grading run before a batch was \
-                 appended; its decision was carried over and can no longer be undone \
-                 (resolve the item again instead)"
+                 appended; its decision was carried over and can no longer be undone"
                     .into(),
             ));
         }
@@ -1456,6 +1586,22 @@ impl ExamProject {
                 b.form_source = *src;
                 self.scoring = Scoring::build(&self.session)?;
             }
+            // A key entry goes back, unless it was changed again since.
+            if let Some((form, q, before, after)) = &c.key_change
+                && (self.session.key.as_ref()).is_some_and(|k| k.forms[*form][*q] == *after)
+            {
+                let r = store_reason("CLERICAL_CORRECTION", "");
+                let n = self.session.key_sheets.decisions.len();
+                self.change_key_entry(*form, *q, before.clone(), &r)?;
+                // Neither entry is the instructor's own decision any more.
+                let decisions = &mut self.session.key_sheets.decisions;
+                for d in decisions.split_off(n) {
+                    let same = |o: &KeyRowDecision| (o.form, o.question) == (d.form, d.question);
+                    if let Some(i) = decisions.iter().rposition(same) {
+                        decisions.remove(i);
+                    }
+                }
+            }
             if let Some(st) = self.store.as_mut() {
                 st.reopen(&c.resolved_rows)?;
                 st.event(
@@ -1471,8 +1617,16 @@ impl ExamProject {
             it.deferrals = c.deferrals_before;
         }
         self.session.review.history[pos].undone = true;
+        crate::review::propose_decided(&mut self.session);
         self.after_release("review decision undone")?;
-        self.save()?;
+        // A question about the key is judged again: a key given since may have answered it.
+        let about_key = (self.session.review.item(rec.item)).is_some_and(|i| i.flag.is_some());
+        if about_key && self.session.flags.judged_run == self.current_run_id() {
+            self.session.flags.judged_run = None;
+            self.judge_flags()?;
+        } else {
+            self.save()?;
+        }
         Ok(Some(rec.item))
     }
 
@@ -1500,9 +1654,7 @@ impl ExamProject {
         }
         let def = self.session.definition.clone();
         if form >= def.forms.len() || question == 0 || question > u32::from(def.questions) {
-            return Err(AppError::NotFound(format!(
-                "form {form} question {question}"
-            )));
+            return Err(no_key_entry(&def.forms, form, question as usize));
         }
         if self.session.key_unconfirmed() {
             return Err(AppError::Review(format!(
@@ -1563,10 +1715,7 @@ impl ExamProject {
             ));
         };
         if form >= key.forms.len() || q >= key.forms[form].len() {
-            return Err(AppError::NotFound(format!(
-                "form {form} question {}",
-                q + 1
-            )));
+            return Err(no_key_entry(&def.forms, form, q + 1));
         }
         if key.shared_items {
             for f in key.forms.iter_mut() {
@@ -1575,7 +1724,7 @@ impl ExamProject {
         } else {
             key.forms[form][q] = cell;
         }
-        key.version += 1;
+        key.version = self.next_key_version()?.max(key.version + 1);
         // Rescore first, then commit: a refused change leaves the key in force untouched.
         match self.scoring.as_mut() {
             Some(s) => {
@@ -1587,12 +1736,12 @@ impl ExamProject {
                 self.scoring = Scoring::build(&self.session)?;
             }
         }
-        // A key read from key sheets and corrected after its confirmation: the correction is
-        // the instructor's decision on that row, so a later re-confirmation (a rescan of the
-        // key sheet in an appended batch drops the confirmation) keeps it, shown as decided,
-        // instead of reverting silently to what the sheet shows.
+        // A key read from key sheets and corrected after its confirmation: the correction is the
+        // instructor's decision on that row, so a later confirmation (a rescan of the key sheet
+        // in an appended batch asks for one) keeps it, shown as decided, instead of reverting
+        // silently to what the sheet shows. An inferred key is inferred again without that entry.
         let ks = &mut self.session.key_sheets;
-        if ks.any() && !ks.superseded {
+        if key.inferred || (ks.any() && !ks.superseded) {
             let text = key.forms[form][q].text();
             let forms: Vec<usize> = if key.shared_items {
                 (0..key.forms.len()).collect()
@@ -1600,7 +1749,7 @@ impl ExamProject {
                 vec![form]
             };
             for f in forms {
-                ks.decisions.push(crate::model::KeyRowDecision {
+                ks.decisions.push(KeyRowDecision {
                     form: f,
                     question: q,
                     answer: text.clone(),
@@ -1653,8 +1802,9 @@ impl ExamProject {
     /// question. The SCO-003 `inferred_key` blocker clears (its item is resolved with the
     /// reason, default `KEY_ERROR`) and booklets whose form was inferred are re-inferred under
     /// the new key (their open form items get the new proposal). The forms keep their item
-    /// layout: a key that gives identical forms different answers on an exam graded with one
-    /// shared item set needs a regrade.
+    /// layout and their points: a key that gives identical forms different answers on an exam
+    /// graded with one shared item set, or a question other points than it was graded with, is
+    /// refused and needs a regrade.
     pub fn replace_key(
         &mut self,
         forms: Vec<crate::exam::FormKey>,
@@ -1689,25 +1839,24 @@ impl ExamProject {
             unreachable!("set above");
         };
         let unconfirmed = self.session.key_unconfirmed();
-        // An unconfirmed key-sheet key was never published: the file's key takes its number.
+        // An unconfirmed key-sheet key was never published: the file's key takes its number, or
+        // the next one after the keys the store holds (those the exam published before its key
+        // sheets were added, or one an older build did not save with the exam).
+        let next = self.next_key_version()?;
         let version = match &self.session.key {
-            Some(k) if unconfirmed => k.version,
-            Some(k) => k.version + 1,
-            None => 1,
+            Some(k) if unconfirmed => k.version.max(next),
+            Some(k) => next.max(k.version + 1),
+            None => next,
         };
         let mut key = crate::pipeline::provided_key(&def, forms, version)?;
         if let Some(old) = self.session.key.as_ref().filter(|_| !unconfirmed) {
-            if old.shared_items && !key.shared_items {
-                return Err(AppError::Scoring(
-                    "the new key gives the forms different answers or points, but the exam was \
-                     graded with one item set shared by every form; grade the exam again with \
-                     this key (omr grade --key)"
-                        .into(),
-                ));
+            if old.shared_items && !key.shared_items && def.forms.len() > 1 {
+                return Err(AppError::Scoring(ONE_ITEM_SET.into()));
             }
             // Keep the item layout the exam was graded (and stored) with.
             key.shared_items = old.shared_items;
         }
+        self.fit_stored_items(&def, &mut key)?;
         // Graded without any key, booklets of a multi-form exam with no declared form were
         // neither inferred nor queued: only a regrade with the key can infer and queue them.
         let undeclared = self
@@ -1727,6 +1876,10 @@ impl ExamProject {
         let mut session = self.session.clone();
         session.definition = def;
         session.key = Some(key.clone());
+        // No undo of an earlier decision takes back an entry of the key file.
+        for c in (session.review.history.iter_mut()).flat_map(|r| &mut r.changes) {
+            c.key_change = None;
+        }
         // A key file replaces key sheets (§10.1): the hold lifts, the sheets stay listed.
         let hold_rows = if session.key_sheets.any() && !session.key_sheets.superseded {
             session.key_sheets.superseded = true;
@@ -1794,6 +1947,47 @@ impl ExamProject {
         Ok(())
     }
 
+    /// Fits a new key to the items the exam was graded with, which its store keeps for good
+    /// (§14.3): versions graded with items of their own keep them when their answers agree now,
+    /// and a key those items cannot take is refused, before anything changes.
+    fn fit_stored_items(
+        &self,
+        def: &ExamDefinition,
+        key: &mut EffectiveKey,
+    ) -> Result<(), AppError> {
+        let Some(st) = &self.store else {
+            return Ok(());
+        };
+        let stored = match st.reader().form_map(&def.exam_id) {
+            Ok(m) => m,
+            Err(omr_store::StoreError::NotFound(_)) => return Ok(()),
+            Err(e) => return Err(crate::store::store_error(e)),
+        };
+        // An item is called `Q1` when every version shares it, `A-Q1` when it is version A's own.
+        // The only version of an exam has the same items either way.
+        let shared = stored.items.first().is_some_and(|i| i.label == "Q1");
+        if shared && !key.shared_items && def.forms.len() > 1 {
+            return Err(AppError::Scoring(ONE_ITEM_SET.into()));
+        }
+        key.shared_items = shared;
+        if crate::score::form_map(def, key)? != stored {
+            return Err(AppError::Scoring(
+                "the new key gives questions other points than the exam was graded with, and the \
+                 points of a graded exam do not change; grade the exam again with this key (omr \
+                 grade --key)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The number after the exam's last published key version (1: none is published).
+    fn next_key_version(&self) -> Result<u32, AppError> {
+        self.store
+            .as_ref()
+            .map_or(Ok(1), StoreWriter::next_key_version)
+    }
+
     /// The instructor confirms the key read from key sheets (§10.1: key-sheet responses are
     /// never auto-accepted; the instructor MUST confirm the rendered key summary,
     /// [`Self::key_sheet_summary`]). `version` confirms one version (form index), `None` every
@@ -1810,7 +2004,7 @@ impl ExamProject {
     pub fn confirm_key_sheets(
         &mut self,
         version: Option<usize>,
-        decisions: Vec<crate::model::KeyRowDecision>,
+        decisions: Vec<KeyRowDecision>,
         reason: Option<ReviewReason>,
     ) -> Result<crate::keysheet::KeyConfirmReport, AppError> {
         use crate::keysheet::{HOLD, key_cells, open_rows, refresh_pending};
@@ -1960,23 +2154,13 @@ impl ExamProject {
                 *slot = cells;
             }
         }
-        let published: Vec<u32> = match self.store.as_ref() {
-            Some(st) => st
-                .reader()
-                .key_versions(&def.exam_id)
-                .map_err(crate::store::store_error)?,
-            None => Vec::new(),
-        };
         let lifted = !ks.pending;
         if lifted {
             if !key.inferred {
                 key.shared_items = key.can_share_items(&def);
             }
-            if let Some(&top) = published.iter().max()
-                && key.version <= top
-            {
-                key.version = top + 1;
-            }
+            self.fit_stored_items(&def, &mut key)?;
+            key.version = key.version.max(self.next_key_version()?);
         }
         session.key_sheets = ks;
         session.key = Some(key.clone());
@@ -2547,13 +2731,25 @@ impl ExamProject {
     /// project's. A run that fails or is cancelled (`opts.cancel`) after its spool leaves the
     /// exam's results as they were but keeps the spool: its batch stays open in the log, and the
     /// originals and page rows it stored stay; adding the same files again adds their pages
-    /// once (they keep that batch's ID).
+    /// once (they keep that batch's ID). The exam is saved with the run before the run's
+    /// checkpoint is kept on this computer (§14.4): a checkpoint that cannot be kept (its folder
+    /// cannot be written) is an error that says the scans were added and saved, and the exam
+    /// stays as the run saved it; the next export or close keeps the checkpoint.
     pub fn add_scans(
         &mut self,
         inputs: &[PathBuf],
         opts: &GradeOptions,
         progress: &(dyn Fn(&Progress) + Sync),
     ) -> Result<crate::append::AppendReport, AppError> {
+        self.check_key_confirmed()?;
+        let paths = ingest::collect_paths(inputs)?;
+        let def = self.session.definition.clone();
+        self.regrade(def, &paths, opts, progress, "scans added")?
+            .kept("the scans were added and saved")
+    }
+
+    /// The refusal of scans while the key read from the key sheets waits for its confirmation.
+    fn check_key_confirmed(&self) -> Result<(), AppError> {
         if self.session.key_unconfirmed() {
             return Err(AppError::Review(
                 "the key read from the key sheets is not confirmed: confirm it first (omr key \
@@ -2561,14 +2757,14 @@ impl ExamProject {
                     .into(),
             ));
         }
-        let paths = ingest::collect_paths(inputs)?;
-        let def = self.session.definition.clone();
-        self.regrade(def, &paths, opts, progress, "scans added")
+        Ok(())
     }
 
     /// The exam graded again under `def` over every stored original plus the files `paths`
     /// (none: the same scans, e.g. under a new roster), as [`Self::add_scans`] describes; a
-    /// release is superseded naming `change`. The exam changes only when the run succeeds.
+    /// release is superseded naming `change`. The exam changes only when the run succeeds: an
+    /// error leaves it as it was; once the run is saved, its checkpoint is kept, and whether it
+    /// was is returned with its report.
     fn regrade(
         &mut self,
         def: ExamDefinition,
@@ -2576,9 +2772,11 @@ impl ExamProject {
         opts: &GradeOptions,
         progress: &(dyn Fn(&Progress) + Sync),
         change: &str,
-    ) -> Result<crate::append::AppendReport, AppError> {
+    ) -> Result<Saved<crate::append::AppendReport>, AppError> {
         use rayon::prelude::*;
         let pool = crate::pipeline::pool(opts.threads)?;
+        // A run that fails takes with it whatever was written and not saved before it.
+        self.save()?;
         let Some(store) = self.store.take() else {
             return Err(AppError::Store(
                 "this exam was opened read-only; open it for writing (omr add --project DIR) \
@@ -2631,10 +2829,7 @@ impl ExamProject {
             Ok(g) => g,
             Err(e) => {
                 // The store went into the failed run: reopen it so the exam stays usable.
-                if let Ok(mut st) = StoreWriter::open(&root, &actor.id) {
-                    st.set_actor(&actor.id, &actor.role);
-                    self.store = Some(st);
-                }
+                self.reopen_store(&root, &actor);
                 return Err(e);
             }
         };
@@ -2675,20 +2870,33 @@ impl ExamProject {
         let release = self.session.release.take();
         self.session = g.session;
         self.session.release = release;
-        self.scoring = g.scoring;
+        let scoring = std::mem::replace(&mut self.scoring, g.scoring);
         self.store = g.store;
-        self.after_release(change)?;
+        let dirty = std::mem::take(&mut self.dirty);
         self.touch_all();
         self.sources.lock().expect("sources lock").clear();
         self.pages.lock().expect("page cache").clear();
-        // Pages changed: the page snapshot is written again.
-        if let Some(st) = &self.store {
-            let _ = std::fs::remove_file(st.cache_dir().join(PAGES_FILE));
+        // Pages changed: every snapshot file is written again.
+        let bound = self.bound.take();
+        if let Err(e) = self.save_run(change, &prior) {
+            // Not kept: the store loses the run as it closes, and the exam is as before it. (A
+            // run kept whose files could not be put in place stands: the next save or open puts
+            // them there.)
+            if self.store.as_ref().is_some_and(StoreWriter::unkept) {
+                self.reopen_store(&root, &actor);
+                self.sources.lock().expect("sources lock").clear();
+                self.pages.lock().expect("page cache").clear();
+                (self.session, self.scoring) = (prior, scoring);
+                (self.bound, self.dirty) = (bound, dirty);
+            }
+            return Err(e);
         }
-        self.bound = None;
-        self.save()?;
         self.judge_flags()?;
-        Ok(report)
+        let checkpoint = match self.store.as_mut() {
+            Some(st) => st.checkpoint(),
+            None => Ok(()),
+        };
+        Ok(Saved { report, checkpoint })
     }
 
     /// Key sheets added to a graded exam (§10.1, C7): the instructor's filled answer sheets,
@@ -2699,45 +2907,49 @@ impl ExamProject {
     /// (`KeyVersionPublished { source: key_sheet, scans }`). A file already graded as a student
     /// (one that bubbled the marker) is graded again as the key sheet. This is the audited path
     /// for a key read from answer sheets after grading (the desktop's *Read key from answer
-    /// sheet…*); `keysheet::read_key_sheets` only previews.
+    /// sheet…*); `keysheet::read_key_sheets` only previews. Refused, as scans are, while the key
+    /// read from key sheets waits for its confirmation, and once a key file replaced the exam's
+    /// key sheets ([`Self::replace_key`]: more of them would be stored and never used): nothing is
+    /// recorded then. Refused, too, when a page of theirs cannot be used as a key sheet (a
+    /// student's sheet named by mistake, a scan that cannot be read), when all their pages are
+    /// blank, or when they give the versions different answers in an exam graded with one key for
+    /// every version: the run stops before it is saved. Such a run, or one that is cancelled or
+    /// meets a full disk, leaves the exam and its declared key sheets as they were; the new scans
+    /// stay stored and the log keeps the batch it opened. Once the run is saved, the exam holds the
+    /// key sheets, whatever fails after (a checkpoint that cannot be kept, and the error says so:
+    /// [`Self::add_scans`]).
     pub fn add_key_sheets(
         &mut self,
         files: &[PathBuf],
         opts: &GradeOptions,
         progress: &(dyn Fn(&Progress) + Sync),
     ) -> Result<crate::append::AppendReport, AppError> {
+        self.check_key_confirmed()?;
+        if self.session.key_sheets.superseded {
+            return Err(AppError::Review(
+                "a key file replaced this exam's key sheets, so more key sheets would not be \
+                 used: give the whole key as a file (omr key replace --key key.csv); correct one \
+                 entry with omr key set"
+                    .into(),
+            ));
+        }
         let paths = ingest::collect_paths(files)?;
         let mut shas = Vec::new();
         for p in &paths {
             let f = SourceFile::read(p).map_err(|e| {
                 AppError::Input(format!(
                     "key sheet {}: {e}; check the path or rescan the key sheet",
-                    p.display()
+                    crate::export::mask_numbers(&p.display().to_string())
                 ))
             })?;
             shas.push(f.sha384);
         }
-        let before = self.session.definition.key_sheets.declared.clone();
-        let declared = &mut self.session.definition.key_sheets.declared;
-        declared.extend(shas.iter().cloned());
-        declared.sort();
-        declared.dedup();
-        if let Some(st) = self.store.as_mut() {
-            let exam = self.session.definition.exam_id.to_string();
-            st.event(
-                "KeySheetsAdded",
-                "exam",
-                &exam,
-                json!({"files": paths.len(), "sha384": shas}),
-            )?;
-        }
-        match self.add_scans(&paths, opts, progress) {
-            Ok(r) => Ok(r),
-            Err(e) => {
-                self.session.definition.key_sheets.declared = before;
-                Err(e)
-            }
-        }
+        let mut def = self.session.definition.clone();
+        def.key_sheets.declared.extend(shas);
+        def.key_sheets.declared.sort();
+        def.key_sheets.declared.dedup();
+        self.regrade(def, &paths, opts, progress, "scans added")?
+            .kept("the key sheets were added and saved")
     }
 
     /// A roster given to a graded exam, or replacing its roster (§9.1: a rosterless exam is
@@ -2755,10 +2967,37 @@ impl ExamProject {
     /// Refused while the key read from key sheets waits for confirmation; a refused roster, or
     /// a run that fails or is cancelled, leaves the exam and its definition as they were and
     /// records no roster (a run stopped after its spool leaves the scan batch it opened open
-    /// in the log; it spools no page).
+    /// in the log; it spools no page). A roster added and saved whose checkpoint cannot be kept
+    /// stays in the exam, and the error says so ([`Self::add_scans`]). A student is named by its
+    /// place in the roster (`roster entry 3`): a roster read from a file is given with
+    /// [`Self::set_roster_file`], which names its lines.
     pub fn set_roster(
         &mut self,
         rows: Vec<crate::exam::RosterStudent>,
+        opts: &GradeOptions,
+        progress: &(dyn Fn(&Progress) + Sync),
+    ) -> Result<crate::append::RosterReport, AppError> {
+        self.set_roster_with(|def| def.import_roster(rows), opts, progress)
+    }
+
+    /// [`Self::set_roster`] for a roster read from a file ([`crate::define::read_roster_file`]),
+    /// imported as [`ExamDefinition::import_roster_file`] imports it: what the roster is refused
+    /// or warned for names the student's line in the file (`roster line 4`, a workbook's
+    /// `roster row 4`), and a refusal ends with what to do once the file is corrected.
+    pub fn set_roster_file(
+        &mut self,
+        file: crate::exam::RosterFile,
+        opts: &GradeOptions,
+        progress: &(dyn Fn(&Progress) + Sync),
+    ) -> Result<crate::append::RosterReport, AppError> {
+        self.set_roster_with(|def| def.import_roster_file(file), opts, progress)
+    }
+
+    /// [`Self::set_roster`], the roster imported into a copy of the exam's definition by
+    /// `import`, which returns the import's warnings.
+    fn set_roster_with(
+        &mut self,
+        import: impl FnOnce(&mut ExamDefinition) -> Result<Vec<String>, AppError>,
         opts: &GradeOptions,
         progress: &(dyn Fn(&Progress) + Sync),
     ) -> Result<crate::append::RosterReport, AppError> {
@@ -2776,14 +3015,13 @@ impl ExamProject {
         };
         let mut def = self.session.definition.clone();
         // Student numbers masked: the notes reach logs and the status line.
-        let warnings: Vec<String> = def
-            .import_roster(rows)?
+        let warnings: Vec<String> = import(&mut def)?
             .iter()
             .map(|w| crate::export::mask_numbers(w))
             .collect();
         st.stage_roster(&def);
-        let report = match self.regrade(def, &[], opts, progress, "roster replaced") {
-            Ok(r) => r,
+        let saved = match self.regrade(def, &[], opts, progress, "roster replaced") {
+            Ok(s) => s,
             Err(e) => {
                 // A run that failed before its store stage recorded no roster.
                 if let Some(st) = self.store.as_mut() {
@@ -2792,6 +3030,7 @@ impl ExamProject {
                 return Err(e);
             }
         };
+        let report = saved.kept("the roster was added and saved")?;
         let s = &self.session;
         let matched = s.booklets.iter().filter(|b| b.student().is_some()).count();
         Ok(crate::append::RosterReport {
@@ -2879,6 +3118,34 @@ impl ExamProject {
         Ok(())
     }
 
+    /// Saves the exam as a run over it left it, with the events that go with the run: the
+    /// release it superseded and the key sheets it added.
+    fn save_run(&mut self, change: &str, prior: &Session) -> Result<(), AppError> {
+        self.after_release(change)?;
+        let def = &self.session.definition;
+        let mut added = def.key_sheets.declared.clone();
+        added.retain(|s| !prior.definition.key_sheets.declared.contains(s));
+        if let (Some(st), false) = (self.store.as_mut(), added.is_empty()) {
+            st.event(
+                "KeySheetsAdded",
+                "exam",
+                &def.exam_id.to_string(),
+                json!({"files": added.len(), "sha384": added}),
+            )?;
+        }
+        self.save()
+    }
+
+    /// Opens the exam's store again after a run that failed took it (its transaction ends with
+    /// the store that held it); an exam whose store does not open again can still be read.
+    fn reopen_store(&mut self, root: &Path, actor: &omr_store::Actor) {
+        self.store = None;
+        if let Ok(mut st) = StoreWriter::open(root, &actor.id) {
+            st.set_actor(&actor.id, &actor.role);
+            self.store = Some(st);
+        }
+    }
+
     /// A change after the release (§10.8): the release is superseded (`ReleaseSuperseded`,
     /// naming what changed), the Blackboard upload is no longer written, and the results must
     /// be released again.
@@ -2886,12 +3153,13 @@ impl ExamProject {
         if !self.session.released() {
             return Ok(());
         }
+        // First in the exam: were the event refused, the changed results must not stay released.
+        if let Some(r) = self.session.release.as_mut() {
+            r.superseded = Some(what.to_string());
+        }
         let exam = self.session.definition.exam_id.to_string();
         if let Some(st) = self.store.as_mut() {
             st.event("ReleaseSuperseded", "exam", &exam, json!({"change": what}))?;
-        }
-        if let Some(r) = self.session.release.as_mut() {
-            r.superseded = Some(what.to_string());
         }
         Ok(())
     }
@@ -3041,6 +3309,7 @@ impl ExamProject {
                 &summary.manifest_sha384,
             )?;
         }
+        self.save()?;
         Ok(summary)
     }
 
@@ -3055,7 +3324,7 @@ impl ExamProject {
         if let Some(st) = self.store.as_mut() {
             st.record_export(purpose, destination, manifest_sha384)?;
         }
-        Ok(())
+        self.save()
     }
 
     /// Records that personal data was shown unmasked outside the exports (`PersonalDataViewed`:
@@ -3070,13 +3339,14 @@ impl ExamProject {
                 json!({"purpose": purpose, "records": records}),
             )?;
         }
-        Ok(())
+        self.save()
     }
 
     /// Writes the Blackboard Learn grade-center upload to `path` ([`crate::export::blackboard_csv`]),
     /// optionally for an existing grade column (`column_id`, the `|835932` of its downloaded
     /// header); records `ExportCreated`. Refused (with what to do) when the exam must not be
-    /// pushed: an inferred key, no roster or no score run.
+    /// pushed: an inferred key, no roster or no score run. A file that cannot be written is
+    /// named, with what to do about it, and a folder made for it is taken away again.
     pub fn export_blackboard(
         &mut self,
         path: &Path,
@@ -3091,10 +3361,11 @@ impl ExamProject {
                     .into(),
             ));
         };
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            crate::keys::export_dir(dir)?;
+        let write = || crate::export::write_one(path, &bytes);
+        match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) => crate::keys::in_export_dir(dir, write)?,
+            None => write()?,
         }
-        crate::keys::write_private(path, &bytes)?;
         if let Some(st) = self.store.as_mut() {
             st.record_export(
                 "lms_gradebook",
@@ -3102,12 +3373,14 @@ impl ExamProject {
                 &omr_store::jcs::sha384_hex(&bytes),
             )?;
         }
-        Ok(())
+        self.save()
     }
 
     /// Checks the exam against its store before anything leaves the project (§14.4): the
     /// responses, students and key that decide the grades must be the audited ones (SYS-011).
-    pub fn check_audited(&self) -> Result<(), AppError> {
+    /// What waits to be saved is saved first: nothing leaves on a change that may yet be lost.
+    pub fn check_audited(&mut self) -> Result<(), AppError> {
+        self.save()?;
         let Some(st) = &self.store else {
             return Ok(());
         };
@@ -3168,6 +3441,20 @@ fn refuse_per_version_mapping_edit(def: &crate::exam::ExamDefinition) -> Result<
         ));
     }
     Ok(())
+}
+
+/// The refusal of a key entry the exam does not have, named as the instructor names it: `no
+/// question 99 in version A`, or the versions there are when the exam has no such version.
+/// `form` counts from 0 (an index into `forms`), `question` from 1.
+fn no_key_entry(forms: &[String], form: usize, question: usize) -> AppError {
+    AppError::NotFound(match forms.get(form) {
+        Some(version) => format!("no question {question} in version {version}"),
+        None => format!(
+            "no version {} in this exam: its versions are {}",
+            form + 1,
+            forms.join(", ")
+        ),
+    })
 }
 
 /// The longest operator name recorded in the audit trail, in characters.

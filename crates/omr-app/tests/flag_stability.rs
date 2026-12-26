@@ -29,7 +29,9 @@ fn keyed(q: u16) -> u8 {
 /// What student `k` (ability rank: higher is stronger) marks.
 fn answer(k: u16, q: u16) -> u8 {
     match q {
-        // Mis-keyed: the stronger half answers B (the true answer), the weaker half A (the key).
+        // Mis-keyed: the stronger half answers B (the true answer), the weaker half A (the key),
+        // but the three weakest C.
+        0 if k < 3 => 2,
         0 => u8::from(k >= STUDENTS / 2),
         // Nearly everyone answers D (the key); the top scorer alone chose C.
         1 => {
@@ -282,6 +284,131 @@ fn a_mis_key_is_decided_by_changing_the_key_and_the_flag_is_gone() {
     );
     p.release(None).expect("nothing blocks");
     p.close().unwrap();
+}
+
+/// Regression: the undo said it was done, the key stayed changed, and the question about it closed
+/// by itself. An entry that was changed again since the decision stays as it is, and so does one
+/// that a key file has given since: the question closes again if that entry answers it.
+#[test]
+fn undoing_a_mis_key_decision_puts_the_key_entry_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inputs = scans(&tmp.path().join("scans"));
+    let def = legacy_def("Final", N, &["A"], key_of(keyed));
+    let KeySource::Provided { forms: corrected } = key_of(|q| if q == 0 { 1 } else { keyed(q) })
+    else {
+        unreachable!("a key file")
+    };
+    for (later, entry) in [(None, "A"), (Some(None), "B"), (Some(Some("C")), "C")] {
+        let mut p = grade(&def, &inputs, &tmp.path().join(entry), 2);
+        let id = miskey_items(&p)[0].id;
+        let decided = Action::Resolve {
+            decision: Decision::Option(1),
+            accepted_suggestion: false,
+            note: String::new(),
+        };
+        p.apply(id, decided).unwrap();
+        match later {
+            Some(Some(answer)) => p.set_key(0, 1, answer).unwrap(),
+            Some(None) => p.replace_key(corrected.clone(), None, None).unwrap(),
+            None => {}
+        }
+        p.judge_flags().unwrap();
+        let root = p.root().unwrap();
+        p.close().unwrap();
+        p = ExamProject::open(&root, "principal:test").unwrap();
+        assert_eq!(p.undo().unwrap(), Some(id));
+        assert_eq!(p.session.key.as_ref().unwrap().forms[0][0].text(), entry);
+        p.judge_flags().unwrap();
+        assert_eq!(miskey_items(&p)[0].is_open(), entry != "B");
+    }
+}
+
+/// Regression: the original key file, given again to correct another question, brought the wrong
+/// entry back. The question about it had been answered, so the exam was released, unasked. Until
+/// then the answer stands, also a third letter that the class contradicts as well.
+#[test]
+fn a_mis_key_that_a_later_key_brings_back_is_asked_about_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inputs = scans(&tmp.path().join("scans"));
+    let def = legacy_def("Final", N, &["A"], key_of(keyed));
+    let KeySource::Provided { forms } = key_of(keyed) else {
+        unreachable!("a key file")
+    };
+    let mut p = grade(&def, &inputs, &tmp.path().join("out"), 2);
+    let id = miskey_items(&p)[0].id;
+    let changes = [
+        Decision::Option(1),
+        Decision::Option(2),
+        Decision::Multi(Vec::new()),
+        Decision::Void,
+    ];
+    for decision in changes.into_iter().chain([Decision::Acknowledge]) {
+        let kept = decision == Decision::Acknowledge;
+        let decided = Action::Resolve {
+            decision,
+            accepted_suggestion: false,
+            note: String::new(),
+        };
+        let why = kept.then(|| ReviewReason::with_note("ADJUDICATION", "A is right"));
+        p.apply_with_reason(id, decided, why).unwrap();
+        p.judge_flags().unwrap();
+        assert_eq!(p.session.release_blocked(), None);
+        p.replace_key(forms.clone(), None, None).unwrap();
+        p.judge_flags().unwrap();
+        assert_eq!(miskey_items(&p)[0].is_open(), !kept);
+        let root = p.root().unwrap();
+        p.close().unwrap();
+        p = ExamProject::open(&root, "principal:test").unwrap();
+    }
+    assert_eq!(p.session.release_blocked(), None);
+}
+
+/// Regression: the undo left the entry written down as the instructor's own decision. A corrected
+/// key sheet then never changed it, and nothing was asked. One made by hand before stands.
+#[test]
+fn an_undone_mis_key_decision_leaves_the_entry_to_the_key_sheets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("scans");
+    let mut inputs = scans(&dir);
+    let key_sheet = |name: &str, q1: u8, seed: u64| {
+        let entry = |q| Some(if q == 0 { q1 } else { keyed(q) });
+        let marks = Marks::new(
+            &(0..N).map(entry).collect::<Vec<_>>(),
+            "0000000000",
+            Some(0),
+        );
+        write(&dir, name, &png(&sheet(&iau(), &marks, seed)))
+    };
+    inputs.push(key_sheet("key.png", 0, 7));
+    let corrected = key_sheet("corrected.png", 1, 8);
+    let def = legacy_def("Final", N, &["A"], KeySource::None);
+    for by_hand in [None, Some("A|C")] {
+        let out = tmp.path().join(by_hand.map_or("read", |_| "by hand"));
+        let mut p = grade(&def, &inputs, &out, 2);
+        p.confirm_key_sheets(None, Vec::new(), None).unwrap();
+        if let Some(answer) = by_hand {
+            p.set_key(0, 1, answer).unwrap();
+        }
+        p.judge_flags().unwrap();
+        let id = miskey_items(&p)[0].id;
+        let decided = Action::Resolve {
+            decision: Decision::Option(1),
+            accepted_suggestion: false,
+            note: String::new(),
+        };
+        p.apply(id, decided).unwrap();
+        assert_eq!(p.undo().unwrap(), Some(id));
+        let entry = |p: &ExamProject| p.session.key.as_ref().unwrap().forms[0][0].text();
+        assert_eq!(entry(&p), by_hand.unwrap_or("A"));
+        let o = options(&out, 2);
+        p.add_key_sheets(std::slice::from_ref(&corrected), &o, &|_| {})
+            .unwrap();
+        let open = p.key_sheet_summary(false).unwrap().versions[0].open;
+        match by_hand {
+            None => assert_eq!(open, 1, "the two key sheets disagree"),
+            Some(answer) => assert_eq!((open, entry(&p).as_str()), (0, answer)),
+        }
+    }
 }
 
 #[test]

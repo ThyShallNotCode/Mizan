@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use omr_store::db::{self, APPLICATION_ID};
+use omr_store::project::FORMAT_MAJOR;
 use omr_store::schema::{self, LATEST_VERSION};
 use omr_store::{Project, StoreError};
 use rusqlite::Connection;
@@ -130,6 +131,33 @@ fn newer_schema_is_refused_with_sys_016() {
         "{e}"
     );
     assert_eq!(e.exception().unwrap().code, "SYS-016");
+}
+
+/// A package whose format is newer than this app's (the major in `project.omr`) is refused with
+/// SYS-016 by the read-only open as by the writable one: a newer major may hold what this
+/// version cannot read.
+#[test]
+fn newer_format_is_refused_with_sys_016_also_read_only() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("Exam.omrproj");
+    new_project(&root).close().unwrap();
+    let marker = root.join("project.omr");
+    let mut header: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    header["format_major"] = (FORMAT_MAJOR + 1).into();
+    std::fs::write(&marker, serde_json::to_vec(&header).unwrap()).unwrap();
+    let (found, supported) = (i64::from(FORMAT_MAJOR + 1), i64::from(FORMAT_MAJOR));
+    for e in [
+        Project::open_read_only(&root, opts()).unwrap_err(),
+        Project::open(&root, opts()).unwrap_err(),
+    ] {
+        assert!(
+            matches!(e, StoreError::SchemaTooNew { found: f, supported: s }
+                if (f, s) == (found, supported)),
+            "{e}"
+        );
+        assert_eq!(e.exception().unwrap().code, "SYS-016");
+    }
 }
 
 #[test]

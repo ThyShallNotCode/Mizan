@@ -115,6 +115,27 @@ jobs:
           fi
           bash scripts/release-tag.sh "$TAG"
 
+      # The build's name, compiled into both programs (omr --version, the desktop's Settings,
+      # the Windows file properties) and written into BUILD.txt: the tag's version, or "ci-" and
+      # the commit without a tag. MIZAN_BUILD_KIND=test marks a build the university has not
+      # signed: the desktop's title, a mark in its rail and the version line then say "test
+      # build". Removing that one line takes those words out of the programs.
+      - name: Name the build
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -n "$TAG" ]; then
+            version=$(bash scripts/release-tag.sh "$TAG")
+          else
+            version="ci-${GITHUB_SHA:0:7}"
+          fi
+          {
+            echo "MIZAN_BUILD_VERSION=$version"
+            echo "MIZAN_BUILD_COMMIT=${GITHUB_SHA:0:7}"
+            echo "MIZAN_BUILD_KIND=test"
+          } | tee -a "$GITHUB_ENV"
+
       - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -186,6 +207,29 @@ jobs:
             echo "Rosetta is not available on this runner, so the Intel half was not run."
           fi
 
+      # The programs name the build as BUILD.txt does: the same variables named both. (The
+      # desktop app says it in a window on Windows and macOS, which no runner can close, so the
+      # command line speaks for both programs.)
+      - name: The command line names this build
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Windows) omr=target/release/omr.exe ;;
+            macOS) omr=target/universal-apple-darwin/release/omr ;;
+            *) omr=target/release/omr ;;
+          esac
+          if [ "$MIZAN_BUILD_KIND" = test ]; then
+            notes="test build, $MIZAN_BUILD_COMMIT"
+          else
+            notes="$MIZAN_BUILD_COMMIT"
+          fi
+          said=$("$omr" --version)
+          echo "$said"
+          if [ "$said" != "omr $MIZAN_BUILD_VERSION ($notes)" ]; then
+            echo "::error::omr --version says '$said', not 'omr $MIZAN_BUILD_VERSION ($notes)'"
+            exit 1
+          fi
+
       - name: The executables need no Visual C++ runtime (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -204,56 +248,270 @@ jobs:
           }
 
       # omr-winres embeds the app icon and version resource (no resource compiler): Explorer, the
-      # taskbar and Task Manager show them.
+      # taskbar and Task Manager show them. The product version names the build as
+      # omr --version does.
       - name: The executables carry the Mizan icon and version information
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Add-Type -Namespace Win32 -Name Shell -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconEx(string file, int index, System.IntPtr[] large, System.IntPtr[] small, uint n);'
+          $notes = if ($env:MIZAN_BUILD_KIND -eq "test") { "test build, $env:MIZAN_BUILD_COMMIT" } else { $env:MIZAN_BUILD_COMMIT }
+          $product = "$env:MIZAN_BUILD_VERSION ($notes)"
           foreach ($pair in @(@("target\release\omr.exe", "Mizan command line"), @("target\release\omr-desktop.exe", "Mizan"))) {
             $exe = (Resolve-Path $pair[0]).Path
             $icons = [Win32.Shell]::ExtractIconEx($exe, -1, $null, $null, 0)
             $info = (Get-Item $exe).VersionInfo
-            Write-Output "$exe : $icons icon(s), '$($info.FileDescription)' $($info.ProductName) $($info.FileVersion)"
+            Write-Output "$exe : $icons icon(s), '$($info.FileDescription)' $($info.ProductName) $($info.FileVersion) '$($info.ProductVersion)'"
             if ($icons -lt 1) { throw "$exe has no icon" }
             if ($info.FileDescription -ne $pair[1]) { throw "$exe FileDescription is '$($info.FileDescription)', expected '$($pair[1])'" }
             if ($info.ProductName -ne "Mizan") { throw "$exe ProductName is '$($info.ProductName)'" }
+            if ($info.ProductVersion -cne $product) { throw "$exe ProductVersion is '$($info.ProductVersion)', expected '$product'" }
           }
 
-      # The notes that travel in every download; the Mac adds a paragraph of its own.
+      # The note that travels in every download, written for the system the download is for: what
+      # the build is, which program to open, where Mizan keeps things, and how to update and
+      # remove it.
       - name: Write BUILD.txt
         shell: bash
         run: |
-          cat > "$RUNNER_TEMP/BUILD.txt" <<EOF
-          Mizan ${GITHUB_SHA:0:7} for ${{ matrix.target }}: CI test build, not signed by the university
+          # The build as the programs name it (Name the build): the version the downloads are
+          # named with (the release assets job names them) and the commit.
+          note="$RUNNER_TEMP/BUILD.txt"
+          cat > "$note" <<EOF
+          Mizan $MIZAN_BUILD_VERSION ($MIZAN_BUILD_COMMIT) for ${{ matrix.target }}: test build, not signed by the university
           Commit ${GITHUB_SHA}, built by GitHub Actions run ${GITHUB_RUN_ID} with Rust 1.97.0.
 
-          This is a test build, not a production release. Production releases will be built
-          and signed in the university's release enclave (spec 24.2). Windows SmartScreen
-          warns about unsigned programs.
+          This is a test build, not a production release. Production releases will be built and
+          signed on the university's own systems.
+          EOF
+          case "$RUNNER_OS" in
+            Windows)
+              cat >> "$note" <<'EOF'
 
-          On Windows, do not grade real exams with this build yet: these Windows protections are
-          not built (docs/IMPLEMENTATION.md):
+          START
+          1. Unpack the zip: right-click it and choose Extract All.
+          2. In the unpacked folder, open omr-desktop.exe, the desktop app (File Explorer may
+             show its name without ".exe").
+          3. No publisher has signed this program, so Windows may stop it the first time with
+             "Windows protected your PC": choose "More info", then "Run anyway". If Windows
+             offers no "Run anyway", or says that the program was blocked, this build cannot
+             run on this PC.
+          omr.exe is the command line, with no window of its own: run it in a terminal
+          (PowerShell or Command Prompt) in the unpacked folder, where ".\omr.exe --help" lists
+          its commands.
+          To look around with invented data, run ".\omr-desktop.exe --demo" there: every screen
+          then carries a DEMO DATA mark.
+
+          REAL EXAMS
+          Do not grade real exams on Windows with this build yet. These Windows protections are
+          not built:
           - refusing OneDrive and other sync folders;
           - owner-only file permissions;
           - DPAPI-protected keys.
-          EOF
-          if [ "$RUNNER_OS" = macOS ]; then
-            cat >> "$RUNNER_TEMP/BUILD.txt" <<'EOF'
 
-          On macOS: Mizan.app and omr are universal programs: each runs natively on both Apple
-          silicon and Intel Macs, with macOS 11 or later. Their only signature is one the build
-          made itself (an ad-hoc signature, which names no developer), and Apple has not checked
-          them (they are not notarized). So macOS blocks the first launch: open the app once, then
-          go to System Settings, Privacy & Security, and click Open Anyway (on macOS 11 and 12:
-          System Preferences, Security & Privacy, General). If macOS blocks omr the first time it
-          runs, allow it in the same place.
+          WHERE MIZAN KEEPS THINGS
+          Neither of these is in the unpacked folder.
+          - Your exams: the folder "OMR Exams" in your user folder (%USERPROFILE%\OMR Exams).
+            Mizan makes it at its first start and gives each exam a folder of its own there.
+            You can open another exams folder; Settings shows the one in use. An exam's
+            folder keeps a copy of every scan, not encrypted, with every decision, every
+            version of the answer key and the result files: it is about as large as its
+            scans, and as sensitive. File Explorer shows its size: right-click it, then
+            Properties.
+          - Mizan's own data: %APPDATA%\omr (paste that into File Explorer's address bar). It
+            holds your settings (the exams folders opened last, and your name as you typed it
+            in Settings), this computer's signing key, the checkpoints, and the secret keys of
+            sheets you print yourself. No scan is kept there, so it stays small. It is in the
+            roaming part of your profile, which a roaming profile copies to a server.
+          Mizan keeps nothing of its own anywhere else (no log file, nothing in the registry),
+          apart from the files you ask it to write. Windows itself remembers the folders its
+          file dialogs showed last.
 
-          On macOS, do not grade real exams with this build yet: exam folders on network volumes
-          (SMB, AFP, NFS) are not refused, and iCloud Drive and other sync folders are recognised
-          only in their usual places.
+          UPDATE
+          Back up your exams folder first: a newer build may change how an exam is stored, and
+          an older build may then refuse to open it. Then unpack the newer zip into a folder of
+          its own, open its omr-desktop.exe, and delete the older folder. Your exams and
+          settings stay where they are. Windows may stop the newer program the first time too.
+
+          REMOVE
+          Delete the unpacked folder: nothing was installed, so there is nothing to uninstall.
+          Your exams folder and %APPDATA%\omr stay until you delete them yourself. Keep
+          %APPDATA%\omr for as long as you keep exams graded on this PC: it holds the
+          checkpoints that detect an older copy of an exam put back in place.
+          To remove everything at the end of a trial:
+          1. Close Mizan.
+          2. Delete your exams folder, any other exams folder you opened, every --out folder
+             of the command line, and any file you saved elsewhere.
+          3. Delete %APPDATA%\omr, unless sheets you printed yourself still have to be graded.
+          4. Delete the unpacked folder.
+          5. Empty the Recycle Bin: it still holds what you deleted, the scans included.
+          This is for a trial. For a real exam, the university's rule on keeping records
+          decides what may be deleted, and when.
           EOF
+              ;;
+            macOS)
+              cat >> "$note" <<'EOF'
+
+          Mizan.app and omr are universal programs: each runs natively on both Apple silicon and
+          Intel Macs, with macOS 11 or later. Their only signature is one the build made itself
+          (an ad-hoc signature, which names no developer), and Apple has not checked them (they
+          are not notarized).
+
+          START
+          1. The disk image (.dmg) holds Mizan.app, the desktop app. Drag it into Applications
+             and open it there.
+          2. macOS blocks the first launch: open the app once, then go to System Settings,
+             Privacy & Security, and click Open Anyway (on macOS 11 and 12: System Preferences,
+             Security & Privacy, General).
+          3. macOS asks the first time Mizan reads files in Desktop, Documents or Downloads, on
+             a USB stick or an external disk, or on a network volume. Allow it: Mizan looks for
+             sync clients in every folder that holds an exam.
+          The .tar.gz download holds omr, the command line. Unpack it and run it in Terminal,
+          where "./omr --help" lists its commands. If macOS blocks omr the first time it runs,
+          allow it in the same place as the app.
+          To look around with invented data, run this in Terminal (every screen then carries a
+          DEMO DATA mark):
+              /Applications/Mizan.app/Contents/MacOS/Mizan --demo
+
+          REAL EXAMS
+          Do not grade real exams on a Mac with this build yet: exam folders on network volumes
+          (SMB, AFP, NFS) are not refused, and iCloud Drive and other sync folders are
+          recognised only in their usual places.
+
+          WHERE MIZAN KEEPS THINGS
+          Neither of these is inside Mizan.app.
+          - Your exams: ~/OMR Exams, the folder "OMR Exams" in your home folder. Mizan makes it
+            at its first start and gives each exam a folder of its own there. You can open
+            another exams folder; Settings shows the one in use. An exam's folder keeps a copy
+            of every scan, not encrypted, with every decision, every version of the answer key
+            and the result files: it is about as large as its scans, and as sensitive. Finder
+            shows its size: select it, then File, Get Info.
+          - Mizan's own data: ~/Library/Application Support/omr (in Finder: Go, then Go to
+            Folder). It holds your settings (the exams folders opened last, and your name as
+            you typed it in Settings), this computer's signing key, the checkpoints, and the
+            secret keys of sheets you print yourself. No scan is kept there, so it stays small.
+          Mizan keeps nothing of its own anywhere else (no log file), apart from the files you
+          ask it to write.
+
+          UPDATE
+          Back up your exams folder first: a newer build may change how an exam is stored, and
+          an older build may then refuse to open it. Then drag the newer Mizan.app into
+          Applications and let it replace the older one. Your exams and settings stay where
+          they are. macOS takes each test build for a new app: it blocks the first launch again
+          and asks about your folders again.
+
+          REMOVE
+          Move Mizan.app from Applications to the Trash, and delete omr if you unpacked it.
+          Your exams folder and ~/Library/Application Support/omr stay until you delete them
+          yourself. Keep ~/Library/Application Support/omr for as long as you keep exams graded
+          on this Mac: it holds the checkpoints that detect an older copy of an exam put back
+          in place.
+          To remove everything at the end of a trial:
+          1. Quit Mizan.
+          2. Delete your exams folder, any other exams folder you opened, every --out folder
+             of the command line, and any file you saved elsewhere.
+          3. Delete ~/Library/Application Support/omr, unless sheets you printed yourself
+             still have to be graded.
+          4. Move Mizan.app to the Trash, and delete omr if you unpacked it.
+          5. Empty the Trash: it still holds what you deleted, the scans included.
+          This is for a trial. For a real exam, the university's rule on keeping records
+          decides what may be deleted, and when.
+          EOF
+              ;;
+            *)
+              cat >> "$note" <<'EOF'
+
+          START
+          1. Install what the desktop app needs: fontconfig and libxkbcommon-x11. On Debian or
+             Ubuntu:
+                 sudo apt install libfontconfig1 libxkbcommon-x11-0
+          2. Unpack the archive and open a terminal in the unpacked folder.
+          3. In a desktop session (X11 or Wayland), run the desktop app:
+                 ./omr-desktop
+          ./install-desktop-entry.sh adds Mizan, with its icon, to your applications menu.
+          ./omr is the command line: "./omr --help" lists its commands.
+          To look around with invented data, run "./omr-desktop --demo": every screen then
+          carries a DEMO DATA mark.
+          The programs were built on Ubuntu 24.04. An older Linux may lack the version of the C
+          library (glibc) that they need.
+
+          REAL EXAMS
+          Scans of real exams are restricted personal data. Keep exam folders on university
+          devices, never in a synced cloud folder.
+
+          WHERE MIZAN KEEPS THINGS
+          Neither of these is in the unpacked folder.
+          - Your exams: ~/OMR Exams. Mizan makes it at its first start and gives each exam a
+            folder of its own there. You can open another exams folder; Settings shows the one
+            in use. An exam's folder keeps a copy of every scan, not encrypted, with every
+            decision, every version of the answer key and the result files: it is about as
+            large as its scans, and as sensitive. Your file manager shows its size: right-click
+            it, then Properties.
+          - Mizan's own data: ~/.local/share/omr ($XDG_DATA_HOME/omr when that is set). It
+            holds your settings (the exams folders opened last, and your name as you typed it
+            in Settings), this computer's signing key, the checkpoints, and the secret keys of
+            sheets you print yourself. No scan is kept there, so it stays small.
+          Mizan keeps nothing of its own anywhere else (no log file), apart from the files you
+          ask it to write and the menu entry of install-desktop-entry.sh.
+
+          UPDATE
+          Back up your exams folder first: a newer build may change how an exam is stored, and
+          an older build may then refuse to open it. Then unpack the newer archive into a folder
+          of its own, run its ./omr-desktop, and delete the older folder. Your exams and
+          settings stay where they are. If you added Mizan to your applications menu, run
+          ./install-desktop-entry.sh again in the newer folder: the menu entry still points at
+          the older one.
+
+          REMOVE
+          If you added Mizan to your applications menu, first run, in the unpacked folder:
+              ./install-desktop-entry.sh --remove
+          Then delete the folder.
+          Your exams folder and ~/.local/share/omr stay until you delete them yourself. Keep
+          ~/.local/share/omr for as long as you keep exams graded on this computer: it holds
+          the checkpoints that detect an older copy of an exam put back in place.
+          To remove everything at the end of a trial:
+          1. Close Mizan.
+          2. Delete your exams folder, any other exams folder you opened, every --out folder
+             of the command line, and any file you saved elsewhere.
+          3. Delete ~/.local/share/omr, unless sheets you printed yourself still have to be
+             graded.
+          4. Take Mizan out of the applications menu if you added it, then delete the unpacked
+             folder (above).
+          5. Empty the Trash if you deleted them in your file manager: it still holds them,
+             the scans included.
+          This is for a trial. For a real exam, the university's rule on keeping records
+          decides what may be deleted, and when.
+          EOF
+              ;;
+          esac
+
+      # The note is all a tester has: it must name this build and the program to open, say how to
+      # remove all that a trial leaves, and send the reader to no file or spec section that the
+      # download does not hold.
+      - name: Check BUILD.txt
+        shell: bash
+        run: |
+          note="$RUNNER_TEMP/BUILD.txt"
+          cat "$note"
+          case "$RUNNER_OS" in
+            Windows) app=omr-desktop.exe; bin="Empty the Recycle Bin" ;;
+            macOS) app=Mizan.app; bin="Empty the Trash" ;;
+            *) app=./omr-desktop; bin="Empty the Trash" ;;
+          esac
+          fail=0
+          case "$(head -n 1 "$note")" in
+            "Mizan $MIZAN_BUILD_VERSION ($MIZAN_BUILD_COMMIT) for ${{ matrix.target }}: test build"*) ;;
+            *) echo "::error::BUILD.txt does not start with this build's version"; fail=1 ;;
+          esac
+          for part in "$app" START "WHERE MIZAN KEEPS THINGS" UPDATE REMOVE \
+            "end of a trial" "$bin" "For a real exam"; do
+            grep -qF -e "$part" "$note" || { echo "::error::BUILD.txt lacks '$part'"; fail=1; }
+          done
+          if grep -nE 'docs/|spec ' "$note"; then
+            echo "::error::BUILD.txt names a file or a spec section (above) that no download holds"
+            fail=1
           fi
+          exit "$fail"
 
       - name: Package
         if: runner.os != 'macOS'
@@ -281,18 +539,11 @@ jobs:
       - name: Package the app and the command line (macOS)
         if: runner.os == 'macOS'
         shell: bash
-        env:
-          TAG: ${{ inputs.release_tag }}
         run: |
           # Named as the release assets job names the other downloads.
-          if [ -n "$TAG" ]; then
-            version=$(bash scripts/release-tag.sh "$TAG")
-          else
-            version="ci-${GITHUB_SHA:0:7}"
-          fi
           name="omr-${GITHUB_SHA:0:7}-${{ matrix.target }}"
-          app="mizan-$version-${{ matrix.target }}.dmg"
-          cli="omr-$version-${{ matrix.target }}.tar.gz"
+          app="mizan-$MIZAN_BUILD_VERSION-${{ matrix.target }}.dmg"
+          cli="omr-$MIZAN_BUILD_VERSION-${{ matrix.target }}.tar.gz"
           mkdir -p "dist/$name"
           bash packaging/macos/build-app.sh target/universal-apple-darwin/release/omr-desktop \
             target/universal-apple-darwin/release/omr "$RUNNER_TEMP/BUILD.txt" \
@@ -414,7 +665,7 @@ jobs:
           - **Windows:** do not grade real exams with this build yet. These protections are not built: refusing OneDrive and other sync folders, owner-only file permissions and DPAPI-protected keys. On Windows, CI runs the \`scripts/check.sh\` gate (formatting, clippy and the workspace tests, without the Unix-only checks); the acceptance run, the long ignored tests and the real-data tests run on Linux only.
           - **Linux:** the desktop app expects fontconfig and libxkbcommon-x11 (on Debian or Ubuntu: \`sudo apt install libfontconfig1 libxkbcommon-x11-0\`).
           mac: - **macOS:** a test build for macOS 11 or later, on Apple silicon and Intel Macs, with an ad-hoc signature only (no developer certificate), not notarized. Do not grade real exams with this build yet: on a Mac, exam folders on network volumes (SMB, AFP, NFS) are not refused, and iCloud Drive and other sync folders are recognised only in their usual places. macOS blocks the first launch: open the app once, then go to System Settings, Privacy & Security, and click Open Anyway (on macOS 11 and 12: System Preferences, Security & Privacy, General). The desktop app has never run in a real window on a Mac.
-          - **Windows and Linux:** the tests ran on separate builds of the same code, not on these binaries. The desktop app has only run headless (Slint's testing backend and software-rendered screenshots), never in a real window, on Linux or Windows.
+          - **Windows and Linux:** the tests ran on separate builds of the same code, not on these binaries. The desktop app's tests and screenshots are headless (Slint's testing backend and software renderer). In a real window only automated runs have opened it: local builds with made-up exams on one Windows 11 PC, never on Linux. Nobody has worked in it by hand yet.
           - Keep exam folders on university devices, never in a synced cloud folder (see the README).
           EOF
           cat notes.md

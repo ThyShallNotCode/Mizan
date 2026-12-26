@@ -7,12 +7,16 @@
 //! - C13 the section bubbled on the sheet is carried: it fills the Section column of a
 //!   rosterless exam and is checked against the roster (IDN-004 `cross_section`, INFO) (CR-10);
 //! - C14 a folder holding the start of a grading run that did not finish says so, with the
-//!   remedy (CR-13).
+//!   remedy (CR-13);
+//! - a roster that names its students in Arabic alone names every student, graded or absent,
+//!   in the results, and its import notes no name missing;
+//! - a student who is not on the roster is traced in the results and the report: by the
+//!   number read on the sheet and by the booklet.
 
 mod common;
 
 use common::*;
-use omr_app::{Action, Decision, ExamProject, KeySource, RosterStudent};
+use omr_app::{Action, Decision, ExamProject, ItemKind, KeySource, RosterStudent};
 use omr_forms::legacy::LegacyField;
 use std::path::Path;
 
@@ -228,6 +232,7 @@ fn c14_an_unfinished_grading_run_is_named_with_its_remedy() {
     )
     .unwrap();
     st.close().unwrap();
+    private_key_dir();
     let e = ExamProject::open(&pkg, "principal:test").unwrap_err();
     assert_eq!(e.exit_code(), 7);
     let t = e.to_string();
@@ -235,4 +240,143 @@ fn c14_an_unfinished_grading_run_is_named_with_its_remedy() {
         t.contains("did not finish") && t.contains("delete the folder"),
         "{t}"
     );
+}
+
+#[test]
+fn a_roster_in_arabic_alone_names_every_student_in_the_results() {
+    let d = tempfile::tempdir().unwrap();
+    let input = scans(d.path(), 3, |_| "101");
+    // A student-system export that names its students in Arabic only; two hand in no sheet.
+    let names = [
+        "سلمى التجربة",
+        "ريم المثال",
+        "هند النموذج",
+        "دانة العينة",
+        "لمى الاختبار",
+    ];
+    let mut roster = String::from("الرقم الجامعي,الاسم العربي,الشعبة\n");
+    for (k, n) in (0..).zip(names) {
+        roster.push_str(&format!("{},{n},101\n", student(k)));
+    }
+    let mut def = def4(provided());
+    let notes = def
+        .import_roster(omr_app::exam::read_roster_csv(roster.as_bytes()).unwrap())
+        .unwrap();
+    def.validate().unwrap();
+    let out = d.path().join("out");
+    let p = grade(&def, &[input], &out, 2);
+    // The results give each student's Arabic name a column of its own; the name stays empty.
+    let mut r = csv::Reader::from_path(out.join("results.csv")).unwrap();
+    let h = r.headers().unwrap().clone();
+    let col = |name: &str| {
+        h.iter()
+            .position(|c| c == name)
+            .unwrap_or_else(|| panic!("no {name} column: {h:?}"))
+    };
+    let (c_name, c_ar) = (col("Name"), col("Name (Arabic)"));
+    let rows: Vec<csv::StringRecord> = r.records().map(Result::unwrap).collect();
+    assert_eq!(rows.len(), names.len());
+    for (k, n) in (0..).zip(names) {
+        let row = rows
+            .iter()
+            .find(|x| x.iter().any(|c| c == student(k)))
+            .unwrap_or_else(|| panic!("{} not in the results", student(k)));
+        assert_eq!((&row[c_name], &row[c_ar]), ("", n), "{row:?}");
+    }
+    // The report names them too, each name marked as Arabic.
+    let html = std::fs::read_to_string(out.join("report.html")).unwrap();
+    for n in names {
+        assert!(
+            html.contains(&format!("<span lang=\"ar\" dir=\"auto\">{n}</span>")),
+            "{n}"
+        );
+    }
+    // An Arabic name is a name: the import notes none missing.
+    assert!(notes.is_empty(), "{notes:?}");
+    p.close().unwrap();
+}
+
+#[test]
+fn a_student_not_on_the_roster_is_traced_in_the_results_and_the_report() {
+    // Two roster students hand in their sheets; a third sheet bubbles a number the roster does
+    // not hold. Its grade has to be entered by hand, so the exports say whose sheet it is.
+    let d = tempfile::tempdir().unwrap();
+    let input = scans(d.path(), 2, |_| "101");
+    let stray = "9301234567";
+    let answers: Vec<Option<u8>> = (0..N).map(|q| Some(key4(q))).collect();
+    let e = iau();
+    write(
+        &input,
+        "s02.png",
+        &png(&sheet(&e, &Marks::new(&answers, stray, Some(0)), 72)),
+    );
+    let mut def = def4(provided());
+    def.roster = Some(roster(2, "101"));
+    def.validate().unwrap();
+    let out = d.path().join("out");
+    let mut p = grade(&def, &[input], &out, 2);
+    let bi = p
+        .session
+        .booklets
+        .iter()
+        .position(|b| b.identity.read == stray)
+        .expect("the stray sheet's number is read");
+    let item = p
+        .queue(None)
+        .into_iter()
+        .find(|i| i.kind == ItemKind::Identity && i.booklet == Some(bi))
+        .map(|i| i.id)
+        .expect("the stray sheet is in Review");
+    p.apply(
+        item,
+        Action::Resolve {
+            decision: Decision::NotOnRoster,
+            accepted_suggestion: false,
+            note: String::new(),
+        },
+    )
+    .unwrap();
+    p.export(&out).unwrap();
+    let serial = p.session.booklets[bi].serial.to_string();
+    // The results give the number read on the sheet a column of its own, beside the student
+    // number, filled for that student only.
+    let mut r = csv::Reader::from_path(out.join("results.csv")).unwrap();
+    let h = r.headers().unwrap().clone();
+    assert_eq!(&h[1], "ID read on the sheet", "{h:?}");
+    let booklet = h.iter().position(|c| c == "Booklet").unwrap();
+    let rows: Vec<csv::StringRecord> = r.records().map(Result::unwrap).collect();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        if row[booklet] == serial {
+            assert_eq!((&row[0], &row[1]), ("", stray), "{row:?}");
+        } else {
+            assert!(!row[0].is_empty() && row[1].is_empty(), "{row:?}");
+        }
+    }
+    // The workbook too.
+    let bytes = std::fs::read(out.join("results.xlsx")).unwrap();
+    let mut wb = omr_app::xlsx::open(&bytes).unwrap();
+    let sheet = omr_app::xlsx::sheet_rows(&mut wb, "Results").unwrap();
+    let text = |c: &calamine::Data| c.to_string();
+    let head = sheet
+        .iter()
+        .find(|(_, c)| c.first().map(text).as_deref() == Some("Student ID"))
+        .expect("a header row");
+    assert_eq!(text(&head.1[1]), "ID read on the sheet");
+    let row = sheet
+        .iter()
+        .find(|(_, c)| c.get(booklet).map(text).as_deref() == Some(serial.as_str()))
+        .expect("the stray sheet's row");
+    assert_eq!(
+        (text(&row.1[0]), text(&row.1[1])),
+        (String::new(), stray.into())
+    );
+    // The report names the row by its booklet and says what the sheet reads.
+    let html = std::fs::read_to_string(out.join("report.html")).unwrap();
+    let cells = format!(
+        "<td class=\"id\" dir=\"auto\">booklet {serial}</td><td dir=\"auto\">not on the roster · \
+         the sheet reads <bdi dir=\"ltr\">{stray}</bdi></td>"
+    );
+    assert!(html.contains(&cells), "the report misses {cells}");
+    p.close().unwrap();
 }

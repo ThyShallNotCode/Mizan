@@ -1519,6 +1519,7 @@ fn the_setup_records_where_each_value_came_from() {
     );
     assert_eq!(field("questions").source, "key file");
     let out = tmp.path().join("out");
+    common::private_key_dir();
     let opts = GradeOptions {
         threads: 2,
         project_dir: Some(out.join("project.omrproj")),
@@ -1796,7 +1797,8 @@ fn a_letter_on_few_sheets_is_a_stray_and_weak_evidence_names_no_title() {
 
 /// Asks no other case raises: a key file that cannot be read, a typed cancel mode the sheet
 /// does not print, a folder that holds an exam, no scans, a roster `define` refuses, a count or
-/// options typed out of range. Each keeps the inputs back until answered.
+/// options typed out of range. Each keeps the inputs back until answered; a refusal is asked
+/// with its reason alone, never the kind of error it is filed under (`input:`).
 #[test]
 fn files_and_typed_values_the_exam_cannot_use_are_asked() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1819,6 +1821,8 @@ fn files_and_typed_values_the_exam_cannot_use_are_asked() {
         "{}",
         a.text
     );
+    // the question says why, never the kind of error the program files it under
+    assert!(!a.text.contains("input: "), "{}", a.text);
     assert_eq!(a.choices[0].action, ChoiceAction::Pick(FieldId::Key));
     // A key file with an entry no sheet prints: asked naming its line.
     g.key = Some(write(tmp.path(), "bad.csv", b"question,key\n1,B\n2,Z\n"));
@@ -1876,6 +1880,7 @@ fn files_and_typed_values_the_exam_cannot_use_are_asked() {
     assert!(p.inputs.is_none(), "{:#?}", p.issues);
     let a = ask_on(&p, FieldId::Roster);
     assert_eq!(a.choices[0].action, ChoiceAction::Pick(FieldId::Roster));
+    assert!(!a.text.contains("input: "), "{}", a.text);
     // A count or options typed out of range.
     let mut g = keyed();
     g.typed.questions = Some("abc".into());
@@ -1898,6 +1903,106 @@ fn files_and_typed_values_the_exam_cannot_use_are_asked() {
     let p = propose(&keyed(), None, &c);
     ready(&p);
     assert_eq!(value(&p, FieldId::Title), ("Exam".into(), Source::Default));
+}
+
+/// The files of a new exam that cannot be read are named by the paths given, with what went
+/// wrong in words and never the system's error number: a key file or a roster that is not
+/// there, or a folder in its place, is asked on its field; a Remark workbook or a points file
+/// that is not there, or a folder in its place, is refused. A folder is said as a folder on every
+/// system, never as a file Mizan is not allowed to use, which is how Windows refuses to read a
+/// folder as a file.
+#[test]
+fn files_of_a_new_exam_that_cannot_be_read_are_named_by_their_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scans = vec![dummy_scans(tmp.path())];
+    let c = ctx(tmp.path());
+    let gone = tmp.path().join("gone");
+    // a long number in the temporary folder's name is masked in some of the texts
+    let masked = omr_app::export::mask_numbers;
+    let says =
+        |text: &str, path: &Path| masked(text).contains(&masked(&path.display().to_string()));
+    let named = |text: &str, path: &Path| {
+        assert!(says(text, path), "{text}");
+        assert!(!text.contains("(os error"), "{text}");
+        assert!(text.contains("no such file or folder"), "{text}");
+    };
+    // a path completed one step short: the folder that holds the file
+    let a_folder = |text: &str, path: &Path| {
+        assert!(says(text, path), "{text}");
+        assert!(!text.contains("(os error"), "{text}");
+        assert!(text.contains("a folder, not a file"), "{text}");
+        assert!(!text.contains("not allowed"), "{text}");
+    };
+    let mut g = given(&scans);
+    g.key = Some(gone.join("key.csv"));
+    let p = propose(&g, None, &c);
+    assert!(p.inputs.is_none());
+    let a = ask_on(&p, FieldId::Key);
+    named(&a.text, &gone.join("key.csv"));
+    assert!(
+        a.text.ends_with("; check the path of the file"),
+        "{}",
+        a.text
+    );
+    assert_eq!(a.choices[0].action, ChoiceAction::Pick(FieldId::Key));
+    let keys = tmp.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    g.key = Some(keys.clone());
+    let p = propose(&g, None, &c);
+    assert!(p.inputs.is_none());
+    let a = ask_on(&p, FieldId::Key);
+    a_folder(&a.text, &keys);
+    assert!(
+        a.text.ends_with("; check the path of the file"),
+        "{}",
+        a.text
+    );
+    let mut g = given(&scans);
+    g.key = Some(shared_key(tmp.path(), 20));
+    g.roster = Some(gone.join("roster.csv"));
+    let p = propose(&g, None, &c);
+    assert!(p.inputs.is_none());
+    named(&ask_on(&p, FieldId::Roster).text, &gone.join("roster.csv"));
+    let rosters = tmp.path().join("rosters");
+    std::fs::create_dir(&rosters).unwrap();
+    g.roster = Some(rosters.clone());
+    let p = propose(&g, None, &c);
+    assert!(p.inputs.is_none());
+    a_folder(&ask_on(&p, FieldId::Roster).text, &rosters);
+    // the Remark export: a workbook, then the points file
+    let book = remark_common::Book {
+        sections: false,
+        key: ["A", "B", "C"].map(String::from).to_vec(),
+        points: vec![1.0; 3],
+        groups: Vec::new(),
+        students: vec![remark_common::Student::new(
+            &student_id(1),
+            "A",
+            &["A", "C", "C"],
+        )],
+        footer: true,
+    };
+    let wb = write(tmp.path(), "A_Graded.xlsx", &remark_common::xlsx(&book));
+    let e = omr_app::remark::read_workbook_files(&[gone.join("B_Graded.xlsx")])
+        .unwrap_err()
+        .to_string();
+    named(&e, &gone.join("B_Graded.xlsx"));
+    let folder = tmp.path().join("C_Graded.xlsx");
+    std::fs::create_dir(&folder).unwrap();
+    let e = omr_app::remark::read_workbook_files(&[wb.clone(), folder.clone()])
+        .unwrap_err()
+        .to_string();
+    a_folder(&e, &folder);
+    let points = tmp.path().join("points");
+    std::fs::create_dir(&points).unwrap();
+    let e = omr_app::remark::import_files(std::slice::from_ref(&wb), Some(&points))
+        .unwrap_err()
+        .to_string();
+    a_folder(&e, &points);
+    let e = omr_app::remark::import_files(&[wb], Some(&gone.join("points.csv")))
+        .unwrap_err()
+        .to_string();
+    named(&e, &gone.join("points.csv"));
 }
 
 /// Key sheets in a stack against the versions: a version bubbled on many sheets with no key
@@ -1967,10 +2072,12 @@ fn key_sheets_and_pages_that_cannot_serve_the_exam_are_asked() {
         "{}",
         a.text
     );
+    // The note names the marker digits to bubble, and masks the student's number.
     assert!(
-        notes_on(&p, FieldId::KeySheets)
-            .iter()
-            .any(|n| n.contains("student-number grid of a key sheet must be bubbled")),
+        notes_on(&p, FieldId::KeySheets).iter().any(|n| n.contains(
+            "student-number grid of a key sheet must be bubbled with one marker digit (0 or 9) \
+             in every column, but it reads •••••••009;"
+        )),
         "{:#?}",
         p.issues
     );

@@ -432,7 +432,7 @@ pub fn assign_batch(
                     && let Some(s) = student_idx(o)
                 {
                     involved_in_dup = dup_students.contains(&s);
-                    if !involved_in_dup && !dec.has(SubReason::NotOnRoster) {
+                    if !dec.has(SubReason::NotOnRoster) {
                         dec.findings.push(crate::decode::Finding {
                             sub_reason: SubReason::AssignmentChanged,
                             detail: format!(

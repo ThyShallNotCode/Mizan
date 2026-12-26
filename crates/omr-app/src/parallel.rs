@@ -32,7 +32,7 @@
 use crate::AppError;
 use crate::app::ExamProject;
 use crate::crops::Crop;
-use crate::keysheet::{LABEL_LEAD_PITCHES, crop_svg, esc, rectified_row};
+use crate::keysheet::{LABEL_LEAD_PITCHES, crop_svg, esc, page_label_html, rectified_row};
 use crate::model::{Booklet, KeyCell, ResponseStatus};
 use crate::remark::{
     GivenPoints, KeySheetKind, RemarkAnswer, RemarkImport, RemarkStats, RemarkWorkbook, earns,
@@ -45,10 +45,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// The banner on every file of the report.
-pub const RESTRICTED_BANNER: &str = "RESTRICTED (مقيد) - parallel run with Remark Office OMR: \
-    student numbers and answers (PDPL personal data). Head-to-head figures stay inside the \
-    university and leave it only after the licence review (spec §3.5, Q-08)";
+/// The banner on every file of the report (spec §3.5, Q-08).
+pub const RESTRICTED_BANNER: &str = "RESTRICTED (مقيد): comparison with Remark Office OMR, with \
+    student numbers and answers (personal data under the PDPL). Its figures stay inside the \
+    university until the licence review is closed.";
 
 /// The administrator's record of the licence review of parallel runs with the incumbent
 /// (spec §3.5, Q-08: the university's legal affairs, due 2026-12-01): `licence_review.json` in
@@ -81,7 +81,7 @@ impl LicenceReview {
     pub fn describe(r: Option<&Self>) -> String {
         match r {
             Some(r) if r.q08.eq_ignore_ascii_case("cleared") => format!(
-                "Licence review (Q-08): cleared ({}{}); head-to-head figures still leave the \
+                "Licence review: cleared ({}{}); head-to-head figures still leave the \
                  university only after legal review",
                 if r.by.is_empty() { "recorded" } else { &r.by },
                 if r.date.is_empty() {
@@ -90,8 +90,8 @@ impl LicenceReview {
                     format!(", {}", r.date)
                 }
             ),
-            _ => "Licence review (Q-08): not recorded, so open (the university's legal affairs, \
-                  due 2026-12-01): this comparison is an internal check, and its figures stay \
+            _ => "Licence review: not recorded, so open (the university's legal affairs, due \
+                  2026-12-01): this comparison is an internal check, and its figures stay \
                   inside the university"
                 .to_string(),
         }
@@ -171,6 +171,18 @@ pub enum Agreement {
     Differ,
     /// Ours is pending review; the proposal differs.
     DifferPending,
+}
+
+impl Agreement {
+    /// Display text.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Agreement::Agree => "agree",
+            Agreement::AgreePending => "agree, not decided yet",
+            Agreement::Differ => "differ",
+            Agreement::DifferPending => "differ, not decided yet",
+        }
+    }
 }
 
 /// One question of a pair.
@@ -1101,27 +1113,27 @@ pub fn compare_under(
             let mut d = format!("{a} of {n} answers identical; ");
             if !number && crate::remark::id_lost_digits(&row.student_id) {
                 d.push_str(&format!(
-                    "Remark's ID cell `{}` is a number in scientific notation that lost digits \
+                    "Remark's ID cell {} is a number in scientific notation that lost digits \
                      (Excel), not a student number; ",
                     row.student_id
                 ));
             } else if !number {
                 d.push_str(&format!(
-                    "Remark's ID cell `{}` is not a student number (Remark could not read the \
+                    "Remark's ID cell {} is not a student number (Remark could not read the \
                      bubbled ID); ",
                     row.student_id
                 ));
             }
             if oid.is_empty() {
                 d.push_str(&format!(
-                    "our grid read `{}` (no complete student number)",
+                    "our grid read {} (no complete student number)",
                     bl.identity.read
                 ));
             } else if !number {
                 d.push_str("ours reads it in full");
             } else if rid.len() != oid.len() {
                 d.push_str(&format!(
-                    "Remark's ID has {} digits, ours {} (grid read `{}`)",
+                    "Remark's ID has {} digits, ours {} (grid read {})",
                     rid.len(),
                     oid.len(),
                     bl.identity.read
@@ -1204,7 +1216,7 @@ pub fn compare_under(
             remark_id: String::new(),
             handwritten: Vec::new(),
             detail: format!(
-                "no Remark row with this ID, and none whose answers match (grid read `{}`)",
+                "no Remark row with this ID, and none whose answers match (grid read {})",
                 s.booklets[b].identity.read
             ),
         });
@@ -1365,7 +1377,7 @@ pub fn compare_under(
                 match &pairs[i].how {
                     MatchHow::StudentId => "student ID".to_string(),
                     MatchHow::StudentIdPartial { read } => {
-                        format!("student ID (our read `{read}` incomplete)")
+                        format!("student ID (our read {read} incomplete)")
                     }
                     MatchHow::Answers { agree, of } => format!("answers ({agree}/{of})"),
                 },
@@ -1687,6 +1699,15 @@ fn opt(x: Option<f64>, d: usize) -> String {
         .unwrap_or_else(|| "n/a".into())
 }
 
+/// A booklet's label (`Booklet 0007 (scan.pdf page 2)`) as HTML, its file name isolated as a
+/// key sheet's is ([`page_label_html`]).
+fn booklet_html(label: &str) -> String {
+    match label.strip_suffix(')').and_then(|l| l.split_once(" (")) {
+        Some((booklet, page)) => format!("{} ({})", esc(booklet), page_label_html(page)),
+        None => format!("<bdi>{}</bdi>", esc(label)),
+    }
+}
+
 fn banner_sheet(name: &str, title: &str, header: &[&str], rows: Vec<Row>) -> Sheet {
     Sheet {
         name: name.into(),
@@ -1699,7 +1720,29 @@ fn banner_sheet(name: &str, title: &str, header: &[&str], rows: Vec<Row>) -> She
         notes: Vec::new(),
         rtl: false,
         widths: Vec::new(),
+        print_cols: None,
     }
+}
+
+/// Our findings as the report's files say them: the title of each one's code, with its reason
+/// in words (`MRK-003 resolved_erasure` → `Eraser residue (resolved erasure)`).
+fn findings_words<S: AsRef<str>>(findings: &[S]) -> String {
+    findings
+        .iter()
+        .map(|f| {
+            let (code, reason) = f.as_ref().split_once(' ').unwrap_or((f.as_ref(), ""));
+            let title = omr_model::exceptions::lookup(code)
+                .map_or(code, |d| d.title)
+                .replace('`', "")
+                .replace('_', " ");
+            if reason.is_empty() {
+                title
+            } else {
+                format!("{title} ({})", reason.replace('_', " "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The sub-reason of a settled parallel-run difference queued for review (MRK-001, §23.7).
@@ -1750,26 +1793,46 @@ impl ParallelRun {
     /// What holds release after this comparison: the queued review items, or nothing (the
     /// report alone).
     pub fn hold_text(&self) -> String {
+        self.hold(false)
+    }
+
+    /// [`Self::hold_text`], or (`in_files`) as the report's files say it to the instructor and
+    /// the department: in plain words, without a command or a code.
+    fn hold(&self, in_files: bool) -> String {
         let c = &self.counts;
         let mut out = Vec::new();
         if c.not_queued > 0 {
             out.push(format!(
                 "This report does not hold release for its {} settled difference(s) from an \
-                 answer this exam auto-accepted: they are not in the review queue. To have each \
-                 decided in Review before release (spec §23.7), queue them (omr compare remark \
-                 --queue; in the desktop app, Queue for review).",
-                c.not_queued
+                 answer this exam auto-accepted: they are not in the review queue. {}",
+                c.not_queued,
+                if in_files {
+                    "To have each decided in Review before release, choose Queue for review in \
+                     Mizan."
+                } else {
+                    "To have each decided in Review before release (spec §23.7), queue them (omr \
+                     compare remark --queue; in the desktop app, Queue for review)."
+                }
             ));
         }
         if c.held_in_review > 0 {
             out.push(format!(
-                "{} parallel-run difference(s) wait in Review (MRK-001 {PARALLEL_SUB}){} and hold \
-                 release until the instructor decides each against the bubble row; each decision \
-                 is recorded as a field label (spec §23.7).",
+                "{} parallel-run difference(s) wait in Review{}{} and hold release until the \
+                 instructor decides each against the bubble row; each decision is recorded{}",
                 c.held_in_review,
+                if in_files {
+                    String::new()
+                } else {
+                    format!(" (MRK-001 {PARALLEL_SUB})")
+                },
                 match self.queued {
                     Some(n) => format!(", {n} queued from this comparison"),
                     None => String::new(),
+                },
+                if in_files {
+                    "."
+                } else {
+                    " as a field label (spec §23.7)."
                 }
             ));
         }
@@ -1803,7 +1866,7 @@ impl ParallelRun {
                     Cell::text(q.remark.clone()),
                     Cell::text(q.ours.clone()),
                     Cell::text(q.status.clone()),
-                    Cell::text(format!("{:?}", q.agreement)),
+                    Cell::text(q.agreement.describe()),
                 ])
             })
             .collect();
@@ -1811,17 +1874,17 @@ impl ParallelRun {
             "Questions",
             "per question",
             &[
-                "booklet",
-                "our_student_id",
-                "remark_student_id",
-                "remark_workbook",
-                "remark_row",
-                "version",
-                "question",
-                "remark",
-                "ours",
-                "our_status",
-                "agreement",
+                "Booklet",
+                "Student ID (Mizan)",
+                "Student ID (Remark)",
+                "Remark workbook",
+                "Remark row",
+                "Version",
+                "Question",
+                "Remark answer",
+                "Mizan answer",
+                "Mizan status",
+                "Agreement",
             ],
             rows,
         ))
@@ -1867,22 +1930,22 @@ impl ParallelRun {
             "Students",
             "per student",
             &[
-                "booklet",
-                "our_student_id",
-                "remark_student_id",
-                "paired_by",
-                "version",
-                "our_total_from",
-                "our_total",
-                "max",
-                "our_status",
-                "pending_questions",
-                "remark_total",
-                "remark_total_possible",
-                "comparison",
-                "answers_only_total",
-                "our_grade",
-                "remark_grade",
+                "Booklet",
+                "Student ID (Mizan)",
+                "Student ID (Remark)",
+                "Paired by",
+                "Version",
+                "Mizan total from",
+                "Mizan total",
+                "Maximum",
+                "Mizan status",
+                "Questions not decided",
+                "Remark total",
+                "Remark maximum",
+                "Comparison",
+                "Total from the answers only",
+                "Mizan grade",
+                "Remark grade",
             ],
             rows,
         ))
@@ -1898,7 +1961,7 @@ impl ParallelRun {
                     Cell::text(d.kind.describe()),
                     Cell::text(d.booklet.clone()),
                     Cell::Id(d.our_id.clone()),
-                    Cell::text(d.our_flags.join(" ")),
+                    Cell::text(findings_words(&d.our_flags)),
                     Cell::text(d.remark_row.clone()),
                     Cell::Id(d.remark_id.clone()),
                     Cell::Id(d.handwritten.join(" ")),
@@ -1939,14 +2002,14 @@ impl ParallelRun {
             "Identity",
             "identity differences",
             &[
-                "kind",
-                "booklet",
-                "our_student_id",
-                "our_findings",
-                "remark_row",
-                "remark_student_id",
-                "handwritten",
-                "detail",
+                "Difference",
+                "Booklet",
+                "Student ID (Mizan)",
+                "Mizan findings",
+                "Remark row",
+                "Student ID (Remark)",
+                "Handwritten ID",
+                "Detail",
             ],
             rows,
         ))
@@ -1977,7 +2040,7 @@ impl ParallelRun {
             "maximum_differences": self.maximum_differences.iter().map(|(f, o, r)| json!({
                 "form": f, "exam_maximum": o, "remark_total_possible": r,
             })).collect::<Vec<_>>(),
-            "release_hold": self.hold_text(),
+            "release_hold": self.hold(true),
             "licence_review": self.licence,
             "key_sheet_effects": self.key_sheets.iter().map(|k| json!({
                 "workbook": k.workbook,
@@ -1995,7 +2058,7 @@ impl ParallelRun {
     pub fn html(&self) -> String {
         let c = &self.counts;
         let mut h = String::new();
-        h.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">");
+        h.push_str("<!doctype html><html lang=\"en\" dir=\"ltr\"><head><meta charset=\"utf-8\">");
         h.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
         h.push_str(&format!(
             "<title>Parallel run · {}</title>",
@@ -2024,9 +2087,11 @@ impl ParallelRun {
             "<div class=\"banner\" role=\"alert\">{}</div>",
             esc(RESTRICTED_BANNER)
         ));
+        // The exam's title is isolated: an Arabic one would otherwise take the figures after
+        // it into its right-to-left run.
         h.push_str(&format!(
-            "<h1>Parallel run with Remark Office OMR</h1><p class=\"mut\">{} · {} version(s) · \
-             {} questions · {} booklets · {} Remark rows in {} workbook(s)</p>",
+            "<h1>Parallel run with Remark Office OMR</h1><p class=\"mut\"><bdi>{}</bdi> · {} \
+             version(s) · {} questions · {} booklets · {} Remark rows in {} workbook(s)</p>",
             esc(&self.exam),
             self.forms.len(),
             self.questions,
@@ -2037,7 +2102,7 @@ impl ParallelRun {
         h.push_str(&format!(
             "<p class=\"mut\">{} Agreement between the two systems is not a label: errors both \
              make are invisible here.</p><p class=\"mut\">{}</p>",
-            esc(&self.hold_text()),
+            esc(&self.hold(true)),
             esc(&self.licence)
         ));
         // Points and key.
@@ -2124,10 +2189,12 @@ impl ParallelRun {
             "<h2>Workbooks</h2><table><tr><th>Workbook</th><th>Version</th>\
                     <th>Rows</th><th>Key-sheet rows</th><th>Paired</th><th>Compared</th></tr>",
         );
+        // A workbook's name takes its direction from its first letter (an Arabic one reads
+        // right to left, its extension last), as the results report's names do.
         for w in &self.workbooks {
             h.push_str(&format!(
-                "<tr{}><td>{}</td><td>{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
-                 <td class=\"n\">{}</td><td>{}</td></tr>",
+                "<tr{}><td dir=\"auto\">{}</td><td>{}</td><td class=\"n\">{}</td>\
+                 <td class=\"n\">{}</td><td class=\"n\">{}</td><td>{}</td></tr>",
                 if w.in_scope { "" } else { " class=\"hi\"" },
                 esc(&w.file),
                 esc(&w.form),
@@ -2159,6 +2226,14 @@ impl ParallelRun {
             c.differ,
             c.differ_pending
         ));
+        if !self.disagreements.is_empty() {
+            h.push_str(
+                "<p class=\"mut\">Answers: a letter is the option marked; BLANK, no mark; \
+                 MULTI:AC, more than one option marked (here A and C); UNREADABLE, a row that \
+                 could not be read. A ? before our answer means it is not decided yet: it waits \
+                 in Review.</p>",
+            );
+        }
         for (title, differ) in [
             ("Differences to adjudicate", true),
             (
@@ -2181,17 +2256,23 @@ impl ParallelRun {
                  <th>Bubble row as scanned</th></tr>",
                 esc(title)
             ));
+            // The booklet's file name and the student number each keep their own direction.
             for d in rows {
                 h.push_str(&format!(
-                    "<tr class=\"hi\"><td>{}</td><td>{}</td><td class=\"n\">{}</td><td><b>{}</b>\
-                     </td><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                    esc(&d.page),
+                    "<tr class=\"hi\"><td>{}</td><td><bdi>{}</bdi></td><td class=\"n\">{}</td>\
+                     <td><b>{}</b></td><td><b>{}</b></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    booklet_html(&d.page),
                     esc(&d.student),
                     d.question,
                     esc(&d.remark),
                     esc(&d.ours),
                     esc(&d.status),
-                    esc(&d.findings),
+                    esc(&findings_words(
+                        &d.findings
+                            .split(", ")
+                            .filter(|f| !f.is_empty())
+                            .collect::<Vec<_>>()
+                    )),
                     d.crop.as_ref().map(crop_svg).unwrap_or_default()
                 ));
             }
@@ -2239,11 +2320,11 @@ impl ParallelRun {
         for s in &self.students {
             let differs = !s.equals_remark();
             h.push_str(&format!(
-                "<tr{}><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
-                 <td class=\"n\">{} / {}{}</td><td class=\"n\">{}{}</td><td class=\"n\">{}</td>\
-                 <td>{}</td><td>{}</td><td>{}</td></tr>",
+                "<tr{}><td>{}</td><td><bdi>{}</bdi></td><td><bdi>{}</bdi></td><td>{}</td>\
+                 <td>{}</td><td class=\"n\">{} / {}{}</td><td class=\"n\">{}{}</td>\
+                 <td class=\"n\">{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 if differs { " class=\"hi\"" } else { "" },
-                esc(&s.label),
+                booklet_html(&s.label),
                 esc(&s.our_id),
                 esc(&s.remark_id),
                 esc(&s.how),
@@ -2292,7 +2373,7 @@ impl ParallelRun {
                     esc(d.kind.describe()),
                     esc(&d.booklet),
                     esc(&d.our_id),
-                    esc(&d.our_flags.join(", ")),
+                    esc(&findings_words(&d.our_flags)),
                     esc(&d.remark_row),
                     esc(&d.remark_id),
                     esc(&d.detail)
@@ -2325,7 +2406,7 @@ impl ParallelRun {
                     .join(", ");
                 if let Some(rp) = &k.reported {
                     h.push_str(&format!(
-                        "<tr><td>{}</td><td>{}</td><td>Remark reported</td><td></td>\
+                        "<tr><td dir=\"auto\">{}</td><td>{}</td><td>Remark reported</td><td></td>\
                          <td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
                          <td></td><td class=\"n\">{}</td><td class=\"n\">{}</td></tr>",
                         esc(&k.workbook),
@@ -2350,17 +2431,19 @@ impl ParallelRun {
                 }
                 for (what, st) in lines {
                     h.push_str(&format!(
-                        "<tr{}><td>{}</td><td></td><td>{what}</td><td class=\"n\">{}</td>\
+                        "<tr{}><td>{}</td><td></td><td>{what}</td>\
                          <td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
                          <td class=\"n\">{}</td><td class=\"n\">{}</td><td class=\"n\">{}</td>\
-                         </tr>",
+                         <td class=\"n\">{}</td></tr>",
                         if what.contains("without") {
                             " class=\"hi\""
                         } else {
                             ""
                         },
+                        // The workbook's name in its own direction, the rows after it left to
+                        // right.
                         if k.reported.is_none() && what.contains("every") {
-                            esc(&format!("{} ({rows})", k.workbook))
+                            format!("<bdi>{}</bdi> ({})", esc(&k.workbook), esc(&rows))
                         } else {
                             String::new()
                         },
@@ -2516,5 +2599,151 @@ mod tests {
         assert!(!same_id("221000001", false, "0221000001"));
         assert!(same_id("2210000001", false, "2210000001"));
         assert!(!same_id("", true, "2210000001"));
+    }
+
+    #[test]
+    fn an_arabic_exam_title_and_workbook_name_keep_their_neighbours_in_place() {
+        // An Arabic title would pull the version count beside it into its own right-to-left
+        // run ('CS 211 2 · اختبار تجريبي version(s)'); an Arabic workbook name would put its
+        // extension before its first word, and turn the rows named after it right to left,
+        // their closing brackets first.
+        let workbook = "نتائج تجريبية.xlsx";
+        let run = ParallelRun {
+            exam: "CS 211 اختبار تجريبي".into(),
+            forms: vec!["A".into(), "B".into()],
+            questions: 20,
+            import: RemarkImport {
+                questions: 20,
+                versions: Vec::new(),
+                workbooks: Vec::new(),
+                key_sheet_rows: Vec::new(),
+                notes: Vec::new(),
+            },
+            workbooks: vec![WorkbookScope {
+                file: workbook.into(),
+                form: "A".into(),
+                rows: 3,
+                key_sheets: 0,
+                paired: 3,
+                in_scope: true,
+            }],
+            key_differences: Vec::new(),
+            points_differences: Vec::new(),
+            maximum_differences: Vec::new(),
+            queued: None,
+            licence: String::new(),
+            pairs: Vec::new(),
+            questions_rows: Vec::new(),
+            students: Vec::new(),
+            identity: Vec::new(),
+            key_sheets: vec![KeySheetEffect {
+                workbook: workbook.into(),
+                rows: vec![(4, "•••••••000".into(), KeySheetKind::RepeatedDigitId)],
+                possible: Vec::new(),
+                reported: None,
+                with: ClassStats::default(),
+                without: ClassStats::default(),
+                without_possible: None,
+            }],
+            disagreements: Vec::new(),
+            counts: Counts::default(),
+            remark_refs: Vec::new(),
+        };
+        let h = run.html();
+        assert!(h.starts_with("<!doctype html><html lang=\"en\" dir=\"ltr\">"));
+        assert!(
+            h.contains("<bdi>CS 211 اختبار تجريبي</bdi> · 2 version(s) · "),
+            "{h}"
+        );
+        assert!(
+            h.contains(&format!("<td dir=\"auto\">{workbook}</td>")),
+            "{h}"
+        );
+        assert!(
+            h.contains(&format!(
+                "<td><bdi>{workbook}</bdi> (row 4 (ID •••••••000))</td>"
+            )),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn an_arabic_booklet_file_name_keeps_its_brackets_in_place() {
+        // A file name with a number in brackets, as a second copy of a scan gets, would split
+        // its brackets between the two directions:
+        // 'Booklet 0001 (ورقة (2).png page 1)' would read 'Booklet 0001 (2) ورقة).png page 1)'.
+        let label = "Booklet 0001 (ورقة (2).png page 1)";
+        let id = "9900000001";
+        let run = ParallelRun {
+            exam: "CS 211".into(),
+            forms: vec!["A".into()],
+            questions: 20,
+            import: RemarkImport {
+                questions: 20,
+                versions: Vec::new(),
+                workbooks: Vec::new(),
+                key_sheet_rows: Vec::new(),
+                notes: Vec::new(),
+            },
+            workbooks: Vec::new(),
+            key_differences: Vec::new(),
+            points_differences: Vec::new(),
+            maximum_differences: Vec::new(),
+            queued: None,
+            licence: String::new(),
+            pairs: Vec::new(),
+            questions_rows: Vec::new(),
+            students: vec![StudentRow {
+                booklet: 0,
+                label: label.into(),
+                our_id: id.into(),
+                remark_id: id.into(),
+                form: "A".into(),
+                how: "student ID".into(),
+                graded: true,
+                ours: omr_scoring::exact(19, 1),
+                max: omr_scoring::exact(20, 1),
+                settled: true,
+                pending: Vec::new(),
+                ours_if_remark: omr_scoring::exact(19, 1),
+                answers_only: omr_scoring::exact(19, 1),
+                remark: Some(omr_scoring::exact(20, 1)),
+                remark_possible: Some(omr_scoring::exact(20, 1)),
+                grade_ours: "A+".into(),
+                grade_remark: "A+".into(),
+            }],
+            identity: Vec::new(),
+            key_sheets: Vec::new(),
+            disagreements: vec![Disagreement {
+                pair: 0,
+                agreement: Agreement::Differ,
+                question: 3,
+                remark: "B".into(),
+                remark_answer: RemarkAnswer::Option(1),
+                remark_row: "results.xlsx row 4".into(),
+                ours: "C".into(),
+                status: "auto".into(),
+                page: label.into(),
+                student: id.into(),
+                findings: String::new(),
+                crop: None,
+            }],
+            counts: Counts::default(),
+            remark_refs: Vec::new(),
+        };
+        let h = run.html();
+        let booklet = "<td>Booklet 0001 (<bdi>ورقة (2).png</bdi> page 1)</td>";
+        assert!(
+            h.contains(&format!(
+                "{booklet}<td><bdi>{id}</bdi></td><td class=\"n\">3</td>"
+            )),
+            "{h}"
+        );
+        assert!(
+            h.contains(&format!(
+                "{booklet}<td><bdi>{id}</bdi></td><td><bdi>{id}</bdi></td>"
+            )),
+            "{h}"
+        );
     }
 }

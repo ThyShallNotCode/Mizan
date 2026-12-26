@@ -289,6 +289,12 @@ fn every_entity_round_trips_through_a_reopened_project() {
             })?;
             tx.put_score_run(&ex, &run, &me)?;
             assert!(!tx.put_score_run(&ex, &run, &me)?); // idempotent by Run ID
+            // It is the same run whatever the order of its rows; other results are refused.
+            let mut again = run.clone();
+            again.students.reverse();
+            assert!(!tx.put_score_run(&ex, &again, &me)?);
+            again.students[0].overridden = true;
+            assert!(tx.put_score_run(&ex, &again, &me).is_err());
             tx.record_export(
                 &ExportRecord {
                     export_id: "x-1".into(),

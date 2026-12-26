@@ -42,6 +42,8 @@ i-slint-backend-testing.workspace = true
 omr-sim.workspace = true
 omr-recog.workspace = true
 omr-forms.workspace = true
+# An exam whose store refuses a change, as on a full disk (tests/req_gui_workflow.rs). Dev-only.
+omr-store.workspace = true
 image.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true

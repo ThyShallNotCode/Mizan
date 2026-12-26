@@ -76,7 +76,7 @@ pub fn l14_cancel_mode_unset() -> LintFinding {
         rule: LintRule::L14,
         level: LintLevel::Block,
         page: None,
-        message: "cancel_mode is unset. Fix: choose erase_only, cross_cancels or fill_cancels_check explicitly; there is no default because a wrong default changes scores (§8.8).".into(),
+        message: "cancel_mode is unset. Fix: choose EraseOnly, CrossCancels or FillCancelsCheck explicitly; there is no default because a wrong default changes scores (§8.8).".into(),
     }
 }
 
@@ -430,5 +430,23 @@ mod tests {
             f.iter().all(|x| x.message.contains("Fix:")),
             "R10 remediation text"
         );
+    }
+
+    #[test]
+    fn l14_names_the_values_a_spec_takes() {
+        let f = l14_cancel_mode_unset();
+        assert_eq!((f.rule, f.level), (LintRule::L14, LintLevel::Block));
+        assert!(f.message.contains("Fix:"), "{}", f.message);
+        // spelled as a spec file spells them: `"cancel_mode": "EraseOnly"`
+        for mode in [
+            CancelMode::EraseOnly,
+            CancelMode::CrossCancels,
+            CancelMode::FillCancelsCheck,
+        ] {
+            let spelled = serde_json::to_value(mode).unwrap();
+            let spelled = spelled.as_str().unwrap();
+            assert!(f.message.contains(spelled), "{spelled}: {}", f.message);
+        }
+        assert!(!f.message.contains("erase_only"), "{}", f.message);
     }
 }

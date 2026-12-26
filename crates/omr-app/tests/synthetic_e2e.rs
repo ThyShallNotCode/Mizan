@@ -6,6 +6,8 @@
 //! and in shuffled and reversed input order; A4: rescoring after a review action and after a
 //! key change, timed.
 
+mod common;
+
 use omr_app::exam::{self, CloDefinition, CloMapping, DomainLetter, OutcomeSetup, RosterStudent};
 use omr_app::model::ResponseStatus;
 use omr_app::{
@@ -155,6 +157,7 @@ fn definition() -> ExamDefinition {
 }
 
 fn grade(def: &ExamDefinition, inputs: &[PathBuf], out: &Path, threads: usize) -> ExamProject {
+    common::private_key_dir();
     let opts = GradeOptions {
         threads,
         project_dir: Some(out.join("project.omrproj")),
@@ -717,6 +720,7 @@ fn req_a4_rescoring_is_incremental_and_fast() {
     // chunk, so it stays near the rescoring cost. Measured end to end at the same size and
     // reported beside the rescoring figure the A4 budget applies to.
     let pkg = tempfile::tempdir().unwrap();
+    common::private_key_dir();
     let st = omr_app::store::StoreWriter::create(
         &pkg.path().join("exam.omrproj"),
         &def,
@@ -853,6 +857,15 @@ fn req_a10_corrupt_inputs_inferred_key_and_view_models() {
     assert!(csv.contains("KEY INFERRED"));
     let html = String::from_utf8(read(&out.join("report-INFERRED.html"))).unwrap();
     assert!(html.contains("KEY INFERRED"));
+    // The banner says it in words: no exception code, no program's name for the key's source.
+    for (f, t) in [
+        ("results-INFERRED.csv", &csv),
+        ("report-INFERRED.html", &html),
+    ] {
+        for jargon in ["SCO-003", "inferred_key", "modal"] {
+            assert!(!t.contains(jargon), "{f} says {jargon}");
+        }
+    }
     // The inferred key is each form's modal confident response (checked against the truth:
     // the simulated students answer at random, so this is the mode, not the real key).
     let truth: Vec<PageTruth> =

@@ -22,14 +22,30 @@ export global App {
     in property <string> user-role;
     in property <string> user-initials;
     in property <string> engine;
+    // which build of Mizan this is (Settings · About): its version, then "test build" for a test
+    // build, and its commit or "built from source"
+    in property <string> build;
+    // a test build, one the university has not signed: the window's title and a mark in the rail
+    // say so
+    in property <bool> test-build;
+    out property <string> window-title: self.test-build ? "Mizan (test build)" : "Mizan";
     in property <string> workspace;
+    // the exams folder named whole, `~` for the home folder (Settings · About); "" when none is
+    // open. The status bar shows `workspace`, shortened when long
+    in property <string> workspace-path;
     // invented demo data (`--demo`): a banner on every screen says so
     in property <bool> demo;
     // where the data comes from (Settings · About)
     in property <string> data-note;
+    // the folder of Mizan's own data on this computer: the settings and this computer's signing
+    // key (Settings · About Mizan), or that this account has none
+    in property <string> data-folder;
     // last command result, e.g. "Recorded Q17: B" or a validation error
     in property <string> message;
     in property <Tone> message-tone: Tone.neutral;
+    // a command that reads or writes files runs (said on the status line as it starts): its
+    // button and the buttons like it wait
+    in property <bool> busy;
     // the window has file dialogs (the desktop app; not headless tests or screenshots): path
     // fields offer Browse… beside the typed path
     in property <bool> can-browse;
@@ -38,6 +54,9 @@ export global App {
     // the file manager's verb on this system ("Show in Explorer" on Windows, "Show in Finder" on
     // a Mac; Rust sets it)
     in property <string> reveal-label;
+    // the window can start the demo in a window of its own (the desktop app, outside the demo):
+    // an empty exams folder offers it
+    in property <bool> can-demo;
     // an exams folder is open (Settings shows it, with Change… and the file manager)
     in property <bool> has-workspace;
     // settings: each applies at once and is saved for the next start
@@ -61,6 +80,11 @@ export global App {
     // counted up when the keyboard goes back to the window from a control that went away (the
     // notice's buttons, the close dialog's): the review canvas takes it on Review
     in-out property <int> keys-back;
+    // counted up for each PageUp, PageDown, Home and End that no control took: the screen's
+    // main list scrolls at once a page up (-1 in `scroll-dir`), a page down (1), to its top (-2)
+    // or to its end (2); its selection stays
+    in property <int> scroll-dir;
+    in property <int> scroll-tick;
     // closing the window while a run is in progress asks first: what runs, and whether the
     // window waits for a cancelled run to stop
     in property <bool> close-open;
@@ -83,10 +107,13 @@ export global App {
     // and close once it has stopped (a run being saved: close once it is saved)
     callback close-action(int);
     // shows a folder in the system's file manager: "exam" (the current exam's folder),
-    // "exports" (the same folder, where its exports are written) or "workspace"
+    // "exports" (the same folder, where its exports are written), "workspace" or "data" (the
+    // folder of Mizan's own data)
     callback reveal(string);
     // the folder dialog for another exams folder; what is chosen opens
     callback open-workspace();
+    // starts the demo, invented exams in a second window; this window and its folder stay
+    callback open-demo();
     // reads the exams folder again (F5)
     callback refresh();
     // a command the shell forwards but the demo backend does not model (e.g. "New exam")
@@ -94,12 +121,20 @@ export global App {
     // a path field's Browse… or Folder… button: opens the file dialog of that field
     // ("new-scans", "setup-key", …); what is picked fills the field
     callback browse(string);
-    // global keys (Ctrl+1..6, Ctrl+0/Ctrl+comma, Escape): the text, then Ctrl, Shift, Alt and
-    // Meta held; returns true when handled
-    callback key(string, bool, bool, bool, bool) -> bool;
+    // global keys (Ctrl+1..6, Ctrl+0/Ctrl+comma, Escape, F1, F5, PageUp, PageDown, Home, End):
+    // the text, then Ctrl, Shift, Alt and Meta held, then whether the system repeats the press
+    // because the key is held down; returns true when handled
+    callback key(string, bool, bool, bool, bool, bool) -> bool;
 }
 
 // ------------------------------------------------------------------------------- shortcuts
+
+// A line of Settings' review keymap: what the keys do, the keys and a note ("" for none)
+export struct KeymapLine {
+    action: string,
+    keys: string,
+    note: string,
+}
 
 // The keys of each shortcut the window names, as this system writes them: "Ctrl+D" on Windows
 // and Linux, "⌘D" on a Mac (where Slint gives the Command key as Ctrl). Rust sets every one at
@@ -114,6 +149,7 @@ export global Shortcuts {
     in property <string> ctrl-comma;
     in property <string> ctrl-d;
     in property <string> ctrl-e;
+    in property <string> ctrl-f;
     in property <string> ctrl-k;
     in property <string> ctrl-m;
     in property <string> ctrl-n;
@@ -124,6 +160,8 @@ export global Shortcuts {
     in property <string> ctrl-u;
     in property <string> ctrl-z;
     in property <string> shift-enter;
+    // Settings' review keymap, top to bottom: every key this backend takes, in these words
+    in property <[KeymapLine]> keymap;
 }
 
 // ------------------------------------------------------------------------------- exams
@@ -263,6 +301,10 @@ export global ExamsVM {
     callback close-drawer();
     // another exams folder can be opened and the folder read again (not the demo)
     in property <bool> can-open-workspace;
+    // the exam folders of the folder that could not be read (damaged, or saved by a newer
+    // version), each named with why and what to do; "" when every one was read. They are never
+    // rows, so none of them opens.
+    in property <string> unreadable;
     // the New-exam card (G-3): the files the instructor gives and the values typed over the
     // proposed ones; Rust proposes every value from the evidence, each with its source, and
     // grades exactly what the card shows
@@ -447,6 +489,9 @@ export global SetupVM {
     // replace the whole key from a key file (CSV, TSV, any layout `omr grade` reads)
     in-out property <bool> key-open;
     in-out property <string> key-path;
+    // why the bar's file was refused, under its buttons and as its field's description (the
+    // same for the key sheets, the roster and the CLO file); "" when typed in again
+    in-out property <string> key-error;
     in property <bool> can-replace-key;
     callback replace-key(string);
     // the key read from the instructor's filled answer sheets (§10.1): never auto-accepted,
@@ -454,6 +499,7 @@ export global SetupVM {
     in property <bool> can-read-keysheets;
     in-out property <bool> ks-bar-open;
     in-out property <string> ks-path;
+    in-out property <string> ks-error;
     in property <bool> has-keysheets;
     in-out property <bool> ks-open;
     in property <string> ks-source;
@@ -492,10 +538,12 @@ export global SetupVM {
     in property <string> roster-status;
     in-out property <bool> roster-open;
     in-out property <string> roster-path;
+    in-out property <string> roster-error;
     callback set-roster(string);
     // imported item → CLO rows waiting for approval (§11.2), and a CLO file to replace them
     in property <int> mappings-proposed;
     in-out property <string> clo-path;
+    in-out property <string> clo-error;
     callback approve-mappings();
     callback replace-clos(string);
     callback select-cell(int, int);
@@ -573,6 +621,8 @@ export global RemarkVM {
     in-out property <bool> setup-open;
     in-out property <string> path;
     in-out property <string> points-path;
+    // why the workbooks could not be read, under the fields ("" when typed in again)
+    in-out property <string> read-error;
     in property <bool> has;
     in property <bool> refused;
     in property <string> refusal;
@@ -607,6 +657,8 @@ export global RemarkVM {
     in-out property <bool> cmp-bar;
     in-out property <bool> cmp-open;
     in-out property <string> cmp-path;
+    // why the comparison could not run, under the bar's buttons ("" when typed in again)
+    in-out property <string> cmp-error;
     in property <bool> cmp-has;
     in property <string> banner;
     in property <bool> cmp-refused;
@@ -668,6 +720,9 @@ export global ScanVM {
     in property <string> source;
     in property <string> device;
     in property <bool> running;
+    // the status bar's pill: Recognising, Paused, Failed, Cancelled or Idle
+    in property <string> state-text: "Idle";
+    in property <Tone> state-tone: Tone.neutral;
     in property <float> pps;
     in property <float> pps-max: 120;
     in property <float> pps-floor: 40;
@@ -703,8 +758,11 @@ export global ScanVM {
     in property <int> review-open;
     // a capture agent runs the batch (Pause and Stop); file imports cannot be paused
     in property <bool> pausable;
-    // a new exam being graded can be cancelled (nothing is saved): the bar asks first
+    // a new exam being graded can be cancelled (nothing is saved), a roster being matched
+    // stopped (the exam keeps the roster it had): the bar asks first
     in property <bool> can-cancel;
+    // the run to stop matches a roster (else it grades a new exam)
+    in property <bool> cancel-roster;
     in-out property <bool> cancel-confirm;
     callback cancel-job();
     // adding a later batch (another section, another day) to this exam, §8.1
@@ -712,6 +770,8 @@ export global ScanVM {
     in property <string> add-note;
     in-out property <bool> add-open;
     in-out property <string> add-path;
+    // why the batch could not be added, under the bar's buttons ("" when typed in again)
+    in-out property <string> add-error;
     callback add-scans(string);
     callback toggle-pause();
     callback open-review();
@@ -778,12 +838,17 @@ export struct ContactTile {
 export struct Candidate {
     rank: int,
     name: string,
+    // the name has an Arabic letter, which the Arabic face draws
+    name-arabic: bool,
     name-ar: string,
     student-id: string,
     national-id: string,
     meta: string,
     posterior: string,
     channels: [KV],
+    // what the row's lines show, said after its label: the student number, the national ID, the
+    // section, campus and seat, and whether each channel agrees
+    description: string,
     suggested: bool,
     selected: bool,
 }
@@ -793,13 +858,23 @@ export global ReviewVM {
     in property <int> resolved;
     in property <int> total;
     in property <[QueueEntry]> queue;
-    in property <length> selected-y;
+    // the queue row that stands for the item on show: its own, or its folded group's header (-1
+    // for none)
+    in property <int> selected-row: -1;
+    // the queue stays where the reviewer left it (a group header clicked) until another item is
+    // chosen, which it then shows
+    in-out property <bool> hold-scroll;
     in property <bool> has-item;
+    // the item on show, by its exam and its id ("" for none): a new one opens the decision pane
+    // at its top
+    in property <string> item-key;
     // false for an item with no scan behind it (an exam-level notice): no paper, view chips or
     // rescan action
     in property <bool> has-scan: true;
     // item: 0 mark, 1 blind verify, 2 identity, 3 notice
     in property <int> kind;
+    // a mark item that asks for the booklet's version: its options are the version letters
+    in property <bool> version-item;
     in property <string> code;
     in property <string> code-title;
     in property <string> sub-reason;
@@ -809,6 +884,8 @@ export global ReviewVM {
     in property <image> crop;
     in property <image> original;
     in property <bool> has-original;
+    // the item shows overlays, which Space turns on and off: not a blind item or a notice
+    in property <bool> has-overlays;
     in property <float> crop-w;
     in property <float> crop-h;
     in property <[BubbleVM]> bubbles;
@@ -821,8 +898,16 @@ export global ReviewVM {
     in property <string> suggestion-word;
     in property <string> suggestion-source;
     in property <string> suggestion-detail;
+    // the detail names a candidate in Arabic letters, which the Arabic face draws
+    in property <bool> suggestion-arabic;
     in property <string> suggestion-tag;
     in property <[ChipVM]> options;
+    // options six to ten, on a row of their own: the decision pane's column holds five chips a
+    // row
+    in property <[ChipVM]> options-more;
+    // the options are labelled in Arabic letters (أ ب ج د …), which the Arabic face draws: the
+    // faces of the chips' letters and keys have none
+    in property <bool> arabic-labels;
     in property <[ChipVM]> specials;
     // the decision overrides the suggestion: a reason code is required (§13.4)
     in property <bool> reason-needed;
@@ -835,6 +920,8 @@ export global ReviewVM {
     callback use-student(string);
     in property <[Candidate]> candidates;
     in property <[ContactTile]> contact;
+    // the open items of the group, which Apply to group confirms (the sheet shows the first few)
+    in property <int> contact-total;
     in property <string> contact-caption;
     in property <string> read-id;
     in property <string> boxes-read;
@@ -867,6 +954,8 @@ export global ReviewVM {
     // an empty queue: what it means ("Lane clear") and why (the exam is being graded, …)
     in property <string> empty-title;
     in property <string> empty-text;
+    // a cleared lane: the other lanes that still have open items (indices into lanes)
+    in property <[int]> other-lanes;
     // incremented by Rust on "/" or Ctrl+F: the review screen focuses the roster search
     in property <int> search-request;
     callback select-lane(int);
@@ -879,6 +968,8 @@ export global ReviewVM {
     callback choose-reason(int);
     callback choose-candidate(int);
     callback accept();
+    // the reviewer changed the note: a warning that asked for it goes once it says why
+    callback note-edited();
     callback apply-group();
     callback defer();
     callback escalate();
@@ -890,9 +981,9 @@ export global ReviewVM {
     callback zoom-by(int);
     callback toggle-help();
     callback search(string);
-    // a key on the review canvas: the text, then Ctrl, Shift, Alt and Meta held; returns true
-    // when handled
-    callback key(string, bool, bool, bool, bool) -> bool;
+    // a key on the review canvas: the text, then Ctrl, Shift, Alt and Meta held, then whether
+    // the system repeats the press because the key is held down; returns true when handled
+    callback key(string, bool, bool, bool, bool, bool) -> bool;
 }
 
 // ------------------------------------------------------------------------------- results
@@ -933,6 +1024,10 @@ export struct ItemRow {
     stability-kind: int,
     selected: bool,
     label: string,
+    // the selected row's flag under the table, whole: "Q07 · Top group prefers C · SCO-002
+    // (proposed)" ("" no flag), and its stability in words ("" none)
+    flag-full: string,
+    stability-note: string,
 }
 
 export struct CheckRow {
@@ -967,13 +1062,19 @@ export global ResultsVM {
     in property <[int]> histogram-counts;
     in property <float> pass-mark: 60;
     in property <float> mean-pct;
+    // a student has a score: there is a mean, which the histogram marks (▲)
+    in property <bool> has-mean;
     in property <float> sem-pct;
     in property <string> histogram-caption;
+    // the counts the bars draw, for a screen reader: "0 to 5 %: 0 students · 5 to 10 %: 2 · …"
+    in property <string> histogram-description;
     in property <[ItemRow]> items;
     in property <[string]> option-labels;
     in property <[CheckRow]> readiness;
     in property <bool> release-blocked;
     in property <string> release-reason;
+    // the results are released and nothing changed since: releasing again waits for a change
+    in property <bool> released;
     // exports (§16.3): every file next to the project, and the Blackboard grade-center upload
     in property <bool> can-export;
     // the exports in the exam's folder were written before a later change ("": they are
@@ -984,6 +1085,10 @@ export global ResultsVM {
     in-out property <bool> export-open;
     // the release confirmation (§13.4): opened by "Release results…", confirmed by Release
     in-out property <bool> release-open;
+    // what the last export or release did, or why it failed, whole under the open bar's
+    // buttons ("" when a bar opens)
+    in-out property <string> action-result;
+    in-out property <Tone> action-tone: Tone.neutral;
     in property <string> release-note;
     in-out property <string> blackboard-column;
     callback export-all();
@@ -992,7 +1097,11 @@ export global ResultsVM {
     in-out property <bool> grade-table;
     // the item row selected, by its question label ("Q03", "B-Q03"; "" none)
     in property <string> selected-q;
+    // its place in `items` (-1 none)
+    in property <int> selected-index: -1;
     callback select-item(string);
+    // ↑ / ↓ in the item table: the row before or after the selected one
+    callback move-selection(int);
     callback release();
     callback what-if();
     callback check-action(int);
@@ -1039,8 +1148,6 @@ export struct B1Row {
     actual: string,
     comment: string,
     comment-tone: Tone,
-    // text lines the tallest cell wraps to (1–4); sets the row height
-    lines: int,
 }
 
 export global OutcomesVM {

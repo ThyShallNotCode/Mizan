@@ -7,10 +7,11 @@
 mod fixture;
 
 use fixture::*;
+use omr_report::text::is_canonical_number;
 use omr_report::{
     AbetSummary, CourseInput, Headers, HtmlReport, ItemAnalysis, Language, Tp154, Tp154Labels,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 fn golden(name: &str, actual: &[u8]) {
@@ -67,24 +68,24 @@ fn req_a8_results_csv_letters_on_the_saudi_scale() {
     golden("results_en.csv", &out);
     let text = String::from_utf8(out[3..].to_vec()).unwrap();
     // IDs are quoted text; names are formula-guarded; commas quoted.
-    assert!(text.contains("\"220000001\",Sara Al-Harbi,\"101\",1,A,scored,10.00,10.00,100.00,A+,أ+,5.00,4.00,A,B,C,D,A\r\n"));
+    assert!(text.contains("\"220000001\",,Sara Al-Harbi,,\"101\",1,A,scored,10.00,10.00,100.00,A+,أ+,5.00,4.00,A,B,C,D,A\r\n"));
     assert!(text.contains("'@Noura Test"));
     assert!(text.contains("\"Omar Saleh, Jr.\""));
     let rows = csv_rows(&out);
     assert_eq!(
-        rows[0][..13].join("|"),
-        "Student ID|Name|Section|Booklet|Form|Status|Raw score|Maximum|Percent|Letter|Letter (Arabic)|GPA (5)|GPA (4)"
+        rows[0][..15].join("|"),
+        "Student ID|ID read on the sheet|Name|Name (Arabic)|Section|Booklet|Form|Status|Raw score|Maximum|Percent|Letter|Letter (Arabic)|GPA (5)|GPA (4)"
     );
-    assert_eq!(rows[0][13..].join(" "), "Q1 Q2 Q3 Q4 Q5");
+    assert_eq!(rows[0][15..].join(" "), "Q1 Q2 Q3 Q4 Q5");
     let pick = |id: &str| {
         let r = row(&rows, id);
         (
-            r[5].clone(),
-            r[8].clone(),
-            r[9].clone(),
+            r[7].clone(),
             r[10].clone(),
             r[11].clone(),
             r[12].clone(),
+            r[13].clone(),
+            r[14].clone(),
         )
     };
     let s = |a: &str, b: &str, c: &str, d: &str, e: &str, f: &str| {
@@ -123,10 +124,10 @@ fn req_a8_results_csv_letters_on_the_saudi_scale() {
     );
     assert_eq!(pick("220000007"), s("absent_excused", "", "", "", "", ""));
     // Master-space positional responses (form B is mapped back to master order).
-    assert_eq!(row(&rows, "220000003")[13..].join(" "), "A B C D B");
-    assert_eq!(row(&rows, "220000004")[13..].join("|"), "A|B|C||AC");
-    assert_eq!(row(&rows, "220000006")[13..].join("|"), "A|?|C|D|A");
-    assert_eq!(row(&rows, "220000007")[13..].join(""), "");
+    assert_eq!(row(&rows, "220000003")[15..].join(" "), "A B C D B");
+    assert_eq!(row(&rows, "220000004")[15..].join("|"), "A|B|C||AC");
+    assert_eq!(row(&rows, "220000006")[15..].join("|"), "A|?|C|D|A");
+    assert_eq!(row(&rows, "220000007")[15..].join(""), "");
 }
 
 #[test]
@@ -139,7 +140,64 @@ fn results_csv_in_arabic() {
     golden("results_ar.csv", &out);
     let rows = csv_rows(&out);
     assert_eq!(rows[0][0], "الرقم الجامعي");
-    assert_eq!(rows[0][9], "التقدير");
+    assert_eq!(rows[0][11], "التقدير");
+}
+
+#[test]
+fn the_results_and_the_report_carry_the_arabic_name_beside_the_name() {
+    // A roster gives both names, or the Arabic name alone: the results keep each in a column of
+    // its own, and the report shows them in one cell, the Arabic name marked as Arabic.
+    let f = fixture();
+    let mut info = students();
+    for (id, name, arabic) in [
+        ("220000001", Some("Reem Example"), "ريم المثال"),
+        ("220000002", None, "هند النموذج"),
+    ] {
+        let i = info.get_mut(&omr_model::StudentKey(id.into())).unwrap();
+        i.name = name.map(str::to_owned);
+        i.name_ar = Some(arabic.into());
+    }
+    let mut t = omr_report::ResultsTable::from_run(
+        meta(),
+        &f.run,
+        &f.matrix,
+        &f.scale,
+        &omr_scoring::RoundingPolicy::default(),
+        &info,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    t.write_csv(&mut out).unwrap();
+    let rows = csv_rows(&out);
+    assert_eq!(
+        rows[0][..5].join("|"),
+        "Student ID|ID read on the sheet|Name|Name (Arabic)|Section"
+    );
+    assert_eq!(
+        row(&rows, "220000001")[2..5].join("|"),
+        "Reem Example|ريم المثال|101"
+    );
+    assert_eq!(row(&rows, "220000002")[2..5].join("|"), "|هند النموذج|101");
+    assert_eq!(row(&rows, "220000005")[2..5].join("|"), "خالد||101");
+    let h = HtmlReport {
+        results: &t,
+        ..html_report(&f)
+    }
+    .render();
+    for cell in [
+        "<td dir=\"auto\">Reem Example · <span lang=\"ar\" dir=\"auto\">ريم المثال</span></td>",
+        "<td dir=\"auto\"><span lang=\"ar\" dir=\"auto\">هند النموذج</span></td>",
+        "<td dir=\"auto\">خالد</td>",
+    ] {
+        assert!(h.contains(cell), "the report misses {cell}");
+    }
+    t.meta.language = Language::Ar;
+    let mut out = Vec::new();
+    t.write_csv(&mut out).unwrap();
+    assert_eq!(
+        csv_rows(&out)[0][..4].join("|"),
+        "الرقم الجامعي|الرقم المقروء من الورقة|الاسم|الاسم العربي"
+    );
 }
 
 #[test]
@@ -290,6 +348,89 @@ fn req_a9_tp154_a1_and_b1_csv_with_bilingual_headers() {
     assert_eq!(rows[1][0], "Number of Students");
 }
 
+/// What a note or a cell names that its readers cannot read: a section of the design (`§12.1`,
+/// `spec`), a program's name for a value (`GradeConsistent`: a capital inside a word) and, with
+/// `codes`, an exception code (`SCO-032`).
+fn program_words(t: &str, codes: bool) -> Vec<String> {
+    let mut found = Vec::new();
+    if t.contains('§') {
+        found.push("§".to_string());
+    }
+    if codes && t.contains("SCO-") {
+        found.push("SCO-".to_string());
+    }
+    for w in t.split(|c: char| !c.is_alphanumeric()) {
+        let b = w.as_bytes();
+        let lower = b
+            .iter()
+            .skip(1)
+            .take_while(|c| c.is_ascii_lowercase())
+            .count();
+        let camel = b.first().is_some_and(u8::is_ascii_uppercase)
+            && lower > 0
+            && b.get(1 + lower).is_some_and(u8::is_ascii_uppercase);
+        if w == "spec" || camel {
+            found.push(w.to_string());
+        }
+    }
+    found
+}
+
+#[test]
+fn workbook_notes_and_footnotes_are_in_plain_words() {
+    // The item-analysis notes are read beside Remark's item analysis, and the TP-154 tables go
+    // to the quality committee: their notes and footnotes name no section of the design, no
+    // exception code and no program's name for a value, in the normal and the draft B.1.
+    let f = fixture();
+    let meta = meta();
+    let ia = ItemAnalysis {
+        meta: &meta,
+        report: &f.analytics,
+        show_key: false,
+    };
+    let labels = Tp154Labels::default();
+    let tp = Tp154 {
+        meta: &meta,
+        labels: &labels,
+        headers: Headers::Both,
+    };
+    let mut draft = f.b1.clone();
+    draft.draft_watermark = true;
+    let mut found = Vec::new();
+    for s in [
+        ia.items_sheet(),
+        ia.tests_sheet(),
+        tp.a1_sheet(&f.a1),
+        tp.b1_sheet(&f.b1),
+        tp.b1_sheet(&draft),
+    ] {
+        for n in &s.notes {
+            found.extend(
+                program_words(n, true)
+                    .into_iter()
+                    .map(|w| format!("{} note: {w} in {n:?}", s.name)),
+            );
+        }
+        // a flag label in a cell keeps its code, as the Flags sheet's Code column does
+        for c in s.rows.iter().flat_map(|r| &r.cells) {
+            if let omr_report::Cell::Text(t) = c {
+                found.extend(
+                    program_words(t, false)
+                        .into_iter()
+                        .map(|w| format!("{} cell: {w} in {t:?}", s.name)),
+                );
+            }
+        }
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    // A CSV carries no footnote, so its actual levels carry no mark that refers to one.
+    let mut b1 = Vec::new();
+    tp.write_b1_csv(&mut b1, &f.b1).unwrap();
+    let b1 = String::from_utf8(b1).unwrap();
+    assert!(!b1.contains('*'), "{b1}");
+    assert!(b1.contains("Average 91.7%; 83.3% of students ≥ 60.0% (provisional)"));
+}
+
 #[test]
 fn abet_criterion_3_summary_csv() {
     let f = fixture();
@@ -385,10 +526,9 @@ fn abet_small_groups_disclose_no_statistics() {
     }
 }
 
-#[test]
-fn html_report_is_self_contained_and_labelled() {
-    let f = fixture();
-    let report = HtmlReport {
+/// The fixture's HTML report, as the golden holds it.
+fn html_report(f: &Fixture) -> HtmlReport<'_> {
+    HtmlReport {
         results: &f.results,
         scale: &f.scale,
         test: f.analytics.tests.first(),
@@ -396,11 +536,60 @@ fn html_report_is_self_contained_and_labelled() {
         show_key: false,
         clos: Some((&f.attainment, &f.clos)),
         open_exceptions: Some(f.run.exceptions.len()),
-    };
+    }
+}
+
+/// What a reader of the page sees or hears: the text between its tags (the style sheet left
+/// out) and its `aria-label` and `title` attributes, one piece a line.
+fn shown_text(h: &str) -> String {
+    let (a, b) = (h.find("<style>").unwrap(), h.find("</style>").unwrap());
+    let page = format!("{}{}", &h[..a], &h[b..]);
+    let mut out = String::new();
+    let mut rest = page.as_str();
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        out.push('\n');
+        let gt = lt + rest[lt..].find('>').unwrap();
+        let tag = &rest[lt..gt];
+        for attr in ["aria-label=\"", "title=\""] {
+            if let Some(at) = tag.find(attr) {
+                let v = &tag[at + attr.len()..];
+                out.push_str(&v[..v.find('"').unwrap()]);
+                out.push('\n');
+            }
+        }
+        rest = &rest[gt + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The value and the caption of the stat tile labelled `label`.
+fn tile<'a>(h: &'a str, label: &str) -> (&'a str, &'a str) {
+    fn part<'a>(tile: &'a str, class: &str) -> &'a str {
+        let open = format!("<div class=\"{class}\">");
+        let s = &tile[tile.find(&open).unwrap() + open.len()..];
+        &s[..s.find("</div>").unwrap()]
+    }
+    let at = h
+        .find(&format!("<div class=\"k\">{label}</div>"))
+        .unwrap_or_else(|| panic!("no tile labelled {label}"));
+    (part(&h[at..], "v mono"), part(&h[at..], "s"))
+}
+
+#[test]
+fn html_report_is_self_contained_and_labelled() {
+    let f = fixture();
+    let report = html_report(&f);
     let mut out = Vec::new();
     report.write(&mut out).unwrap();
-    golden("report.html", &out);
     let h = String::from_utf8(out).unwrap();
+    // The golden holds the page of any version of the program.
+    let version = concat!("Mizan ", env!("CARGO_PKG_VERSION"));
+    golden(
+        "report.html",
+        h.replace(version, "Mizan {version}").as_bytes(),
+    );
     assert!(h.starts_with("<!DOCTYPE html>\n<html lang=\"en\" dir=\"ltr\">"));
     // No external assets, no scripts.
     for bad in [
@@ -431,9 +620,9 @@ fn html_report_is_self_contained_and_labelled() {
         "HTML escapes, it does not formula-guard"
     );
     // Hand-computed statistics: mean 440/6, median 80, pass 5 of 6.
-    assert!(h.contains(">73.33%<"));
-    assert!(h.contains(">80.00%<"));
-    assert!(h.contains(">83.3%<"));
+    assert!(h.contains(">73.3 %<"));
+    assert!(h.contains(">80 %<"));
+    assert!(h.contains(">83.3 %<"));
     // Distribution: A+ 1, B 3, D 1, F 1.
     assert!(h.contains(
         "aria-label=\"Grade distribution: A+ 1, A 0, B+ 0, B 3, C+ 0, C 0, D+ 0, D 1, F 1\""
@@ -464,4 +653,337 @@ fn html_report_in_arabic_is_rtl() {
     assert!(h.starts_with("<!DOCTYPE html>\n<html lang=\"ar\" dir=\"rtl\">"));
     assert!(h.contains("توزيع التقديرات"));
     assert!(h.contains(">راسب</text>"));
+}
+
+#[test]
+fn html_tile_labels_are_capitals_with_a_lowercase_alpha() {
+    // A style sheet that upper-cases the labels turns α into a capital alpha, read as
+    // "CRONBACH A": the labels are written in capitals instead, α kept, as the window writes
+    // them.
+    let f = fixture();
+    let h = html_report(&f).render();
+    assert!(!h.contains("text-transform:uppercase"));
+    for label in [
+        "STUDENTS",
+        "MEAN",
+        "MEDIAN",
+        "SD",
+        "PASS RATE",
+        "CRONBACH α",
+        "SEM",
+        "OPEN EXCEPTIONS",
+    ] {
+        assert!(
+            h.contains(&format!("<div class=\"k\">{label}</div>")),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn html_report_prints_its_tables_whole() {
+    // Printed, no table is cut at the page's edge: the scrolling boxes let their tables out and
+    // the flag pills wrap. On screen and in print, a question label and a number keep to one
+    // line.
+    let f = fixture();
+    let h = html_report(&f).render();
+    let css = &h[h.find("<style>").unwrap()..h.find("</style>").unwrap()];
+    let (screen, print) = css.split_at(css.find("@media print{").unwrap());
+    assert!(screen.contains("td.num,td.q{white-space:nowrap}"));
+    assert!(print.contains(".scroll{overflow:visible}"));
+    assert!(print.contains("td.flags .pill{white-space:normal;overflow-wrap:anywhere}"));
+    let items = &h[h.find("aria-labelledby=\"items-h\"").unwrap()
+        ..h.find("aria-labelledby=\"res-h\"").unwrap()];
+    // the header row, then one row per item
+    let rows: Vec<&str> = items.split("<tr>").skip(2).collect();
+    assert_eq!(rows.len(), 5);
+    for r in rows {
+        assert!(r.starts_with("<td class=\"q\">Q"), "{r}");
+        assert!(r.contains("<td class=\"flags\">"), "{r}");
+    }
+}
+
+#[test]
+fn html_report_writes_numbers_and_times_as_the_window_does() {
+    let f = fixture();
+    let h = html_report(&f).render();
+    // One percent form, the window's: "72.8 %", never "72.8%".
+    let shown = shown_text(&h);
+    let glued: Vec<&str> = shown
+        .lines()
+        .filter(|l| {
+            l.as_bytes()
+                .windows(2)
+                .any(|w| w[0].is_ascii_digit() && w[1] == b'%')
+        })
+        .collect();
+    assert!(glued.is_empty(), "{glued:?}");
+    // The window's decimals: mean 1, median 0, SD 1, SEM 1.
+    assert_eq!(tile(&h, "MEAN").0, "73.3 %");
+    assert_eq!(tile(&h, "MEDIAN").0, "80 %");
+    assert_eq!(tile(&h, "SD").0, "18.9");
+    assert_eq!(tile(&h, "PASS RATE").0, "83.3 %");
+    assert_eq!(tile(&h, "CRONBACH α").1, "Feldt 95 % CI -1.52–0.88");
+    let sem = tile(&h, "SEM").0;
+    assert_eq!(sem.split_once('.').map(|(_, d)| d.len()), Some(1), "{sem}");
+    // The time as the window writes it; the attribute keeps the RFC 3339 time.
+    assert!(h.contains(
+        "<time class=\"mono\" datetime=\"2026-10-15T09:00:00Z\">2026-10-15 09:00 UTC</time>"
+    ));
+    // Scores in points without trailing zeros, as the Blackboard upload writes them.
+    let res = &h[h.find("aria-labelledby=\"res-h\"").unwrap()..];
+    let scores: Vec<&str> = res
+        .split("<td class=\"num\">")
+        .skip(1)
+        .map(|c| &c[..c.find("</td>").unwrap()])
+        .filter(|c| c.contains(" / "))
+        .collect();
+    assert!(
+        scores.contains(&"10 / 10") && scores.contains(&"8 / 10"),
+        "{scores:?}"
+    );
+    for s in &scores {
+        let (raw, max) = s.split_once(" / ").unwrap();
+        for x in [raw, max] {
+            assert!(
+                is_canonical_number(x) && !(x.contains('.') && x.ends_with('0')),
+                "{s}"
+            );
+        }
+    }
+    assert!(h.contains(" · GPA out of 5</div>"));
+}
+
+#[test]
+fn the_test_summary_and_the_report_name_the_version_of_each_item_set() {
+    let meta = meta();
+    let two = two_versions();
+    assert_eq!(two.tests.len(), 2, "one item set per version");
+    let ia = ItemAnalysis {
+        meta: &meta,
+        report: &two,
+        show_key: false,
+    };
+    let mut out = Vec::new();
+    ia.write_tests_csv(&mut out).unwrap();
+    let rows = csv_rows(&out);
+    assert_eq!(rows[0][..2].join("|"), "Version|Items");
+    let versions: Vec<&str> = rows[1..].iter().map(|r| r[0].as_str()).collect();
+    assert_eq!(versions, ["A", "B"]);
+    // The report's α and SEM are the first item set's, version A's, and say so.
+    let f = fixture();
+    let h = HtmlReport {
+        results: &f.results,
+        scale: &f.scale,
+        test: two.tests.first(),
+        items: Some(&two),
+        show_key: false,
+        clos: None,
+        open_exceptions: None,
+    }
+    .render();
+    let alpha = tile(&h, "CRONBACH α").1;
+    assert!(alpha.starts_with("version A · Feldt 95 % CI "), "{alpha}");
+    assert_eq!(tile(&h, "SEM").1, "version A · raw-score points");
+    // One item set (the fixture's versions share their items): the whole class, no version.
+    let ia = ItemAnalysis {
+        report: &f.analytics,
+        ..ia
+    };
+    let mut out = Vec::new();
+    ia.write_tests_csv(&mut out).unwrap();
+    assert_eq!(csv_rows(&out)[1][0], "All");
+    let h = html_report(&f).render();
+    assert_eq!(tile(&h, "SEM").1, "raw-score points");
+}
+
+#[test]
+fn the_workbook_and_the_report_say_each_status_in_words() {
+    // A faculty member reads each student's status in the workbook and the report in words;
+    // the CSV keeps the codes, for the programs that read it, and the About sheet says which
+    // code is which.
+    let f = fixture();
+    let mut t = f.results.clone();
+    let mut cannot = t.rows.last().unwrap().clone();
+    cannot.status = "not_scorable".into();
+    t.rows.push(cannot);
+    let h = HtmlReport {
+        results: &t,
+        ..html_report(&f)
+    }
+    .render();
+    let words = [
+        ("Provisional", "provisional"),
+        ("Absent (excused)", "absent_excused"),
+        ("Cannot be scored", "not_scorable"),
+    ];
+    for (word, code) in words {
+        let pill = |s: &str| format!("<span class=\"pill warn\">{s}</span>");
+        assert!(h.contains(&pill(word)), "the report misses {word}");
+        assert!(!h.contains(&pill(code)), "the report shows {code}");
+    }
+    let mut x = Vec::new();
+    t.write_xlsx(&mut x).unwrap();
+    let shared = unzip_str(&x, "xl/sharedStrings.xml");
+    for (word, _) in words {
+        assert!(shared.contains(word), "the workbook misses {word}");
+    }
+    assert!(shared.contains("not_scorable = Cannot be scored"));
+    let mut c = Vec::new();
+    t.write_csv(&mut c).unwrap();
+    let rows = csv_rows(&c);
+    let codes: BTreeSet<&str> = rows[1..].iter().map(|r| r[7].as_str()).collect();
+    assert_eq!(
+        codes,
+        BTreeSet::from(["scored", "provisional", "absent_excused", "not_scorable"])
+    );
+}
+
+#[test]
+fn the_provenance_is_in_plain_words() {
+    // The footer ties a printed report to its run: in words its readers know, the time as the
+    // window writes it, and the page names the program as people know it, not a crate.
+    let mut m = meta();
+    m.template_hash = Some("7a7b7c7d7e7f70717273".into());
+    let lines: Vec<String> = m
+        .provenance()
+        .into_iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Classification: Restricted / مقيد",
+            "Score run: 9f2c4e1ab37d5560",
+            "Key version: 1",
+            "Scoring rules version: 1",
+            "Roster version: 5ad1e0c3b2a19f8e",
+            "Program settings (fingerprint): e1e2e3e4e5e6e7e8",
+            "Answer-sheet layout (fingerprint): 7a7b7c7d7e7f7071",
+            "Audit trail (fingerprint): c4a1b2c3d4e5f607",
+            "Data as of: 2026-10-15 09:00 UTC",
+            "AI used: none",
+        ]
+    );
+    assert_eq!(
+        m.compact_footer(),
+        "Run 9f2c4e1ab37d5560 · Key 1 · Rules 1 · Roster 5ad1e0c3 · Settings e1e2e3e4 · \
+         Layout 7a7b7c7d · Audit c4a1b2c3d4e5f607 · 2026-10-15 09:00 UTC · no AI used"
+    );
+    for t in [m.footer_line(), m.compact_footer()] {
+        for jargon in [
+            "Engine",
+            "Chain",
+            "Policy",
+            "Snapshot",
+            "Template",
+            "T09:00:00Z",
+        ] {
+            assert!(!t.contains(jargon), "{jargon} in {t}");
+        }
+    }
+    let f = fixture();
+    let h = html_report(&f).render();
+    assert!(!h.contains("omr-report"));
+    assert!(h.contains(&format!(
+        "<meta name=\"generator\" content=\"Mizan {}\">",
+        env!("CARGO_PKG_VERSION")
+    )));
+}
+
+#[test]
+fn a_student_not_on_the_roster_is_named_by_booklet_and_by_what_the_sheet_reads() {
+    // The roster names no student for booklet 2: the results carry the number read on its
+    // sheet beside the empty student number, and the report names the row by its booklet.
+    let f = fixture();
+    let mut t = f.results.clone();
+    let r = &mut t.rows[1];
+    assert_eq!(r.booklet, 2);
+    (r.student_id, r.name, r.section) = (None, None, None);
+    r.id_on_sheet = Some("93027?8456".into());
+    let mut out = Vec::new();
+    t.write_csv(&mut out).unwrap();
+    let rows = csv_rows(&out);
+    assert_eq!(rows[2][..3].join("|"), "|93027?8456|");
+    assert!(
+        rows[1..]
+            .iter()
+            .filter(|r| !r[0].is_empty())
+            .all(|r| r[1].is_empty())
+    );
+    // The number read is set apart from the words around it, left to right: in an Arabic
+    // report a `?` among its digits would otherwise reorder them.
+    for (language, cells) in [
+        (
+            Language::En,
+            "<td class=\"id\" dir=\"auto\">booklet 2</td><td dir=\"auto\">not on the roster · the \
+             sheet reads <bdi dir=\"ltr\">93027?8456</bdi></td>",
+        ),
+        (
+            Language::Ar,
+            "<td class=\"id\" dir=\"auto\">الكراسة 2</td><td dir=\"auto\">ليس في قائمة الطلاب · \
+             الرقم المقروء من الورقة <bdi dir=\"ltr\">93027?8456</bdi></td>",
+        ),
+    ] {
+        t.meta.language = language;
+        let h = HtmlReport {
+            results: &t,
+            ..html_report(&f)
+        }
+        .render();
+        assert!(h.contains(cells), "the report misses {cells}");
+    }
+}
+
+#[test]
+fn the_provenance_names_the_program_that_wrote_it() {
+    // The build that wrote an export is named with the rest of its provenance, beside the
+    // program's settings: in the footer, in the workbooks' page footer (whole, within Excel's
+    // 255 characters) and as the page's generator.
+    let program = "Mizan 0.1.0-preview.5 (test build, 8fca75d)";
+    let mut m = meta();
+    m.program = Some(program.into());
+    let lines: Vec<String> = m
+        .provenance()
+        .into_iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == format!("Program: {program}"))
+        .unwrap_or_else(|| panic!("no Program line: {lines:?}"));
+    assert!(
+        lines[at - 1].starts_with("Roster version: ")
+            && lines[at + 1].starts_with("Program settings (fingerprint): "),
+        "{lines:?}"
+    );
+    assert_eq!(
+        m.compact_footer(),
+        format!(
+            "Run 9f2c4e1ab37d5560 · Key 1 · Rules 1 · Roster 5ad1e0c3 · {program} · Settings \
+             e1e2e3e4 · Audit c4a1b2c3d4e5f607 · 2026-10-15 09:00 UTC · no AI used"
+        )
+    );
+    let f = fixture();
+    let mut t = f.results.clone();
+    t.meta = m;
+    let h = HtmlReport {
+        results: &t,
+        ..html_report(&f)
+    }
+    .render();
+    for part in [
+        format!("<meta name=\"generator\" content=\"{program}\">"),
+        format!("<dt>Program</dt><dd class=\"mono\" dir=\"auto\">{program}</dd>"),
+    ] {
+        assert!(h.contains(&part), "the report misses {part}");
+    }
+    let mut x = Vec::new();
+    t.write_xlsx(&mut x).unwrap();
+    let s1 = unzip_str(&x, "xl/worksheets/sheet1.xml");
+    let footer = &s1[s1.find("<oddFooter>").unwrap()..s1.find("</oddFooter>").unwrap()];
+    assert!(
+        footer.contains(program) && footer.ends_with("no AI used"),
+        "{footer}"
+    );
 }

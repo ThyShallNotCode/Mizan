@@ -361,3 +361,121 @@ fn omr_cli_real_world_cases() {
     );
     assert!(e.contains("Grade Center download"), "{e}");
 }
+
+/// The real key after `--infer-key`: `key replace` writes the exports again and removes those of
+/// the inferred key, so that they do not stay beside the current ones, and says which it
+/// removed; a file the instructor keeps in the folder stays.
+#[test]
+fn key_replace_removes_the_exports_of_the_inferred_key_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let (day1, _, specf) = fixture(d);
+    let outd = d.join("out");
+    ok(&omr(&[
+        "grade",
+        p(&day1),
+        "--spec",
+        p(&specf),
+        "--questions",
+        "20",
+        "--id-scheme",
+        "digits:9",
+        "--infer-key",
+        "--roster",
+        p(&d.join("roster.csv")),
+        "--out",
+        p(&outd),
+        "--threads",
+        "2",
+        "--snapshot-time",
+        "2026-10-17T08:00:00Z",
+        "--quiet",
+    ]));
+    assert!(outd.join("results-INFERRED.csv").exists());
+    std::fs::write(outd.join("notes.txt"), "to check: sheet 2").unwrap();
+    let k = ok(&omr(&[
+        "key",
+        "replace",
+        "--project",
+        p(&outd),
+        "--key",
+        p(&d.join("key.csv")),
+    ]));
+    let removed = k
+        .lines()
+        .find(|l| l.starts_with("removed "))
+        .unwrap_or_else(|| panic!("no line says what was removed:\n{k}"));
+    assert!(
+        removed.contains(" file(s) of an earlier export that this one does not write again: ")
+            && removed.contains("results-INFERRED.csv")
+            && removed.contains("report-INFERRED.html"),
+        "{removed}"
+    );
+    assert!(!outd.join("results-INFERRED.csv").exists());
+    assert!(outd.join("results.csv").exists() && outd.join("notes.txt").exists());
+    // nothing more to remove the next time
+    let x = ok(&omr(&["export", "--project", p(&outd)]));
+    assert!(!x.contains("removed "), "{x}");
+}
+
+/// A roster is read as what the file holds, whatever its name, as the desktop app reads it: a
+/// workbook saved as `class list.csv` and a CSV file named `.xlsx`. A student listed twice is
+/// refused before grading, named by the workbook's rows or the file's lines, the student number
+/// masked as `omr review list` masks it.
+#[test]
+fn a_roster_is_read_by_what_the_file_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut wb = rust_xlsxwriter::Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.write_string(0, 0, "Student ID").unwrap();
+    ws.write_string(0, 1, "Name").unwrap();
+    for (r, (id, name)) in [
+        ("9301234567", "Test One"),
+        ("9301234568", "Test Two"),
+        ("9301234567", "Test Three"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ws.write_string(r as u32 + 1, 0, id).unwrap();
+        ws.write_string(r as u32 + 1, 1, name).unwrap();
+    }
+    let book = d.join("class list.csv");
+    std::fs::write(&book, wb.save_to_buffer().unwrap()).unwrap();
+    let text = d.join("roster.xlsx");
+    std::fs::write(
+        &text,
+        "student_id,name\n9301234567,Test One\n9301234568,Test Two\n9301234567,Test Three\n",
+    )
+    .unwrap();
+    for (roster, places) in [(&book, "rows 2 and 4"), (&text, "lines 2 and 4")] {
+        let e = fails(
+            &omr(&[
+                "grade",
+                p(d),
+                "--template",
+                "iau-ccsit-v1",
+                "--questions",
+                "5",
+                "--id-scheme",
+                "digits:10",
+                "--infer-key",
+                "--roster",
+                p(roster),
+                "--out",
+                p(&d.join("out")),
+                "--quiet",
+            ]),
+            3,
+        );
+        assert!(
+            e.contains(&format!(
+                "student number •••••••567 appears 2 times ({places})"
+            )),
+            "{e}"
+        );
+        assert!(!e.contains("9301234567"), "{e}");
+    }
+    assert!(!d.join("out").exists(), "nothing graded");
+}

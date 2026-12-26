@@ -1,7 +1,8 @@
 //! Decision integrity (§14.2–§14.5, Appendix A): superseded identity decisions stay in the
 //! log and every commitment opens against its event; engines never perform decision actions;
 //! only Appendix A exceptions are stored; CAP-011 needs an equal SHA-384; one policy number
-//! names one body; a failed automatic checkpoint never reports a committed command as unsaved.
+//! names one body; a failed automatic checkpoint never reports a committed command as unsaved;
+//! a group of writes is kept or lost as a whole.
 
 mod common;
 
@@ -376,6 +377,68 @@ fn a_failed_automatic_checkpoint_never_reports_a_committed_command_as_unsaved() 
 }
 
 #[test]
+fn a_group_of_writes_is_kept_or_lost_as_a_whole() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("Exam.omrproj");
+    let note = |k: i64| NewEvent::new("NoteAdded", "exam", "e", instructor(), json!({"k": k}));
+    let write = |p: &mut Project| {
+        p.set_signer(Some(Box::new(test_signer())));
+        p.begin_group().unwrap();
+        p.append_event(&note(1)).unwrap();
+        p.bulk(|tx| (2..1002).try_for_each(|k| tx.append_event(&note(k)).map(|_| ())))
+            .unwrap();
+        assert!(p.in_group());
+        // No checkpoint, due or asked for, names events that may never be kept.
+        assert!(p.reader().checkpoints().unwrap().is_empty());
+        p.checkpoint(&test_signer()).unwrap_err();
+    };
+    let events = |p: &Project| p.reader().events(1, 9999).unwrap().len();
+    let open = || Project::open(&root, opts()).unwrap();
+    // Dropped before it is kept, as a crash leaves it.
+    let mut p = new_project(&root);
+    write(&mut p);
+    drop(p);
+    let mut p = open();
+    assert_eq!(events(&p), 1);
+    // A write fails, SQLite ends the transaction itself (a full disk), or it cannot start: what
+    // follows is refused, never kept without what came before.
+    for how in ["a write fails", "ended", "not started"] {
+        if how == "not started" {
+            let other = omr_store::db::open_writer(&root.join("project.db")).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            p.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+            p.begin_group().unwrap_err();
+        } else {
+            write(&mut p);
+        }
+        if how == "ended" {
+            p.conn().execute_batch("ROLLBACK").unwrap();
+        }
+        if how == "a write fails" {
+            let half = p.decision(|tx| {
+                tx.append_event(&note(0))?;
+                Err::<(), _>(StoreError::Conflict("no".into()))
+            });
+            assert!(matches!(half, Err(StoreError::Conflict(_))));
+        }
+        let next = p.append_event(&note(0));
+        assert!(matches!(next, Err(StoreError::GroupLost)), "{next:?}");
+        assert!(matches!(p.commit_group(), Err(StoreError::GroupLost)));
+        drop(p);
+        p = open();
+        assert_eq!(events(&p), 1);
+    }
+    write(&mut p);
+    p.commit_group().unwrap();
+    assert_eq!(p.reader().checkpoints().unwrap().len(), 1, "due, once kept");
+    drop(p);
+    let p = open();
+    // Its own two, the 1,001 of the group and the checkpoint's.
+    assert_eq!(events(&p), 1003);
+    p.verify_chain(None, &[]).unwrap();
+}
+
+#[test]
 fn a_version_2_project_back_fills_its_identity_decisions_on_migration() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("Exam.omrproj");
@@ -489,6 +552,20 @@ fn booklets_are_renumbered_when_a_later_batch_interleaves() {
     })
     .unwrap();
     assert_eq!(serial(&p, "bk-c"), 6);
+    // The store still names it, and one that comes back is a booklet of the exam again.
+    assert_eq!(p.reader().booklet_pages(&exam_id()).unwrap()["bk-c"], []);
+    p.decision(|tx| {
+        tx.renumber_booklets(
+            &exam_id(),
+            &[("bk-c".into(), 1)],
+            1,
+            &Actor::engine("collate"),
+        )
+    })
+    .unwrap();
+    let states = "SELECT group_concat(booklet_id) FROM booklet WHERE state = 'collated'";
+    let collated: String = p.conn().query_row(states, [], |r| r.get(0)).unwrap();
+    assert_eq!((serial(&p, "bk-c"), collated.as_str()), (1, "bk-c"));
     p.verify_chain(None, &[]).unwrap();
 }
 

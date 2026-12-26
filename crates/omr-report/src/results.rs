@@ -27,6 +27,8 @@ pub struct StudentInfo {
     pub sis_id: Option<String>,
     /// Display name (Arabic or Latin, never mutated).
     pub name: Option<String>,
+    /// Arabic name, when the roster gives one beside or instead of the name (never mutated).
+    pub name_ar: Option<String>,
     /// Section.
     pub section: Option<String>,
 }
@@ -36,8 +38,14 @@ pub struct StudentInfo {
 pub struct ResultRow {
     /// SIS student ID (text).
     pub student_id: Option<String>,
+    /// The student number read on the sheet of a student the roster does not name, as the
+    /// identity read it (`?` a digit not read clearly, `_` a blank column, `*` a column with
+    /// several marks; every digit `•` when it is a national ID or a phone number).
+    pub id_on_sheet: Option<String>,
     /// Name.
     pub name: Option<String>,
+    /// Arabic name.
+    pub name_ar: Option<String>,
     /// Section.
     pub section: Option<String>,
     /// Booklet serial (0: no booklet, e.g. an absent student; shown empty).
@@ -91,6 +99,18 @@ fn status_code(s: AssessmentStatus) -> &'static str {
     }
 }
 
+/// A status code in words, as the workbook and the report write it (the CSV keeps the code).
+pub fn status_words(code: &str) -> &str {
+    match code {
+        "scored" => "Scored",
+        "provisional" => "Provisional",
+        "not_scorable" => "Cannot be scored",
+        "absent_excused" => "Absent (excused)",
+        "absent" => "Absent",
+        other => other,
+    }
+}
+
 fn response_code(c: &MCell) -> String {
     match c {
         MCell::Answered(m) => mask_code(*m),
@@ -130,7 +150,9 @@ impl ResultsTable {
                     student_id: info
                         .and_then(|i| i.sis_id.clone())
                         .or_else(|| s.student.as_ref().map(|k| k.0.clone())),
+                    id_on_sheet: None,
                     name: info.and_then(|i| i.name.clone()),
+                    name_ar: info.and_then(|i| i.name_ar.clone()),
                     section: info.and_then(|i| i.section.clone()),
                     booklet: s.booklet.0,
                     form: s.form.letter().to_string(),
@@ -163,10 +185,12 @@ impl ResultsTable {
 
     /// Column headers in the report language.
     pub fn headers(&self) -> Vec<String> {
-        let fixed: [&str; 13] = match self.meta.language {
+        let fixed: [&str; 15] = match self.meta.language {
             Language::En => [
                 "Student ID",
+                "ID read on the sheet",
                 "Name",
+                "Name (Arabic)",
                 "Section",
                 "Booklet",
                 "Form",
@@ -181,7 +205,9 @@ impl ResultsTable {
             ],
             Language::Ar => [
                 "الرقم الجامعي",
+                "الرقم المقروء من الورقة",
                 "الاسم",
+                "الاسم العربي",
                 "الشعبة",
                 "رقم الكراسة",
                 "النموذج",
@@ -202,8 +228,17 @@ impl ResultsTable {
             .collect()
     }
 
-    /// The results sheet.
+    /// The results sheet, each status as its code (for the CSV and the programs that read it).
     pub fn sheet(&self) -> Sheet {
+        self.results_sheet(false)
+    }
+
+    /// The results sheet of the workbook: each status in words ([`status_words`]).
+    pub fn workbook_sheet(&self) -> Sheet {
+        self.results_sheet(true)
+    }
+
+    fn results_sheet(&self, status_in_words: bool) -> Sheet {
         let d = self.decimals;
         let rows = self
             .rows
@@ -211,7 +246,9 @@ impl ResultsTable {
             .map(|r| {
                 let mut cells = vec![
                     r.student_id.clone().map_or(Cell::Empty, Cell::Id),
+                    r.id_on_sheet.clone().map_or(Cell::Empty, Cell::Id),
                     Cell::opt_text(r.name.clone()),
+                    Cell::opt_text(r.name_ar.clone()),
                     r.section.clone().map_or(Cell::Empty, Cell::Id),
                     // Booklet 0: no booklet (a roster student who handed in no sheet).
                     if r.booklet == 0 {
@@ -220,7 +257,11 @@ impl ResultsTable {
                         Cell::Int(i64::from(r.booklet))
                     },
                     Cell::text(r.form.clone()),
-                    Cell::text(r.status.clone()),
+                    Cell::text(if status_in_words {
+                        status_words(&r.status).to_owned()
+                    } else {
+                        r.status.clone()
+                    }),
                     Cell::num(r.raw.as_ref().map(|x| exact_str(x, 2)), 2),
                     Cell::num(r.max.as_ref().map(|x| exact_str(x, 2)), 2),
                     Cell::num(r.percent.as_ref().map(|x| exact_str(x, d)), d),
@@ -240,17 +281,21 @@ impl ResultsTable {
             })
             .collect();
         let mut widths = vec![
-            14.0, 28.0, 9.0, 9.0, 6.0, 13.0, 10.0, 9.0, 9.0, 7.0, 9.0, 8.0, 8.0,
+            14.0, 14.0, 28.0, 28.0, 9.0, 9.0, 6.0, 13.0, 10.0, 9.0, 9.0, 7.0, 9.0, 8.0, 8.0,
         ];
         widths.extend(std::iter::repeat_n(5.0, self.items.len()));
+        let headers = self.headers();
+        // Printed: the results, not the answer to each question beside them.
+        let print_cols = Some((headers.len() - self.items.len()) as u16);
         Sheet {
             name: "Results".into(),
             title: self.meta.title.clone(),
-            headers: vec![self.headers()],
+            headers: vec![headers],
             rows,
             notes: vec![],
             rtl: self.meta.language.rtl(),
             widths,
+            print_cols,
         }
     }
 
@@ -266,8 +311,17 @@ impl ResultsTable {
                     .into(),
             ),
             (
-                "Status codes",
-                "scored, provisional, not_scorable, absent_excused, absent".into(),
+                "Status (codes in the CSV)",
+                "scored = Scored; provisional = Provisional, not final; not_scorable = Cannot be \
+                 scored; absent_excused = Absent (excused); absent = Absent"
+                    .into(),
+            ),
+            (
+                "ID read on the sheet",
+                "the student number bubbled on the sheet of a student the roster does not name, \
+                 as read: ? = a digit not read clearly; _ = a blank column; * = a column with \
+                 several marks; • = a digit of a national ID or a phone number, hidden"
+                    .into(),
             ),
         ];
         rows.extend(
@@ -286,7 +340,8 @@ impl ResultsTable {
                 .collect(),
             notes: vec![],
             rtl: false,
-            widths: vec![20.0, 100.0],
+            widths: vec![34.0, 100.0],
+            print_cols: None,
         }
     }
 
@@ -297,6 +352,6 @@ impl ResultsTable {
 
     /// Writes the results as XLSX (Results + About sheets).
     pub fn write_xlsx<W: Write>(&self, w: &mut W) -> Result<(), ReportError> {
-        write_xlsx(w, &self.meta, &[self.sheet(), self.about_sheet()])
+        write_xlsx(w, &self.meta, &[self.workbook_sheet(), self.about_sheet()])
     }
 }

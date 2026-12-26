@@ -16,7 +16,9 @@
 //! durability lane ([`Lane::Decision`] = `synchronous FULL`, [`Lane::Bulk`] = `NORMAL`) under
 //! `catch_unwind`: an error or a panic rolls the whole transaction back, so a crash or a failed
 //! command never leaves a partial batch or an event without its state change. A `command_id`
-//! makes a retried command a no-op. The writer *thread* (actor) belongs to `omr-app` (R4).
+//! makes a retried command a no-op. Writes that stand or fall together, as an action on an exam
+//! does with the snapshot that records it, are one transaction between [`Project::begin_group`]
+//! and [`Project::commit_group`]. The writer *thread* (actor) belongs to `omr-app` (R4).
 
 use crate::checkpoint::{CHECKPOINT_EVERY, Checkpoint, CheckpointSigner, CheckpointVerifier};
 use crate::clock::{Clock, SystemClock, hlc_next, rfc3339_utc};
@@ -28,7 +30,7 @@ use crate::location;
 use crate::model::Reader;
 use crate::objects::{ObjectManifest, ObjectStore, SweepReport};
 use crate::schema;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -186,9 +188,49 @@ pub enum CommandOutcome<T> {
     },
 }
 
+/// What one write runs in: a transaction of its own, or that of the open group.
+pub(crate) enum Write<'a> {
+    Own(Transaction<'a>),
+    Group(&'a Connection),
+}
+
+impl<'a> Write<'a> {
+    fn begin(conn: &'a mut Connection, group: bool, lane: Lane) -> Result<Self> {
+        if !group {
+            db::set_lane(conn, lane)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            return Ok(Self::Own(tx));
+        }
+        // Its transaction is gone (a write failed, or SQLite ended it itself: a full disk): a
+        // write after that would be kept alone.
+        if conn.is_autocommit() {
+            return Err(StoreError::GroupLost);
+        }
+        Ok(Self::Group(conn))
+    }
+
+    fn commit(self) -> rusqlite::Result<()> {
+        match self {
+            Self::Own(t) => t.commit(),
+            Self::Group(_) => Ok(()),
+        }
+    }
+}
+
+impl std::ops::Deref for Write<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Own(t) => t,
+            Self::Group(c) => c,
+        }
+    }
+}
+
 /// One write transaction: SQL access plus event appends with the writer's context.
 pub struct Tx<'a> {
-    pub(crate) tx: rusqlite::Transaction<'a>,
+    pub(crate) tx: Write<'a>,
     pub(crate) ctx: &'a mut EventCtx,
     pub(crate) objects: &'a ObjectStore,
     pub(crate) project: Uuid,
@@ -331,6 +373,8 @@ pub struct Project {
     ctx: EventCtx,
     signer: Option<Box<dyn CheckpointSigner + Send>>,
     auto_checkpoint_error: Option<String>,
+    /// A group of writes is open ([`Project::begin_group`]).
+    group: bool,
     _lock: Option<File>,
 }
 
@@ -435,6 +479,7 @@ impl Project {
             ctx,
             signer: opts.signer,
             auto_checkpoint_error: None,
+            group: false,
             _lock: lock,
         };
         let h = p.header.clone();
@@ -571,6 +616,7 @@ impl Project {
             ctx,
             signer: opts.signer,
             auto_checkpoint_error: None,
+            group: false,
             _lock: lock,
         };
         p.touch_lease()?;
@@ -579,10 +625,11 @@ impl Project {
 
     /// Opens a package for reading only: no lock, no lease, no migration, no writes (a
     /// dashboard, a preview, or a viewer while another process holds the writer). The checks
-    /// of [`Project::open`] run first: location (when asked), marker, canonical schema,
-    /// project identity, and with `verify_chain` the chain against stored and `external`
-    /// checkpoints and the decision projections (SYS-011). A project whose schema is older
-    /// than this app's must be opened for writing once (it is migrated then).
+    /// of [`Project::open`] run first: location (when asked), marker and its format (a newer
+    /// one is SYS-016), canonical schema, project identity, and with `verify_chain` the chain
+    /// against stored and `external` checkpoints and the decision projections (SYS-011). A
+    /// project whose schema is older than this app's must be opened for writing once (it is
+    /// migrated then).
     pub fn open_read_only(root: &Path, opts: OpenOptions) -> Result<ReadOnlyProject> {
         let paths = PackagePaths::new(root);
         if opts.check_location {
@@ -593,6 +640,12 @@ impl Project {
             return Err(StoreError::Invalid(
                 "project.omr is not an OMR marker".into(),
             ));
+        }
+        if header.format_major > FORMAT_MAJOR {
+            return Err(StoreError::SchemaTooNew {
+                found: i64::from(header.format_major),
+                supported: i64::from(FORMAT_MAJOR),
+            });
         }
         let conn = db::open_reader(&paths.db, 0)?;
         let version = schema::user_version(&conn)?;
@@ -693,11 +746,21 @@ impl Project {
         command_id: Option<&str>,
         f: impl FnOnce(&mut Tx<'_>) -> Result<T>,
     ) -> Result<CommandOutcome<T>> {
-        db::set_lane(&self.conn, lane)?;
+        let done = self.write(lane, command_id, f);
+        if done.is_err() && self.group && !self.conn.is_autocommit() {
+            self.conn.execute_batch("ROLLBACK")?;
+        }
+        done
+    }
+
+    fn write<T>(
+        &mut self,
+        lane: Lane,
+        command_id: Option<&str>,
+        f: impl FnOnce(&mut Tx<'_>) -> Result<T>,
+    ) -> Result<CommandOutcome<T>> {
         let project = self.header.project_uuid;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = Write::begin(&mut self.conn, self.group, lane)?;
         if let Some(cid) = command_id {
             let done: Option<i64> = tx
                 .query_row(
@@ -719,7 +782,7 @@ impl Project {
             };
             let out = match catch_unwind(AssertUnwindSafe(|| f(&mut t))) {
                 Ok(Ok(v)) => v,
-                Ok(Err(e)) => return Err(e), // dropping `t` rolls back
+                Ok(Err(e)) => return Err(e), // dropping `t` rolls back (a group: `run`)
                 Err(panic) => {
                     let msg = panic
                         .downcast_ref::<&str>()
@@ -742,9 +805,40 @@ impl Project {
         // The command is committed: a failed automatic checkpoint (e.g. the key store is
         // unavailable) must not report it as unsaved, or the caller would apply it twice. The
         // failure is kept for `auto_checkpoint_error`, retried after the next commit, and
-        // `batch_end`/`close` report it.
-        self.auto_checkpoint_error = self.maybe_auto_checkpoint().err().map(|e| e.to_string());
+        // `batch_end`/`close` report it. A write of a group is not committed yet.
+        if !self.group {
+            self.auto_checkpoint_error = self.maybe_auto_checkpoint().err().map(|e| e.to_string());
+        }
         Ok(CommandOutcome::Applied(out))
+    }
+
+    /// Starts a group: the writes that follow are one transaction (decision lane), kept as a
+    /// whole by [`Self::commit_group`]. A project dropped before that, or a crash, keeps none
+    /// of them. Nor does a write of the group that fails: every later write and the commit are
+    /// then refused ([`StoreError::GroupLost`]) until the project is opened again. A group that
+    /// cannot start is lost too: its caller may have made the change already.
+    pub fn begin_group(&mut self) -> Result<()> {
+        self.group = true;
+        db::set_lane(&self.conn, Lane::Decision)?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(())
+    }
+
+    /// Keeps every write since [`Self::begin_group`]. A commit that fails can be tried again,
+    /// unless SQLite ended the transaction itself (a full disk): the group is lost then.
+    pub fn commit_group(&mut self) -> Result<()> {
+        if self.conn.is_autocommit() {
+            return Err(StoreError::GroupLost);
+        }
+        self.conn.execute_batch("COMMIT")?;
+        self.group = false;
+        self.auto_checkpoint_error = self.maybe_auto_checkpoint().err().map(|e| e.to_string());
+        Ok(())
+    }
+
+    /// True between [`Self::begin_group`] and [`Self::commit_group`].
+    pub fn in_group(&self) -> bool {
+        self.group
     }
 
     /// The last automatic-checkpoint failure, if the most recent commit could not write its
@@ -805,14 +899,13 @@ impl Project {
         r.map(Some)
     }
 
-    /// Signs and records a checkpoint over the current head.
+    /// Signs and records a checkpoint over the current head, in a transaction of its own: refused
+    /// while a group is open, as one kept outside the project would name events that may never be
+    /// kept.
     pub fn checkpoint(&mut self, signer: &dyn CheckpointSigner) -> Result<Checkpoint> {
         // Run without the auto-checkpoint hook (the signer may be the project's own).
-        db::set_lane(&self.conn, Lane::Decision)?;
         let project = self.header.project_uuid;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = Write::begin(&mut self.conn, false, Lane::Decision)?;
         let mut t = Tx {
             tx,
             ctx: &mut self.ctx,

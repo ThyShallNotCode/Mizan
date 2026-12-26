@@ -144,7 +144,7 @@ pub enum ImportIssue {
         /// Reason.
         reason: String,
     },
-    /// Empty name (warns).
+    /// No name: the name and the Arabic name are both empty (warns).
     EmptyName {
         /// Row.
         row: usize,
@@ -315,7 +315,8 @@ impl RosterSnapshot {
                     reason: e.to_string(),
                 });
             }
-            if r.name.trim().is_empty() {
+            if r.name.trim().is_empty() && r.name_ar.as_deref().is_none_or(|n| n.trim().is_empty())
+            {
                 issues.push(ImportIssue::EmptyName { row });
             }
             keyed.push((key, row));
@@ -674,6 +675,18 @@ mod tests {
             r.issues
                 .contains(&ImportIssue::NumericCellConverted { row: 0 })
         );
+    }
+
+    #[test]
+    fn a_row_named_in_arabic_alone_has_a_name() {
+        let s = StudentIdScheme::digits(10, None);
+        let mut arabic = rec("9300000001", "");
+        arabic.name_ar = Some("سلمى التجربة".into());
+        let mut blank = rec("9300000002", " ");
+        blank.name_ar = Some(" ".into());
+        let (_, r) =
+            RosterSnapshot::build(vec![arabic, blank], &s, &ImportOptions::default()).unwrap();
+        assert_eq!(r.issues, vec![ImportIssue::EmptyName { row: 1 }]);
     }
 
     #[test]

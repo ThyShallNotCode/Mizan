@@ -3,13 +3,14 @@
 import {
     Theme, Tone, Severity, Card, StatTile, GirihDivider, TopBar, StatusBar, SearchField, PrimaryButton,
     SecondaryButton, GhostButton, IconButton, Chip, StatusPill, Tag, ProgressBar, TableRow,
-    TableHeaderCell, TableCell, SeverityGlyph,
+    TableHeaderCell, TableCell, SeverityGlyph, FloatingSurface,
 } from "../theme.slint";
 import { App, Shortcuts, ExamsVM, ExamRow, Page, RemarkVM, CardValue, CardIssue } from "../state.slint";
 import { RemarkFields, RemarkRefusal, RemarkImportCard, RemarkSideCard } from "remark.slint";
 import {
     Icons, ThemeToggle, Centered, KVLine, SectionLabel, StatusText, SeverityStack, SeverityCount,
     CoverageRing, Avatar, MessageText, PathField, EmptyState, Switch, Segment, SegmentGroup,
+    ScrollFade,
 } from "../widgets.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 
@@ -17,6 +18,17 @@ component ExamTableRow inherits TableRow {
     in property <ExamRow> data;
     row-height: 56px;
     accessible-label: root.data.label;
+    // A search, a status chip or a refresh may put another exam in this row: its bar shows that
+    // exam's share at once. Only a new share of the same exam (a scan going on) moves.
+    property <string> bar-exam;
+    property <bool> bar-same;
+    init => {
+        self.bar-exam = self.data.id;
+    }
+    changed data => {
+        self.bar-same = self.data.id == self.bar-exam;
+        self.bar-exam = self.data.id;
+    }
     Rectangle {
         horizontal-stretch: 1;
         min-width: 220px;
@@ -109,6 +121,7 @@ component ExamTableRow inherits TableRow {
                 value: root.data.progress;
                 tone: root.data.progress-tone;
                 thickness: 4px;
+                animated: root.bar-same;
             }
         }
     }
@@ -166,6 +179,9 @@ component ExamTableRow inherits TableRow {
 component Drawer inherits Rectangle {
     // tighter rhythm below 880 px so the drawer fits 800 px windows (DESIGN §9)
     in property <bool> short;
+    // Close details or Escape closes it: the control of it that has the keyboard goes with it,
+    // so the screen takes the keyboard back first
+    callback closing();
     width: Theme.drawer-width;
     background: Theme.surface;
     drop-shadow-blur: Theme.shadow-2-blur;
@@ -183,6 +199,19 @@ component Drawer inherits Rectangle {
         width: 1px;
         background: Theme.border;
     }
+    // Escape from a control in it closes it as Close details does (with Alt or Meta, as in the
+    // window, it is no command)
+    FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        key-pressed(event) => {
+            if (event.text == Key.Escape && !event.modifiers.alt && !event.modifiers.meta) {
+                root.closing();
+                ExamsVM.close-drawer();
+                return accept;
+            }
+            return reject;
+        }
     VerticalLayout {
         // header
         VerticalLayout {
@@ -212,15 +241,18 @@ component Drawer inherits Rectangle {
                     icon: Icons.close;
                     label: "Close details (Esc)";
                     clicked => {
+                        root.closing();
                         ExamsVM.close-drawer();
                     }
                 }
             }
+            // a long title wraps inside the drawer
             Text {
                 text: ExamsVM.drawer.title;
                 font-size: Theme.text-md;
                 font-weight: Theme.weight-medium;
                 color: Theme.ink;
+                wrap: word-wrap;
             }
             Text {
                 text: ExamsVM.drawer.title-ar;
@@ -228,6 +260,7 @@ component Drawer inherits Rectangle {
                 font-size: Theme.text-sm;
                 color: Theme.ink-2;
                 horizontal-alignment: left;
+                wrap: word-wrap;
             }
             HorizontalLayout {
                 spacing: Theme.space-sm;
@@ -298,9 +331,16 @@ component Drawer inherits Rectangle {
                             color: Theme.ink;
                             wrap: word-wrap;
                         }
+                        // the details may have scrolled a button away: as the keyboard reaches
+                        // it, it comes into view at once, where the toolkit's reveal glides
                         if ExamsVM.drawer.to-setup: PrimaryButton {
                             text: "Confirm the key in Setup";
                             icon: Icons.setup;
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    self.ensure-visible(ScrollBehavior.instant);
+                                }
+                            }
                             clicked => {
                                 ExamsVM.confirm-key();
                             }
@@ -310,6 +350,11 @@ component Drawer inherits Rectangle {
                             text: ExamsVM.drawer.review-label;
                             icon: Icons.review;
                             key-hint: Shortcuts.ctrl-4;
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    self.ensure-visible(ScrollBehavior.instant);
+                                }
+                            }
                             clicked => {
                                 ExamsVM.open(Page.review);
                             }
@@ -318,6 +363,11 @@ component Drawer inherits Rectangle {
                             text: ExamsVM.drawer.review-label;
                             icon: Icons.review;
                             key-hint: Shortcuts.ctrl-4;
+                            changed has-focus => {
+                                if (self.has-focus) {
+                                    self.ensure-visible(ScrollBehavior.instant);
+                                }
+                            }
                             clicked => {
                                 ExamsVM.open(Page.review);
                             }
@@ -387,7 +437,7 @@ component Drawer inherits Rectangle {
                     }
                     CoverageRing {
                         value: ExamsVM.drawer.total > 0 ? ExamsVM.drawer.mapped / ExamsVM.drawer.total : 0;
-                        text: ExamsVM.drawer.total > 0 ? round(100 * ExamsVM.drawer.mapped / ExamsVM.drawer.total) + "%" : "–";
+                        text: ExamsVM.drawer.total > 0 ? round(100 * ExamsVM.drawer.mapped / ExamsVM.drawer.total) + " %" : "–";
                     }
                 }
                 Rectangle {
@@ -448,23 +498,26 @@ component Drawer inherits Rectangle {
             // the exam's folder in the file manager: its project and the exports beside it
             if App.can-reveal: GhostButton {
                 text: "Open exam folder";
-                accessible-description: "Shows the folder of this exam, with its exports, in the file manager";
+                accessible-description: "Shows the folder of this exam, with its exports and its copy of the scans, in the file manager";
                 clicked => {
                     App.reveal("exam");
                 }
             }
         }
     }
+    }
 }
 
 // One labelled field of the New-exam card: the visible label above the field (the field's
-// accessible label is the same text). A path field names its file dialogs (`target`,
-// `folder-target`): Browse… (and Folder…) beside it when the window has them. An edit by the
-// instructor is reported with the card's name of the field (`field`), and a question the card
-// has open on the value is shown under it (`error`). The card asks for the keyboard by name
-// (`ExamsVM.new-focus`).
+// accessible label is the same text), and beside it whether the field may be left empty
+// (`hint`: "optional", "recommended"; its description when no question is open). A path field
+// names its file dialogs (`target`, `folder-target`): Browse… (and Folder…) beside it when the
+// window has them. An edit by the instructor is reported with the card's name of the field
+// (`field`), and a question the card has open on the value is shown under it (`error`). The
+// card asks for the keyboard by name (`ExamsVM.new-focus`).
 component FormField inherits VerticalLayout {
     in property <string> label;
+    in property <string> hint;
     in property <string> placeholder;
     in property <bool> mono: true;
     in property <bool> enabled: true;
@@ -493,12 +546,23 @@ component FormField inherits VerticalLayout {
             input.focus();
         }
     }
-    Text {
-        text: root.label;
-        font-size: Theme.text-xs;
-        font-weight: Theme.weight-semibold;
-        color: Theme.ink-2;
-        accessible-role: none;
+    HorizontalLayout {
+        spacing: Theme.space-xs;
+        alignment: start;
+        Text {
+            text: root.label;
+            font-size: Theme.text-xs;
+            font-weight: Theme.weight-semibold;
+            color: Theme.ink-2;
+            accessible-role: none;
+        }
+        // the field's description carries it
+        if root.hint != "": Text {
+            text: root.hint;
+            font-size: Theme.text-xs;
+            color: Theme.ink-3;
+            accessible-role: none;
+        }
     }
     input := PathField {
         label: root.label;
@@ -510,7 +574,14 @@ component FormField inherits VerticalLayout {
         folder-target: root.folder-target;
         folder: root.folder;
         invalid: root.error != "";
-        description: root.error;
+        description: root.error != "" ? root.error : root.hint;
+        // the card's body may have scrolled the field away: as the keyboard reaches it, it
+        // comes into view at once, where the toolkit's reveal glides
+        changed has-focus => {
+            if (self.has-focus) {
+                self.ensure-visible(ScrollBehavior.instant);
+            }
+        }
         accepted(v) => {
             root.accepted(v);
         }
@@ -602,6 +673,11 @@ component AskCard inherits Rectangle {
                 text: c;
                 changed has-focus => {
                     root.focused(self.has-focus);
+                    // the card's body may have scrolled it away: in view at once, where the
+                    // toolkit's reveal glides
+                    if (self.has-focus) {
+                        self.ensure-visible(ScrollBehavior.instant);
+                    }
                 }
                 clicked => {
                     ExamsVM.choose(root.index, j);
@@ -617,19 +693,12 @@ component AskCard inherits Rectangle {
 // with its source and evidence, the questions that stop grading until they are answered, and
 // the notes. Rust proposes it all (omr-app) and grades exactly what it shows; Grade exam waits
 // with the reason beside it.
-component NewExamBar inherits Rectangle {
+component NewExamBar inherits FloatingSurface {
     // the height the card may take (it scrolls inside beyond it)
     in property <length> max-h: 800px;
     // what the instructor gives takes a fixed share: the evidence's long lines never squeeze
     // a path field
     property <length> give-w: max(460px, (root.width - 2 * Theme.space-lg) * 0.46);
-    background: Theme.surface-raised;
-    border-radius: Theme.radius-lg;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-blur: Theme.shadow-2-blur;
-    drop-shadow-offset-y: Theme.shadow-2-offset;
-    drop-shadow-color: Theme.shadow-2-color;
     init => {
         scans.focus();
     }
@@ -671,9 +740,14 @@ component NewExamBar inherits Rectangle {
     FocusScope {
         // the fields inside keep focus when the bar's background is clicked
         focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 ExamsVM.new-open = false;
+                return accept;
+            }
+            // the page keys stay with the card: the Exams table under it does not move
+            if (event.text == Key.PageUp || event.text == Key.PageDown || event.text == Key.Home || event.text == Key.End) {
                 return accept;
             }
             return reject;
@@ -699,11 +773,12 @@ component NewExamBar inherits Rectangle {
                     wrap: word-wrap;
                 }
             }
-            ScrollView {
+            body-view := ScrollView {
                 height: min(body.preferred-height, root.max-h - head.preferred-height - foot.preferred-height - 2 * Theme.space-lg - 2 * Theme.space-sm);
                 content-width: self.visible-width;
                 body := HorizontalLayout {
-                    padding-right: Theme.space-md;
+                    padding-right: Theme.scroll-lane;
+                    padding-bottom: Theme.space-lg;
                     spacing: Theme.space-lg;
                     alignment: stretch;
                     // ---- what the instructor gives
@@ -719,6 +794,13 @@ component NewExamBar inherits Rectangle {
                             field: "scans";
                             error: ExamsVM.h-scans.error;
                             text <=> ExamsVM.new-scans;
+                        }
+                        // the scanner settings, until a check of the scans takes their place
+                        if ExamsVM.survey-state == 0 || ExamsVM.survey-state == 3: Text {
+                            text: "From the scanner: PDF or TIFF, greyscale at 200 to 300 dpi or black and white at 600 dpi, with compact PDF off.";
+                            font-size: Theme.text-xs;
+                            color: Theme.ink-2;
+                            wrap: word-wrap;
                         }
                         if ExamsVM.survey-state == 1: HorizontalLayout {
                             spacing: Theme.space-sm;
@@ -745,6 +827,9 @@ component NewExamBar inherits Rectangle {
                                     }
                                     changed has-focus => {
                                         root.made-focused = self.has-focus;
+                                        if (self.has-focus) {
+                                            self.ensure-visible(ScrollBehavior.instant);
+                                        }
                                     }
                                     text: "Stop checking";
                                     accessible-description: "Stops reading the scans; nothing is graded until they are checked";
@@ -762,12 +847,17 @@ component NewExamBar inherits Rectangle {
                             color: Theme.ink-2;
                             wrap: word-wrap;
                         }
+                        // the two share the row alike, whatever their labels ask for: the key
+                        // sheets' placeholder is the longer
                         HorizontalLayout {
                             spacing: Theme.space-md;
                             key-file := FormField {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
                                 label: "Answer key file";
-                                placeholder: ExamsVM.h-key.proposed != "" ? ExamsVM.h-key.proposed : "key.csv (optional)";
+                                hint: "optional";
+                                placeholder: ExamsVM.h-key.proposed != "" ? ExamsVM.h-key.proposed : "key.csv";
                                 target: "new-key";
                                 field: "key";
                                 error: ExamsVM.h-key.error;
@@ -775,8 +865,11 @@ component NewExamBar inherits Rectangle {
                             }
                             key-sheets := FormField {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
                                 label: "Key sheets";
-                                placeholder: ExamsVM.h-key-sheets.proposed != "" ? ExamsVM.h-key-sheets.proposed : "your filled answer sheets (optional)";
+                                hint: "optional";
+                                placeholder: ExamsVM.h-key-sheets.proposed != "" ? ExamsVM.h-key-sheets.proposed : "your filled answer sheets";
                                 target: "new-key-sheets";
                                 field: "key-sheets";
                                 error: ExamsVM.h-key-sheets.error;
@@ -812,6 +905,9 @@ component NewExamBar inherits Rectangle {
                                         }
                                         changed has-focus => {
                                             root.made-focused = self.has-focus;
+                                            if (self.has-focus) {
+                                                self.ensure-visible(ScrollBehavior.instant);
+                                            }
                                         }
                                         text: "Clear the Remark import";
                                         accessible-description: "The card no longer uses the import: give a key file or key sheets";
@@ -878,7 +974,8 @@ component NewExamBar inherits Rectangle {
                             roster := FormField {
                                 horizontal-stretch: 1;
                                 label: "Roster file";
-                                placeholder: "roster.csv or .xlsx (recommended)";
+                                hint: "recommended";
+                                placeholder: "roster.csv or .xlsx";
                                 target: "new-roster";
                                 field: "roster";
                                 error: ExamsVM.h-roster.error;
@@ -887,7 +984,8 @@ component NewExamBar inherits Rectangle {
                             clo := FormField {
                                 horizontal-stretch: 1;
                                 label: "CLO mapping file";
-                                placeholder: "clo.csv (optional)";
+                                hint: "optional";
+                                placeholder: "clo.csv";
                                 target: "new-clo";
                                 field: "clo";
                                 error: ExamsVM.h-clo.error;
@@ -897,11 +995,17 @@ component NewExamBar inherits Rectangle {
                         HorizontalLayout {
                             alignment: start;
                             advanced := GhostButton {
-                                text: ExamsVM.new-advanced ? "Advanced options ▾" : "Advanced options ▸";
+                                icon: ExamsVM.new-advanced ? Icons.chevron-down : Icons.chevron-right;
+                                text: "Advanced options";
                                 accessible-label: "Advanced options";
                                 accessible-description: "The sheet, term, student-number scheme, how marks are cancelled, second review, high stakes and the exam's folder";
                                 accessible-expandable: true;
                                 accessible-expanded: ExamsVM.new-advanced;
+                                changed has-focus => {
+                                    if (self.has-focus) {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
+                                }
                                 clicked => {
                                     ExamsVM.new-advanced = !ExamsVM.new-advanced;
                                 }
@@ -998,6 +1102,9 @@ component NewExamBar inherits Rectangle {
                                             selected: (ExamsVM.new-multi-review != "" ? ExamsVM.new-multi-review : ExamsVM.review-value) == c.value;
                                             changed has-focus => {
                                                 root.made-focused = self.has-focus;
+                                                if (self.has-focus) {
+                                                    self.ensure-visible(ScrollBehavior.instant);
+                                                }
                                             }
                                             clicked => {
                                                 ExamsVM.new-multi-review = c.value;
@@ -1018,6 +1125,9 @@ component NewExamBar inherits Rectangle {
                             Switch {
                                 changed has-focus => {
                                     root.made-focused = self.has-focus;
+                                    if (self.has-focus) {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
                                 }
                                 label: "High-stakes exam";
                                 description: ExamsVM.h-high-stakes.proposed;
@@ -1051,6 +1161,9 @@ component NewExamBar inherits Rectangle {
                             GhostButton {
                                 changed has-focus => {
                                     root.made-focused = self.has-focus;
+                                    if (self.has-focus) {
+                                        self.ensure-visible(ScrollBehavior.instant);
+                                    }
                                 }
                                 text: (ExamsVM.new-notes-open ? "Hide notes" : "Show notes") + " (" + ExamsVM.card-notes.length + ")";
                                 // read as shown, the count included (voice control finds it by it)
@@ -1114,20 +1227,22 @@ component NewExamBar inherits Rectangle {
                 }
             }
         }
+        // the body's last 16 px fade into the card, so it never ends in half a line; its bottom
+        // padding lets the last line scroll clear of the fade (the layout places the body, the
+        // fade follows it)
+        ScrollFade {
+            x: body-view.x;
+            y: body-view.y + body-view.height - self.height;
+            width: body-view.visible-width - Theme.scroll-lane;
+            surface: Theme.surface-raised;
+        }
     }
 }
 
 // Import from Remark export on the New-exam form (§3.5, PAR-09): Remark's graded Excel exports
 // read and shown for review; "Use this import" fills the form, which then grades with the key,
 // its exact points per version and the learning objectives (imported, needs review).
-component RemarkNewPanel inherits Rectangle {
-    background: Theme.surface-raised;
-    border-radius: Theme.radius-lg;
-    border-width: 1px;
-    border-color: Theme.border-strong;
-    drop-shadow-blur: Theme.shadow-2-blur;
-    drop-shadow-offset-y: Theme.shadow-2-offset;
-    drop-shadow-color: Theme.shadow-2-color;
+component RemarkNewPanel inherits FloatingSurface {
     in property <length> summary-h: 340px;
     property <bool> focus-inside: fields.has-focus || back.has-focus || use.has-focus || (RemarkVM.context == 1 && RemarkVM.refused && root.refusal-focused) || (RemarkVM.context == 1 && RemarkVM.has && (root.card-focused || root.aside-focused));
     // controls made and unmade with the import have the keyboard (each reset when made)
@@ -1149,9 +1264,14 @@ component RemarkNewPanel inherits Rectangle {
     FocusScope {
         // the fields inside keep focus when the bar's background is clicked
         focus-on-click: false;
+        focus-on-tab-navigation: false;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 RemarkVM.new-panel = false;
+                return accept;
+            }
+            // the page keys stay with the panel: the Exams table under it does not move
+            if (event.text == Key.PageUp || event.text == Key.PageDown || event.text == Key.Home || event.text == Key.End) {
                 return accept;
             }
             return reject;
@@ -1252,7 +1372,8 @@ component RemarkNewPanel inherits Rectangle {
     }
 }
 
-// Keyboard focus outline of the exams table: the selected row of the focused table.
+// Keyboard focus outline of the exams table: the selected row of the focused table, or the whole
+// list while no row is selected.
 component RowFocus inherits Rectangle {
     border-width: 2px;
     border-radius: 2px;
@@ -1269,6 +1390,15 @@ export component ExamsScreen inherits Rectangle {
     property <int> search-request: ExamsVM.search-request;
     changed search-request => {
         search.focus();
+    }
+    // The drawer closed, or Show all exams filled the table, with the control that had the
+    // keyboard: the table takes it, or the search while no row is listed.
+    function keys-to-table() {
+        if (ExamsVM.rows.length > 0) {
+            table-keys.focus();
+        } else {
+            search.focus();
+        }
     }
     VerticalLayout {
         TopBar {
@@ -1295,7 +1425,8 @@ export component ExamsScreen inherits Rectangle {
                     search := SearchField {
                         placeholder: "Search exams and courses";
                         key-hint: Shortcuts.ctrl-k;
-                        width: root.narrow ? 220px : 280px;
+                        // narrow, still room for the whole placeholder
+                        width: root.narrow ? 264px : 280px;
                         text <=> ExamsVM.search-text;
                         accepted(t) => {
                             ExamsVM.search(t);
@@ -1425,14 +1556,15 @@ export component ExamsScreen inherits Rectangle {
                         horizontal-stretch: 1;
                         label: "MEDIAN REVIEW TIME";
                         value: ExamsVM.median-review;
-                        unit: "s / item";
+                        // no unit after "–": nothing was measured
+                        unit: ExamsVM.median-review == "–" ? "" : "seconds an item";
                         caption: ExamsVM.median-caption;
                     }
                     StatTile {
                         horizontal-stretch: 1;
                         label: "THROUGHPUT";
                         value: ExamsVM.throughput;
-                        unit: "pages / s";
+                        unit: ExamsVM.throughput == "–" ? "" : "pages a second";
                         caption: ExamsVM.throughput-caption;
                     }
                 }
@@ -1456,7 +1588,7 @@ export component ExamsScreen inherits Rectangle {
                                 width: 116px;
                             }
                             TableHeaderCell {
-                                text: "Forms";
+                                text: "Versions";
                                 width: 100px;
                             }
                             TableHeaderCell {
@@ -1476,6 +1608,94 @@ export component ExamsScreen inherits Rectangle {
                         // the drawer (DESIGN §9.1); the focused row shows the gold outline.
                         table-keys := FocusScope {
                             vertical-stretch: ExamsVM.rows.length == 0 ? 0 : 1;
+                            // a screen reader hears the exam the keys select: its label is the
+                            // table's value
+                            accessible-role: AccessibleRole.list;
+                            accessible-label: "Exams";
+                            accessible-value: ExamsVM.selected >= 0 && ExamsVM.selected < ExamsVM.rows.length ? ExamsVM.rows[ExamsVM.selected].label : "";
+                            // no tab stop while no row is listed
+                            enabled: ExamsVM.rows.length > 0;
+                            // the selected exam stays in view, clear of the list's last 16 px
+                            // (also when the screen is created with an exam selected deep in it):
+                            // two rows above it where the list has room, else its end 16 px above
+                            // the list's bottom (an exam above the list's top: at the list's top).
+                            // It is brought into view when the selection moves, when the rows
+                            // change (a search, a status chip, a refresh) and when the list's
+                            // height changes, never as the list scrolls: the wheel, a drag and the
+                            // scroll bar leave the list where they put it. So does a page key,
+                            // also when the list's height changes after it, until the selection
+                            // or the rows change.
+                            property <{selected: int, rows: int, height: length}> shown: {
+                                selected: ExamsVM.selected,
+                                rows: ExamsVM.rows.length,
+                                height: rows-list.visible-height,
+                            };
+                            // the rows listed and the exam selected when the table last checked
+                            // that the selected exam is in view
+                            property <int> laid-rows;
+                            property <int> laid-selected;
+                            // a page key has scrolled the list since then
+                            property <bool> paged;
+                            function reveal() {
+                                // The list places the rows it shows from their average height:
+                                // once the last row, taller by its end space, is among them, each
+                                // lies lower by the list's height beyond 56 px a row, less that end
+                                // space. That height is the one of the rows the list was laid out
+                                // with: the rows it holds now when the user's search, status chip
+                                // or Show all exams changed them (the list lays them out before
+                                // this runs), the rows it held before when a refresh from the
+                                // backend did (it lays them out after). Counted with the larger of
+                                // the two, no row is taken for lower than it lies.
+                                let shift = max(0px, rows-list.content-height - max(self.laid-rows, ExamsVM.rows.length) * 56px - Theme.space-lg);
+                                self.laid-rows = ExamsVM.rows.length;
+                                self.laid-selected = ExamsVM.selected;
+                                let y = ExamsVM.selected * 56px + shift;
+                                // The list goes to rows far from the ones it shows by that average
+                                // height, not by this: an exam above the list's top, brought in by
+                                // its place here, could land rows off, out of the list. And until it
+                                // lays out the last row, the list scrolls no further than 56 px a
+                                // row: its end would come 16 px short. Its own reveal measures the
+                                // row it brings in, so it brings the row two above the exam to the
+                                // list's top (the exam itself where the list has no room for them),
+                                // and the last row, its end space under it, to the list's bottom.
+                                // An exam lower down lies where this puts it: among the rows the
+                                // list shows, or 56 px a row while the last row is not among them.
+                                if (ExamsVM.selected >= 0 && y < -rows-list.content-y) {
+                                    rows-list.ensure-row-visible(max(0, ExamsVM.selected - (rows-list.visible-height < 3 * 56px + Theme.space-lg ? 0 : 2)), ScrollBehavior.instant);
+                                } else if (ExamsVM.selected >= 0 && y + 56px > -rows-list.content-y + rows-list.visible-height - Theme.space-lg) {
+                                    let to = min(y, max(y - 2 * 56px, y + 56px + Theme.space-lg - rows-list.visible-height));
+                                    if (to < ExamsVM.rows.length * 56px + Theme.space-lg + shift - rows-list.visible-height) {
+                                        rows-list.content-y = -max(0px, to);
+                                    } else {
+                                        rows-list.ensure-row-visible(ExamsVM.rows.length - 1, ScrollBehavior.instant);
+                                    }
+                                }
+                            }
+                            changed shown => {
+                                if (!self.paged || ExamsVM.selected != self.laid-selected || ExamsVM.rows.length != self.laid-rows) {
+                                    self.paged = false;
+                                    self.reveal();
+                                }
+                            }
+                            init => {
+                                self.reveal();
+                            }
+                            // PageUp, PageDown, Home and End that no control took
+                            // (`App.scroll-tick`): the list scrolls 0.9 of its height up or down,
+                            // or to its top or its end. The list's own reveal takes it to its
+                            // first row and to its last, its end space under it: it measures them.
+                            property <int> scroll-tick: App.scroll-tick;
+                            changed scroll-tick => {
+                                self.paged = true;
+                                let page = 0.9 * rows-list.visible-height;
+                                if (App.scroll-dir == -2 || (App.scroll-dir == -1 && rows-list.content-y + page >= 0px)) {
+                                    rows-list.ensure-row-visible(0, ScrollBehavior.instant);
+                                } else if (App.scroll-dir == 2 || (App.scroll-dir == 1 && rows-list.content-y - page <= rows-list.visible-height - rows-list.content-height)) {
+                                    rows-list.ensure-row-visible(ExamsVM.rows.length - 1, ScrollBehavior.instant);
+                                } else {
+                                    rows-list.content-y -= App.scroll-dir * page;
+                                }
+                            }
                             key-pressed(event) => {
                                 // a key pressed with Ctrl, Alt or Meta (on a Mac the Control
                                 // key) is no table key: it goes on to the window
@@ -1491,17 +1711,24 @@ export component ExamsScreen inherits Rectangle {
                                     return accept;
                                 }
                                 if ((event.text == Key.Return || event.text == " ") && ExamsVM.selected >= 0) {
-                                    ExamsVM.select(ExamsVM.rows[ExamsVM.selected].id);
+                                    // held, the key opens the exam once: the system repeats it
+                                    // while it stays down (a held arrow, above, moves on with
+                                    // every repeat)
+                                    if (!event.repeat) {
+                                        ExamsVM.select(ExamsVM.rows[ExamsVM.selected].id);
+                                    }
                                     return accept;
                                 }
                                 return reject;
                             }
-                            ListView {
+                            rows-list := ListView {
+                                // the last row is 16 px taller: the table's end space
                                 for row[i] in ExamsVM.rows: Rectangle {
-                                    height: 56px;
+                                    height: 56px + (i == ExamsVM.rows.length - 1 ? Theme.space-lg : 0px);
                                     ExamTableRow {
+                                        y: 0;
                                         width: parent.width;
-                                        height: parent.height;
+                                        height: 56px;
                                         data: row;
                                         key: row.id;
                                         selected: i == ExamsVM.selected;
@@ -1511,17 +1738,23 @@ export component ExamsScreen inherits Rectangle {
                                         }
                                     }
                                     if table-keys.has-focus && i == ExamsVM.selected: RowFocus {
+                                        y: 0;
                                         width: parent.width;
-                                        height: parent.height;
+                                        height: 56px;
                                     }
                                 }
+                            }
+                            // focused with no exam selected (a status chip hid it): round the list
+                            if table-keys.has-focus && ExamsVM.selected < 0: RowFocus {
+                                width: parent.width;
+                                height: parent.height;
                             }
                         }
                         // an empty folder: what goes here and how it gets here (the New-exam
                         // form floats over this, so its buttons are never shown twice)
                         if ExamsVM.rows.length == 0 && ExamsVM.filters[0].count == 0 && !ExamsVM.new-open: EmptyState {
                             vertical-stretch: 1;
-                            title: "No exams in this folder yet";
+                            title: ExamsVM.unreadable != "" ? "No exam in this folder could be read" : "No exams in this folder yet";
                             text: ExamsVM.can-open-workspace && App.can-browse
                                 ? "Each exam graded into this folder is listed here. Grade one from its scans with New exam, open the folder your exams are in, or start from Remark's graded Excel exports."
                                 : "Each exam graded into this folder is listed here. Grade one from its scans with New exam, or start from Remark's graded Excel exports.";
@@ -1547,6 +1780,13 @@ export component ExamsScreen inherits Rectangle {
                                     App.request("New exam");
                                 }
                             }
+                            if App.can-demo: GhostButton {
+                                text: "See a demo";
+                                accessible-description: "Opens a second window with invented exams. Nothing in it is read from or written to your exams folder";
+                                clicked => {
+                                    App.open-demo();
+                                }
+                            }
                         }
                         // exams the status filter or the search hides
                         if ExamsVM.rows.length == 0 && ExamsVM.filters[0].count > 0: EmptyState {
@@ -1558,6 +1798,29 @@ export component ExamsScreen inherits Rectangle {
                                     ExamsVM.search-text = "";
                                     ExamsVM.search("");
                                     ExamsVM.set-filter(0);
+                                    root.keys-to-table();
+                                }
+                            }
+                        }
+                        // the exam folders that could not be read, each with why: never rows, so
+                        // none of them opens; clear of the drawer that overlays the table's edge
+                        if ExamsVM.unreadable != "": VerticalLayout {
+                            padding: Theme.space-md;
+                            padding-right: ExamsVM.drawer-open && root.narrow ? Theme.drawer-width - Theme.space-xl + Theme.space-md : Theme.space-md;
+                            Rectangle {
+                                background: Theme.warning-soft;
+                                border-radius: Theme.radius-md;
+                                border-width: 1px;
+                                border-color: Theme.warning;
+                                height: unreadable-col.preferred-height;
+                                unreadable-col := VerticalLayout {
+                                    padding: Theme.space-sm;
+                                    Text {
+                                        text: ExamsVM.unreadable;
+                                        font-size: Theme.text-sm;
+                                        color: Theme.ink;
+                                        wrap: word-wrap;
+                                    }
                                 }
                             }
                         }
@@ -1566,6 +1829,9 @@ export component ExamsScreen inherits Rectangle {
             }
             if ExamsVM.drawer-open && !root.narrow: Drawer {
                 short: root.short;
+                closing => {
+                    root.keys-to-table();
+                }
             }
         }
         if ExamsVM.drawer-open && root.narrow: Drawer {
@@ -1573,6 +1839,9 @@ export component ExamsScreen inherits Rectangle {
             y: 0;
             height: parent.height;
             short: root.short;
+            closing => {
+                root.keys-to-table();
+            }
         }
         }
         // the run's notice sits here, above the status bar: nothing of the screen lies under it

@@ -4,7 +4,9 @@
 //! - the import shows its summary (counts, masked IDs, never a name) and writes `key.csv`,
 //!   `clo.csv` and `version_map.csv` owner-only; `--dry-run` writes nothing; points the totals
 //!   cannot determine are refused (exit 3) naming the questions, and `--points` settles them;
-//!   Remark's binary files are refused;
+//!   Remark's binary files are refused; an import that fails takes away the output folder it
+//!   made; one without learning objectives removes the `clo.csv` of an earlier import and says
+//!   so;
 //! - the exam graded with the imported key, the comparison prints the Restricted banner and
 //!   the counts and writes the report where asked.
 
@@ -189,6 +191,76 @@ fn import_writes_the_key_after_its_summary_and_refuses_undetermined_points() {
     let o = omr(&["import", "remark", p(&aky), "--dry-run"]);
     assert_eq!(o.status.code(), Some(3));
     assert!(String::from_utf8_lossy(&o.stderr).contains("never opened"));
+}
+
+/// An import that fails takes away the folders it made for `--out`, as `grade` and `key read`
+/// do, so that nothing is left to tidy up, and leaves a folder that was there before. Here the
+/// manifest cannot be signed: a file stands where this computer's key folder goes.
+#[test]
+fn an_import_that_fails_takes_away_the_output_folder_it_made() {
+    let d = tempfile::tempdir().unwrap();
+    let a = common::write(
+        d.path(),
+        "A_Graded.xlsx",
+        &xlsx(&book(0, &(0..16).collect::<Vec<_>>(), &[])),
+    );
+    let b = common::write(
+        d.path(),
+        "B_Graded.xlsx",
+        &xlsx(&book(1, &(16..32).collect::<Vec<_>>(), &[])),
+    );
+    let keys = common::write(d.path(), "keys", b"");
+    let there = d.path().join("there");
+    std::fs::create_dir(&there).unwrap();
+    for out in [d.path().join("new").join("import"), there.clone()] {
+        let o = Command::new(env!("CARGO_BIN_EXE_omr"))
+            .args(["import", "remark", p(&a), p(&b), "--out", p(&out)])
+            .env("OMR_KEY_DIR", &keys)
+            .output()
+            .expect("run omr");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(4), "{}: {err}", out.display());
+        assert!(
+            err.contains(&format!("device checkpoint key in {}", keys.display())),
+            "{}: {err}",
+            out.display()
+        );
+    }
+    assert!(
+        !d.path().join("new").exists(),
+        "the import left the folders it made"
+    );
+    assert!(
+        there.is_dir(),
+        "the import took away a folder it did not make"
+    );
+}
+
+/// An import of a workbook without learning objectives into the folder of an earlier import with
+/// them takes away the earlier clo.csv and says so, in words that hold for one workbook too, and
+/// its next command names no CLO file.
+#[test]
+fn an_import_without_learning_objectives_removes_the_clo_file_of_an_earlier_one() {
+    let d = tempfile::tempdir().unwrap();
+    let ks: Vec<usize> = (0..16).collect();
+    let mut with = book(0, &ks, &[]);
+    with.groups = vec![("CLO1".into(), 1, 4), ("CLO2".into(), 5, 8)];
+    let a = common::write(d.path(), "A_Statistics.xlsx", &xlsx(&with));
+    let b = common::write(d.path(), "A_Graded.xlsx", &xlsx(&book(0, &ks, &[])));
+    let out = d.path().join("import");
+    let clo = out.join("clo.csv");
+    let s = ok(&omr(&["import", "remark", p(&a), "--out", p(&out)]));
+    assert!(clo.is_file() && s.contains(" --clo "), "{s}");
+    let s = ok(&omr(&["import", "remark", p(&b), "--out", p(&out)]));
+    assert!(!clo.exists(), "{s}");
+    assert!(
+        s.contains(&format!(
+            "removed {}, written by an earlier import: this import has no learning objectives\n",
+            clo.display()
+        )),
+        "{s}"
+    );
+    assert!(!s.contains("--clo"), "{s}");
 }
 
 #[test]

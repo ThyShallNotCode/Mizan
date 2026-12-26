@@ -51,8 +51,9 @@ pub fn is_appledouble(path: &Path) -> bool {
 /// name), `.Spotlight-V100`, `.fseventsd`, `.TemporaryItems`, a network share's `.AppleDouble/`
 /// (Mac metadata under each file's own name) and an app-managed `.omr-done/` (§7.4); or one of
 /// Windows', in any case: `$RECYCLE.BIN` (a deleted file as `$R…` beside its `$I…` record),
-/// the older `RECYCLER`, and `System Volume Information`.
-fn is_system_folder(e: &walkdir::DirEntry) -> bool {
+/// the older `RECYCLER`, and `System Volume Information`. The listing of an exams folder leaves
+/// it out too ([`crate::vm::exams_folder`]): an exam in it is a deleted or a system copy.
+pub(crate) fn is_system_folder(e: &walkdir::DirEntry) -> bool {
     let name = e.file_name();
     e.file_type().is_dir()
         && (name.as_encoded_bytes().starts_with(b".")
@@ -61,52 +62,129 @@ fn is_system_folder(e: &walkdir::DirEntry) -> bool {
                 .any(|s| name.eq_ignore_ascii_case(s)))
 }
 
-/// Expands files and folders into the input files, folders walked recursively in name order.
-/// A path that does not exist is an error; files of other types inside folders are skipped, and
-/// so are a Mac's `._` companions ([`is_appledouble`]) and everything in the trash and system
-/// folders below a named folder (`is_system_folder`: hidden dot-folders such as `.Trashes`, and
-/// Windows' `$RECYCLE.BIN`), so a stick's root folder can be named. A folder named directly is
-/// walked even so, as a named file is taken as given; an explicitly named file of an unknown
-/// type is an error.
-pub fn collect_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, AppError> {
-    let mut out = Vec::new();
+/// Whether `path` is a file a system keeps beside a user's files, never a scan: a hidden (dot)
+/// file, such as a Mac's `.DS_Store` and `._` companions ([`is_appledouble`]), or the
+/// `Thumbs.db` and `desktop.ini` Windows writes into a folder of pictures, in any case.
+fn is_system_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| {
+        n.as_encoded_bytes().starts_with(b".")
+            || ["Thumbs.db", "desktop.ini"]
+                .iter()
+                .any(|s| n.eq_ignore_ascii_case(s))
+    })
+}
+
+/// What files and folders expand to ([`collect_inputs`]): the input files, and what the walk
+/// of the folders could not read or left out, so that a scan missing from a run can be traced.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InputFiles {
+    /// The input files, as [`collect_paths`] returns them.
+    pub files: Vec<PathBuf>,
+    /// Folders below a named folder that could not be read, each with why, in words
+    /// ([`crate::export::io_words`]), in path order: any scans in them are not in `files`.
+    pub unreadable: Vec<(PathBuf, String)>,
+    /// Files in the named folders that are not PDF, JPEG, PNG or TIFF, left out of `files`, in
+    /// path order. The files a system keeps beside a user's are not listed: hidden dot-files
+    /// (a Mac's `.DS_Store` and `._` companions) and Windows' `Thumbs.db` and `desktop.ini`.
+    pub left_out: Vec<PathBuf>,
+}
+
+/// Expands files and folders into the input files, folders walked recursively in name order,
+/// and lists what the walk could not read or left out ([`InputFiles`]). A path that does not
+/// exist is an error; files of other types inside folders are left out, and so are a Mac's `._`
+/// companions ([`is_appledouble`]) and everything in the trash and system folders below a named
+/// folder (`is_system_folder`: hidden dot-folders such as `.Trashes`, and Windows'
+/// `$RECYCLE.BIN`), so a stick's root folder can be named. A folder named directly is walked
+/// even so, as a named file is taken as given; an explicitly named file of an unknown type is
+/// an error, and so is a named folder that cannot be read (or whose listing breaks off): it is
+/// never taken for an empty one. A folder below it that cannot be read is listed, so that a run
+/// can go on without it and say so. Finding no input file is not an error here
+/// ([`collect_paths`]).
+pub fn collect_inputs(inputs: &[PathBuf]) -> Result<InputFiles, AppError> {
+    let mut found = InputFiles::default();
     for p in inputs {
         if p.is_dir() {
-            let mut files: Vec<PathBuf> = walkdir::WalkDir::new(p)
+            let mut files = Vec::new();
+            let walk = walkdir::WalkDir::new(p)
                 .sort_by_file_name()
                 .into_iter()
-                .filter_entry(|e| e.depth() == 0 || !is_system_folder(e))
-                .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_file())
-                .map(|e| e.into_path())
-                .filter(|f| kind_of(f).is_some() && !is_appledouble(f))
-                .collect();
+                .filter_entry(|e| e.depth() == 0 || !is_system_folder(e));
+            for entry in walk {
+                let e = match entry {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let why = e
+                            .io_error()
+                            .map_or_else(|| e.to_string(), crate::export::io_words);
+                        match e.path() {
+                            Some(at) if e.depth() > 0 => {
+                                found.unreadable.push((at.to_path_buf(), why));
+                            }
+                            // the named folder itself, or a listing that broke off
+                            _ => {
+                                return Err(AppError::Input(format!(
+                                    "{}: this folder cannot be read ({why}); allow access to it, \
+                                     or copy the scans to a folder you can open",
+                                    shown(p)
+                                )));
+                            }
+                        }
+                        continue;
+                    }
+                };
+                if !e.file_type().is_file() {
+                    continue;
+                }
+                let f = e.into_path();
+                if kind_of(&f).is_some() && !is_appledouble(&f) {
+                    files.push(f);
+                } else if !is_system_file(&f) {
+                    found.left_out.push(f);
+                }
+            }
             files.sort();
-            out.extend(files);
+            found.files.extend(files);
         } else if p.is_file() {
             if kind_of(p).is_none() {
                 return Err(AppError::Input(format!(
                     "{}: not a PDF, JPEG, PNG or TIFF file; leave it out, or save the scan as \
                      PDF or TIFF (every scanner can)",
-                    p.display()
+                    shown(p)
                 )));
             }
-            out.push(p.clone());
+            found.files.push(p.clone());
         } else {
             return Err(AppError::Input(format!(
                 "{}: no such file or folder; check the path",
-                p.display()
+                shown(p)
             )));
         }
     }
-    if out.is_empty() {
+    // A folder named twice, or one inside another named one, is listed once.
+    found.unreadable.sort();
+    found.unreadable.dedup();
+    found.left_out.sort();
+    found.left_out.dedup();
+    Ok(found)
+}
+
+/// `path` as a refusal names it: a student number in it masked.
+fn shown(path: &Path) -> String {
+    crate::export::mask_numbers(&path.display().to_string())
+}
+
+/// The input files that files and folders expand to ([`collect_inputs`], which also lists what
+/// the walk could not read or left out); finding none is an error.
+pub fn collect_paths(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, AppError> {
+    let found = collect_inputs(inputs)?;
+    if found.files.is_empty() {
         return Err(AppError::Input(
             "no input files (PDF, JPEG, PNG, TIFF) found; check the folder path (scanners can \
              save as PDF or TIFF)"
                 .into(),
         ));
     }
-    Ok(out)
+    Ok(found.files)
 }
 
 /// One input file held in memory.
@@ -155,11 +233,14 @@ impl SourceFile {
     }
 
     /// Reads a file straight into its shared buffer (a `Vec` converted afterwards would hold
-    /// the file twice at the peak). A file over [`MAX_FILE_BYTES`] is refused unread.
+    /// the file twice at the peak). A file over [`MAX_FILE_BYTES`] is refused unread. A file that
+    /// cannot be read is said in words ([`crate::export::read_words`]), never with the system's
+    /// error number.
     pub fn read(path: &Path) -> Result<Self, String> {
         use std::io::Read;
-        let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        let words = |e: std::io::Error| crate::export::read_words(path, &e);
+        let mut f = std::fs::File::open(path).map_err(words)?;
+        let len = f.metadata().map_err(words)?.len();
         if len > MAX_FILE_BYTES {
             return Err(format!(
                 "file of {len} bytes exceeds the {MAX_FILE_BYTES}-byte input limit; split the \
@@ -168,7 +249,7 @@ impl SourceFile {
         }
         let mut bytes: Arc<[u8]> = std::iter::repeat_n(0u8, len as usize).collect();
         let buf = Arc::get_mut(&mut bytes).expect("a new buffer has one owner");
-        f.read_exact(buf).map_err(|e| e.to_string())?;
+        f.read_exact(buf).map_err(words)?;
         Self::from_shared(path, bytes).ok_or_else(|| "unknown file type".to_string())
     }
 }
@@ -253,7 +334,7 @@ pub fn cap001(page_id: &str, detail: &str) -> Exception {
             ..Target::default()
         })
         .with_detail(format!(
-            "{detail}; page quarantined, batch continues; {REMEDY_FILE}"
+            "{detail}; this page is not graded, the rest of the batch is; {REMEDY_FILE}"
         ))
 }
 
@@ -411,7 +492,7 @@ pub fn page_id(sha384: &str, index: u32) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// CR-20 (R10): every input refusal says what to do.
@@ -425,10 +506,14 @@ mod tests {
         for (input, remedy) in [
             (bmp, "save the scan as PDF or TIFF"),
             (empty, "check the folder path"),
-            (dir.path().join("missing"), "check the path"),
+            (dir.path().join("2200000017.pdf"), "check the path"),
         ] {
             let e = collect_paths(&[input]).unwrap_err().to_string();
             assert!(e.contains(remedy), "{e}");
+            assert!(
+                !e.contains("2200000017"),
+                "the student number is masked: {e}"
+            );
         }
     }
 
@@ -510,5 +595,181 @@ mod tests {
             collect_paths(std::slice::from_ref(&trash)).unwrap(),
             [trash.join("501").join("scan021.pdf")]
         );
+    }
+
+    /// A folder of scans can hold files no run reads: a phone's HEIC photo, a BMP, a document.
+    /// They are left out of the input files and listed, at any depth, so that a student missing
+    /// from the run can be traced; the files a system keeps beside a user's (a Mac's `.DS_Store`
+    /// and `._` companions, Windows' `Thumbs.db` and `desktop.ini`) and everything in a trash or
+    /// system folder are left out unlisted.
+    #[test]
+    fn folders_list_the_files_of_other_types_they_leave_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("scans");
+        for f in [
+            "scan017.pdf",
+            "photo.bmp",
+            "IMG_0042.HEIC",
+            "day2/scan018.tif",
+            "day2/notes.docx",
+            "._scan017.pdf",
+            "._photo.bmp",
+            ".DS_Store",
+            "Thumbs.db",
+            "day2/desktop.ini",
+            "$RECYCLE.BIN/S-1-5-21-1/$R1A2B3C.bmp",
+            ".Trashes/501/old.bmp",
+        ] {
+            let f = root.join(f);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"%PDF-1.7").unwrap();
+        }
+        let found = collect_inputs(std::slice::from_ref(&root)).unwrap();
+        let scans = [
+            root.join("day2").join("scan018.tif"),
+            root.join("scan017.pdf"),
+        ];
+        assert_eq!(found.files, scans);
+        assert_eq!(
+            found.left_out,
+            [
+                root.join("IMG_0042.HEIC"),
+                root.join("day2").join("notes.docx"),
+                root.join("photo.bmp"),
+            ]
+        );
+        assert!(found.unreadable.is_empty(), "{:?}", found.unreadable);
+        assert_eq!(collect_paths(std::slice::from_ref(&root)).unwrap(), scans);
+        // a folder of other files alone holds no scan: listed, and the usual refusal to run
+        let only = dir.path().join("only");
+        std::fs::create_dir(&only).unwrap();
+        std::fs::write(only.join("photo.bmp"), b"BM").unwrap();
+        let found = collect_inputs(std::slice::from_ref(&only)).unwrap();
+        assert!(found.files.is_empty(), "{:?}", found.files);
+        assert_eq!(found.left_out, [only.join("photo.bmp")]);
+        let e = collect_paths(&[only]).unwrap_err().to_string();
+        assert!(e.contains("no input files"), "{e}");
+    }
+
+    /// Takes away the right to list a folder until dropped: every permission on Unix, a deny
+    /// entry for everyone on Windows. `None` where the folder can be listed even so (as root).
+    pub(crate) struct Locked(PathBuf);
+
+    impl Locked {
+        pub(crate) fn new(dir: &Path) -> Option<Self> {
+            let locked = Locked(dir.to_path_buf());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            #[cfg(windows)]
+            icacls(dir, &["/deny", "*S-1-1-0:(RD)"]);
+            std::fs::read_dir(dir).is_err().then_some(locked)
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+            #[cfg(windows)]
+            icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
+        }
+    }
+
+    /// Changes the access rights of a folder with the system's own tool.
+    #[cfg(windows)]
+    fn icacls(dir: &Path, args: &[&str]) {
+        let _ = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(args)
+            .output();
+    }
+
+    /// A folder this user may not open (its permissions, a share's access rights) is never taken
+    /// for an empty one: below a named folder it is skipped and listed with why, in words, so
+    /// that a run can go on without it and say so; named, it is refused with why and what to do.
+    /// Neither says it with the system's error number.
+    #[test]
+    fn a_folder_that_cannot_be_read_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("scans");
+        let day2 = root.join("day2");
+        std::fs::create_dir_all(&day2).unwrap();
+        std::fs::write(root.join("scan017.pdf"), b"%PDF-1.7").unwrap();
+        std::fs::write(day2.join("scan018.pdf"), b"%PDF-1.7").unwrap();
+        let Some(_locked) = Locked::new(&day2) else {
+            eprintln!("skipped: this user lists a folder even without the right to (root)");
+            return;
+        };
+        let found = collect_inputs(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(found.files, [root.join("scan017.pdf")]);
+        match found.unreadable.as_slice() {
+            [(folder, why)] => assert!(
+                folder == &day2 && why == "Mizan is not allowed to use it",
+                "{folder:?}: {why}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            collect_paths(std::slice::from_ref(&root)).unwrap(),
+            [root.join("scan017.pdf")]
+        );
+        let e = collect_paths(std::slice::from_ref(&day2)).unwrap_err();
+        assert!(matches!(e, AppError::Input(_)), "{e}");
+        let e = e.to_string();
+        assert!(
+            e.ends_with(&format!(
+                "{}: this folder cannot be read (Mizan is not allowed to use it); allow access \
+                 to it, or copy the scans to a folder you can open",
+                shown(&day2)
+            )),
+            "{e}"
+        );
+    }
+
+    /// A scan that cannot be read is said in words, as every file Mizan reads: a folder in its
+    /// place is said as a folder on every system (Windows refuses to open it, other systems to
+    /// read from it), never with the system's error number.
+    #[test]
+    fn a_scan_that_cannot_be_read_is_said_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        // named as a scan, and not empty: an empty folder can have no size, and then nothing is
+        // read from it
+        let folder = dir.path().join("scan017.pdf");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("scan018.pdf"), b"%PDF-1.7").unwrap();
+        assert_eq!(
+            SourceFile::read(&folder).unwrap_err(),
+            "a folder, not a file"
+        );
+    }
+
+    /// On Windows a scan another program holds open and shares with no one, as a scanner's
+    /// software can while it writes the file, cannot be opened: why is said in the system's
+    /// words, without its error number ("(os error 32)") and its full stop. Let go, it is read.
+    #[cfg(windows)]
+    #[test]
+    fn a_scan_another_program_holds_open_is_said_in_the_systems_words() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let scan = dir.path().join("scan017.pdf");
+        std::fs::write(&scan, b"%PDF-1.7").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&scan)
+            .unwrap();
+        let e = SourceFile::read(&scan).unwrap_err();
+        assert!(
+            !e.is_empty() && !e.contains("(os error") && !e.ends_with('.'),
+            "{e}"
+        );
+        drop(held);
+        assert_eq!(SourceFile::read(&scan).unwrap().bytes.len(), 8);
     }
 }

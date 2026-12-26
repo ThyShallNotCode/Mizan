@@ -50,14 +50,27 @@ pub enum BackendError {
     Invalid(String),
     /// The action is not allowed in the current state or for the current role.
     Denied(String),
+    /// The exam's folder, the disk or Mizan itself failed: a failure, not a refusal (shown in
+    /// the error tone and announced at once).
+    Failed(String),
 }
 
 impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotFound(m) | Self::Invalid(m) | Self::Denied(m) => f.write_str(m),
+            Self::NotFound(m) | Self::Invalid(m) | Self::Denied(m) | Self::Failed(m) => {
+                f.write_str(m)
+            }
         }
     }
+}
+
+/// What a release did: the results are released (recorded) even when the exports written
+/// after it failed; `exported` says whether they were written, and `text` says both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    pub text: String,
+    pub exported: bool,
 }
 
 impl std::error::Error for BackendError {}
@@ -217,6 +230,52 @@ pub struct UserInfo {
     pub initials: String,
 }
 
+/// The initials an avatar shows for `name`: the first letters of its first and last words (of a
+/// name in one word, its first letter), upper-cased. Words are split at white space and full
+/// stops; an English title before the name (Dr., Prof. …) is passed over while a word remains,
+/// an Arabic one is not yet. The article of a family name is passed over ([`family_initial`]). Two
+/// Arabic letters get a zero-width non-joiner between them, so they are drawn as two letters,
+/// never joined into one word.
+pub fn initials(name: &str) -> String {
+    const TITLES: [&str; 8] = ["dr", "prof", "professor", "mr", "mrs", "ms", "miss", "eng"];
+    let mut words: Vec<&str> = name
+        .split(|c: char| c.is_whitespace() || c == '.')
+        .filter(|w| !w.is_empty())
+        .collect();
+    while words.len() > 1 && TITLES.contains(&words[0].to_lowercase().as_str()) {
+        words.remove(0);
+    }
+    let first = words.first().and_then(|w| w.chars().next());
+    let last = match words.as_slice() {
+        [_, .., last] => family_initial(last),
+        _ => None,
+    };
+    let arabic = |c: char| ('\u{0600}'..='\u{06FF}').contains(&c);
+    let mut out = String::new();
+    for c in first.into_iter().chain(last) {
+        if out.chars().last().is_some_and(arabic) && arabic(c) {
+            out.push('\u{200C}');
+        }
+        out.extend(c.to_uppercase());
+    }
+    out
+}
+
+/// The initial of a family name past its article, which would give many people the same one:
+/// the letter after "Al-" or "el-" (any case), and the third letter of a name that starts with
+/// "ال" and has more than three letters.
+fn family_initial(word: &str) -> Option<char> {
+    let letters: Vec<char> = word.chars().collect();
+    let lower = word.to_lowercase();
+    if word.starts_with("ال") && letters.len() > 3 {
+        Some(letters[2])
+    } else if (lower.starts_with("al-") || lower.starts_with("el-")) && letters.len() > 3 {
+        Some(letters[3])
+    } else {
+        letters.first().copied()
+    }
+}
+
 /// Exams dashboard.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dashboard {
@@ -224,7 +283,8 @@ pub struct Dashboard {
     pub term: TermLabel,
     pub stats: DashboardStats,
     pub exams: Vec<ExamSummary>,
-    /// Engine and manifest line for the status bar, e.g. "Mizan 0.1.0 · config 7f3a…b21c".
+    /// Engine and manifest line of the exam opened first, e.g. "Mizan 0.1.0 · config 7f3a…b21c"
+    /// (the status bar shows that of the exam on show: [`Backend::engine_line_for`]).
     pub engine: String,
     /// Workspace path or name for the status bar.
     pub workspace: String,
@@ -491,6 +551,45 @@ pub struct AppendInfo {
     pub note: String,
 }
 
+/// Where a batch's run stands: what the Scan screen's status pill and time left say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchState {
+    /// Pages are being read.
+    Running,
+    /// The capture agent holds the batch: the pages left wait.
+    Paused,
+    /// The run ended and its batch is stored.
+    Complete,
+    /// The run stopped on an error; its activity log says why.
+    Failed,
+    /// The run was cancelled.
+    Cancelled,
+}
+
+/// The pages of a finished batch: found in the scan files, and what became of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageTally {
+    /// Pages in the scan files.
+    pub found: u32,
+    /// Found, less the refused, duplicate and blank pages.
+    pub read: u32,
+    /// Blank backs, dropped.
+    pub blank: u32,
+    /// Pages refused: a damaged, unsupported or lossy-compressed scan.
+    pub refused: u32,
+    /// Copies of a page already read, ignored.
+    pub duplicates: u32,
+}
+
+/// The run of an exam that the Scan screen can stop (its stop is worded for it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunKind {
+    /// A new exam being graded.
+    Grading,
+    /// A roster given to a graded exam, its students being matched.
+    RosterMatch,
+}
+
 /// Live batch progress (DESIGN §9.3). A snapshot: the shell re-reads it after [`Backend::pump`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BatchProgress {
@@ -499,11 +598,14 @@ pub struct BatchProgress {
     pub batch_label: String,
     /// e.g. "hot folder".
     pub source: String,
-    /// e.g. "fi-8170 · 300 dpi · gray".
+    /// e.g. "200 dpi · greyscale scan".
     pub device: String,
-    pub running: bool,
+    pub state: BatchState,
     pub pages_done: u32,
     pub pages_total: u32,
+    /// The pages of the batch once it is stored (the PAGES tile then shows the pages read);
+    /// `None` while a run reads them.
+    pub pages: Option<PageTally>,
     pub pages_per_sec: f64,
     /// Spec floor for the gauge tick (40 pages/s, §2.4).
     pub floor_pages_per_sec: f64,
@@ -543,6 +645,13 @@ pub struct BatchProgress {
     pub pausable: bool,
     /// Adding a later batch of scans to this exam.
     pub append: AppendInfo,
+}
+
+impl BatchProgress {
+    /// True while pages are being read.
+    pub fn running(&self) -> bool {
+        self.state == BatchState::Running
+    }
 }
 
 // ------------------------------------------------------------------------------------- review
@@ -616,8 +725,12 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuggestionSource {
     Engine,
+    /// What a reviewer decided, asked about again, with what an answer reads as now.
+    Reviewer(Option<String>),
     Rule(String),
-    Ai { model: String },
+    Ai {
+        model: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -838,8 +951,8 @@ pub struct ReviewItem {
 /// A review command (§13.3). Every one becomes an audited event in the core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewAction {
-    /// Record what is marked. `accepted_suggestion` is true when the reviewer pressed
-    /// "Accept suggestion" without choosing anything else (automation-bias metrics, §13.4).
+    /// Record what is marked. `accepted_suggestion` is true when the reviewer pressed Accept
+    /// on the suggestion without choosing anything else (automation-bias metrics, §13.4).
     Resolve {
         decision: Decision,
         accepted_suggestion: bool,
@@ -1108,6 +1221,8 @@ pub enum Verdict {
     NotAttained,
     /// SCO-014 thin evidence or SCO-023 small n: shown, never decided silently.
     InsufficientEvidence,
+    /// No evidence (SCO-012): no figure and no verdict, never 0 %.
+    NotAssessed,
 }
 
 /// Attainment policy summary printed with every result.
@@ -1118,7 +1233,7 @@ pub struct PolicyView {
     pub tau: f64,
     /// Class target T, 0..1.
     pub target: f64,
-    /// e.g. "point" or "ci_lower".
+    /// e.g. "point" or "lower CI bound".
     pub verdict_basis: String,
     /// Which mappings are evidence, e.g. "approved mappings only".
     pub mapping_basis: String,
@@ -1135,17 +1250,19 @@ pub struct CloAttainment {
     pub domain: NqfDomain,
     /// Target T for this CLO (per-CLO override allowed).
     pub target: f64,
-    /// Average μ and its 95 % CI.
-    pub average: f64,
-    pub average_ci: (f64, f64),
+    /// Average μ and its 95 % CI (`None` when not computed, as for a CLO with no evidence).
+    pub average: Option<f64>,
+    pub average_ci: Option<(f64, f64)>,
     /// Threshold-proportion π and its Wilson 95 % CI.
-    pub proportion: f64,
-    pub proportion_ci: (f64, f64),
+    pub proportion: Option<f64>,
+    pub proportion_ci: Option<(f64, f64)>,
     pub n: u32,
     pub verdict: Verdict,
+    /// Answers counted toward it still wait in Review (SCO-033): the verdict may change.
+    pub provisional: bool,
     /// The CI of the deciding statistic contains T ("statistically indistinguishable", §11.3).
     pub ci_contains_target: bool,
-    /// Evidence summary, e.g. "Q3–5, Q12 · 4 items · Σw 3.5".
+    /// Evidence summary, e.g. "Q3–5, Q12 · 4 items · weight 3.5".
     pub mapping_note: String,
 }
 
@@ -1245,13 +1362,15 @@ pub struct KeySheetRow {
 pub struct KeySheetScan {
     /// File and page, e.g. `key-A.png page 1`.
     pub label: String,
-    /// Named as a key sheet ("named") or found among the students' scans ("found in the stack").
+    /// Named as a key sheet ("named as a key sheet") or found among the students' scans ("found
+    /// in the stack"); a sheet read for the preview, before it is confirmed, is "read from the
+    /// file".
     pub origin: String,
     /// The student-number grid as read (the key-sheet marker, e.g. `0000000000`).
     pub id_read: String,
     /// The version bubbled on the sheet.
     pub version: String,
-    /// Registration summary, e.g. "matched 684/687 bubbles, rms 0.41 px".
+    /// How the sheet lined up, in words, e.g. "lined up on 684 of 687 printed bubbles".
     pub registration: String,
     /// SHA-384 of the file, abbreviated.
     pub digest: String,
@@ -1292,7 +1411,8 @@ pub struct KeySheetSummary {
     pub versions: Vec<KeySheetVersion>,
     /// Key sheets that give no key, with the reason.
     pub unusable: Vec<KeySheetScan>,
-    /// Versions without a key sheet and where their key comes from.
+    /// Versions without a key sheet and where their key comes from (in a preview: what becomes of
+    /// it).
     pub other_versions: Vec<(String, String)>,
     /// What confirming does (shown beside the Confirm button).
     pub consequence: String,
@@ -1817,6 +1937,9 @@ pub enum JobOutcome {
     Added,
     /// A roster given to a graded exam.
     Roster,
+    /// The key read from key sheets in Setup applied to a graded exam (the key sheets added,
+    /// every page read again): in force, or waiting for the rows still to decide.
+    KeyApplied,
     Failed,
     /// Cancelled by the operator: a new exam stored nothing.
     Cancelled,
@@ -1834,6 +1957,17 @@ pub enum ExportsState {
     /// Written before a later change (a decision, the key, the roster): Write all exports
     /// updates them.
     Older,
+}
+
+/// An exam that could not be saved and closed ([`Backend::close_all`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unclosed {
+    /// The exam, then why, in words: "cs213-quiz-1: one of the exam's files could not be read
+    /// or saved (Access is denied)".
+    pub line: String,
+    /// True when the exam itself was saved, and only this computer's copy of its checkpoint, in
+    /// Mizan's own data folder, was not kept: nothing in the exam needs checking.
+    pub saved: bool,
 }
 
 /// A next step the completion notice offers.
@@ -1881,6 +2015,13 @@ pub trait Backend {
     fn dashboard(&self) -> Dashboard;
     /// The exam the user worked on last (the shell opens it first).
     fn default_exam(&self) -> Option<ExamId>;
+    /// The status bar's line for `exam`, the exam on show: Mizan's version and the recognition
+    /// configuration the exam was graded with ("Mizan 0.1.0 · config 7f3a…b21c"). The default
+    /// is the dashboard's line.
+    fn engine_line_for(&self, exam: Option<&ExamId>) -> String {
+        let _ = exam;
+        self.dashboard().engine
+    }
 
     // ---- setup
     fn exam_setup(&self, exam: &ExamId) -> Option<ExamSetup>;
@@ -1944,7 +2085,14 @@ pub trait Backend {
         let _ = (exam, item, student_id);
         false
     }
-    /// Compensates the latest not-yet-undone event; returns the item it re-opened.
+    /// True when this backend records [`Decision::Duplicate`] (`D`) on an identity item: Review
+    /// offers it only then. The default records none, as the real core, which has no duplicate
+    /// decision and refuses one.
+    fn records_duplicates(&self) -> bool {
+        false
+    }
+    /// Compensates the latest not-yet-undone event; returns its item, open again unless the key
+    /// has changed since and answers the question.
     fn undo(&mut self, exam: &ExamId) -> Result<Option<ItemId>, BackendError>;
     /// Review events of the exam, oldest first.
     fn review_history(&self, exam: &ExamId) -> Vec<DecisionRecord>;
@@ -1992,6 +2140,13 @@ pub trait Backend {
         None
     }
 
+    /// The folder of Mizan's own data on this computer: the window's settings and this
+    /// computer's signing key (Settings, About Mizan, names it and shows it in the file
+    /// manager). `None` without one. The default has none.
+    fn data_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// True when this backend opens exams folders ([`Backend::open_workspace`]): the Exams
     /// screen offers to open another folder and to read the folder again. The default opens
     /// none.
@@ -2035,6 +2190,15 @@ pub trait Backend {
         ))
     }
 
+    /// The exam folders of the exams folder that could not be read (damaged, or saved by a
+    /// newer version), and the folders the listing could not enter (the exams folder itself
+    /// too), whose exams are not listed, each named with why and what to do; `None` when every
+    /// one was read. The Exams screen shows it under the exams, which never list them, so none
+    /// of them opens. The default reads no folder.
+    fn unreadable_exams(&self) -> Option<String> {
+        None
+    }
+
     /// The folder of `exam`: it holds the exam's `project.omrproj` and the exports written
     /// beside it. `None` while the exam has no folder (it is being graded) or is unknown.
     fn exam_folder(&self, exam: &ExamId) -> Option<std::path::PathBuf> {
@@ -2053,7 +2217,7 @@ pub trait Backend {
     /// Saves and closes every exam open (each writes its signed checkpoint), as the window
     /// closes or another folder opens; returns what could not be closed. The default has none
     /// open.
-    fn close_all(&mut self) -> Vec<String> {
+    fn close_all(&mut self) -> Vec<Unclosed> {
         Vec::new()
     }
 
@@ -2354,14 +2518,22 @@ pub trait Backend {
 
     /// Releases the exam's results (§13.4): refused while anything blocks release; the
     /// released score run is frozen in the audit log and the exports, the Blackboard upload
-    /// with them, are written. Returns what happened. The default refuses.
-    fn release(&mut self, exam: &ExamId) -> Result<String, BackendError> {
+    /// with them, are written. Returns what happened: a release that was recorded is returned
+    /// as one even when only the exports after it failed. The default refuses.
+    fn release(&mut self, exam: &ExamId) -> Result<Released, BackendError> {
         let _ = exam;
         Err(BackendError::Denied(
             "Releasing needs a graded exam: close the demo and start Mizan again to open your \
              exams"
                 .into(),
         ))
+    }
+
+    /// Whether the exam's results are released and nothing changed since (§13.4): releasing
+    /// again waits for a change. The default: never released.
+    fn released(&self, exam: &ExamId) -> bool {
+        let _ = exam;
+        false
     }
 
     /// Starts adding a later batch of scans (files or folders) to a graded exam (§8.1): the
@@ -2415,11 +2587,12 @@ pub trait Backend {
         false
     }
 
-    /// True while `exam` is being graded as a new exam: the Scan screen offers Cancel
-    /// grading. The default runs nothing.
-    fn can_cancel(&self, exam: &ExamId) -> bool {
+    /// The run of `exam` the Scan screen can stop now: a new exam being graded (Cancel grading)
+    /// or a roster being matched (Stop matching); `None` while none can be (scans being added,
+    /// a run being saved). The default runs nothing.
+    fn can_cancel(&self, exam: &ExamId) -> Option<RunKind> {
         let _ = exam;
-        false
+        None
     }
 
     /// Cancels the run in progress: it stops after the pages being read, before anything is
@@ -2495,4 +2668,42 @@ pub fn wind_down(backend: &std::cell::RefCell<dyn Backend>, limit: Duration) -> 
         std::thread::sleep(Duration::from_millis(50));
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initials;
+
+    /// An avatar's initials are the first letters of the name's first and last words, an
+    /// English title before the name passed over while a word remains, and the article of a
+    /// family name ("Al-", "el-") passed over too.
+    #[test]
+    fn an_avatar_shows_the_first_and_last_names_initials() {
+        for (name, shown) in [
+            ("Dr. Test Example-Name", "TE"),
+            ("Test", "T"),
+            ("Dr.", "D"),
+            ("Test Al-Example", "TE"),
+            ("prof. test middle el-example", "TE"),
+            ("MISS Test Example", "TE"),
+            ("", ""),
+        ] {
+            assert_eq!(initials(name), shown, "{name:?}");
+        }
+    }
+
+    /// Two Arabic initials are two letters, never one word: a zero-width non-joiner keeps them
+    /// apart. The article "ال" of a family name longer than three letters is passed over.
+    #[test]
+    fn arabic_initials_are_two_letters_never_one_word() {
+        for (name, shown) in [
+            ("اختبار المثال", "ا\u{200C}م"),
+            ("مشرف التجربة", "م\u{200C}ت"),
+            ("مشرف الف", "م\u{200C}ا"),
+            ("مشرف", "م"),
+            ("Test المثال", "Tم"),
+        ] {
+            assert_eq!(initials(name), shown, "{name:?}");
+        }
+    }
 }

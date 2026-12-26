@@ -105,7 +105,8 @@ impl Default for Tp154Labels {
                     "التعليق على نتائج التقييم",
                 ]),
             },
-            source: "built-in (spec §11.7 field names; replace with the pinned template package)"
+            source: "Mizan's built-in field names (check them against the NCAAA template in \
+                     force before submitting)"
                 .into(),
         }
     }
@@ -177,17 +178,29 @@ impl Tp154<'_> {
             notes: vec![
                 format!("Students listed: {} (percentage denominator).", a1.total),
                 "Letters on the Saudi scale (CUA 1444/9/1); DN is reported as Denied Entry and \
-                 counts as F only for GPA (§10.6)."
+                 counts as F only for GPA."
                     .into(),
                 format!("Wording: {}.", self.labels.source),
             ],
             rtl: self.headers == Headers::Arabic,
             widths,
+            print_cols: None,
         }
     }
 
     /// B.1 as a sheet: one group row per NQF domain, then its CLO rows.
     pub fn b1_sheet(&self, b1: &B1Table) -> Sheet {
+        self.b1(b1, true)
+    }
+
+    /// B.1 as a CSV sheet: a CSV carries no footnote, so its actual levels carry no `*` that
+    /// refers to one.
+    pub fn b1_csv_sheet(&self, b1: &B1Table) -> Sheet {
+        self.b1(b1, false)
+    }
+
+    /// B.1, with the footnote's `*` after each actual level (`marked`) or without it.
+    fn b1(&self, b1: &B1Table, marked: bool) -> Sheet {
         let headers = self
             .langs()
             .into_iter()
@@ -216,7 +229,11 @@ impl Tp154<'_> {
                     Cell::text(r.plo_codes.join(", ")),
                     Cell::text(r.methods.clone()),
                     Cell::text(r.targeted.clone()),
-                    Cell::text(r.actual.clone()),
+                    Cell::text(if marked {
+                        r.actual.clone()
+                    } else {
+                        r.actual.replacen(" *", "", 1)
+                    }),
                     Cell::text(r.comment.clone()),
                 ]));
             }
@@ -225,7 +242,8 @@ impl Tp154<'_> {
         if b1.draft_watermark {
             notes.insert(
                 0,
-                "DRAFT MAPPINGS — not for submission (SCO-032 open) / مسودة".into(),
+                "DRAFT: the outcome mappings are not approved yet; not for submission / مسودة"
+                    .into(),
             );
         }
         notes.push(format!("Wording: {}.", self.labels.source));
@@ -237,6 +255,7 @@ impl Tp154<'_> {
             notes,
             rtl: self.headers == Headers::Arabic,
             widths: vec![6.0, 50.0, 14.0, 34.0, 14.0, 40.0, 40.0],
+            print_cols: None,
         }
     }
 
@@ -247,7 +266,7 @@ impl Tp154<'_> {
 
     /// B.1 as CSV.
     pub fn write_b1_csv<W: Write>(&self, w: &mut W, b1: &B1Table) -> Result<(), ReportError> {
-        write_csv(w, &self.b1_sheet(b1))
+        write_csv(w, &self.b1_csv_sheet(b1))
     }
 
     /// A.1 and B.1 as one XLSX workbook.

@@ -5,11 +5,12 @@
 use crate::engine::PageRead;
 use crate::exam::{ExamDefinition, ParsedKey};
 use crate::ingest::SourceKind;
-use crate::review::ReviewState;
+use crate::review::{ItemKind, ReviewItem, ReviewState};
 use omr_identity::IdentityStatus;
 use omr_imaging::CaptureKind;
 use omr_model::{EngineManifest, Exception, QuestionOutcome, Response, Severity};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Snapshot schema version.
 pub const SESSION_SCHEMA: u32 = 1;
@@ -19,7 +20,8 @@ pub const SESSION_SCHEMA: u32 = 1;
 pub struct SourceInfo {
     /// File name.
     pub name: String,
-    /// SHA-384 of the bytes.
+    /// SHA-384 of the bytes; for a file that could not be read, which has none, a hash of its
+    /// path, kept for its page ID.
     pub sha384: String,
     /// BLAKE3 address in the project's object store.
     pub blake3: Option<String>,
@@ -490,10 +492,10 @@ pub struct Session {
     pub manifest: EngineManifest,
     /// Inputs.
     pub sources: Vec<SourceInfo>,
-    /// Pages in canonical order (source SHA-384, page index), key sheets (§10.1) after every
-    /// other page so the students' page indices never depend on them. Persisted once, apart from the
-    /// session (`pages.json`): pages never change after grading, the session does with every
-    /// review action.
+    /// Pages in canonical order (source SHA-384, page index; files that could not be read after
+    /// them, by file name), key sheets (§10.1) after every other page so the students' page
+    /// indices never depend on them. Persisted once, apart from the session (`pages.json`): pages
+    /// never change after grading, the session does with every review action.
     #[serde(skip, default)]
     pub pages: Vec<PageState>,
     /// Booklets in canonical order. Persisted apart from the session header, in chunks
@@ -567,6 +569,17 @@ impl Session {
         self.key_sheets.pending
     }
 
+    /// True when an item asks again about what a reviewer decided, which is then its proposal
+    /// (§13.4): an answer or a student (SYS-032), or the version of a sheet whose new scan is
+    /// in doubt too.
+    pub fn asked_again(&self, it: &ReviewItem) -> bool {
+        let version = it.kind == ItemKind::Form && it.is_open();
+        it.code == "SYS-032"
+            || it
+                .booklet
+                .is_some_and(|b| version && self.booklets[b].form_source == FormSource::Reviewed)
+    }
+
     /// The release gate: `None` when releasable, otherwise the reason.
     pub fn release_blocked(&self) -> Option<String> {
         let mut why = Vec::new();
@@ -601,6 +614,49 @@ impl Session {
                 ));
             } else {
                 why.push(format!("{open} ERROR/BLOCKER open"));
+            }
+        }
+        // Every run asks when a student is on two sheets; an exam an older build graded may
+        // count one twice.
+        let asked: BTreeSet<Option<usize>> = (self.review.items.iter())
+            .filter(|i| i.is_open() && i.kind == ItemKind::Identity)
+            .map(|i| i.booklet)
+            .collect();
+        let mut sheets = BTreeMap::new();
+        for (i, b) in self.booklets.iter().enumerate() {
+            if let Some(student) = b.student().filter(|_| !asked.contains(&Some(i)))
+                && let Some(other) = sheets.insert(student, b.label())
+            {
+                why.push(format!(
+                    "{other} and {} count for one student: add the exam's scans again, and the \
+                     review asks whose each one is",
+                    b.label()
+                ));
+            }
+        }
+        // It may also have left a sheet without its student, unasked.
+        for (i, b) in self.booklets.iter().enumerate() {
+            let settled = b.student().is_some() || b.identity.confirmed;
+            if !settled && !asked.contains(&Some(i)) {
+                why.push(format!(
+                    "{} has no student: add the exam's scans again, and the review asks whose it \
+                     is",
+                    b.label()
+                ));
+            }
+        }
+        // It may also have scored a sheet without a version under one key for all of them, before
+        // a key that tells them apart.
+        let apart = |k: &EffectiveKey| k.forms.iter().any(|f| *f != k.forms[0]);
+        if self.key.as_ref().is_some_and(apart) {
+            for b in &self.booklets {
+                if b.form_source == FormSource::Shared {
+                    why.push(format!(
+                        "{} has no version, and the versions differ now: add the exam's scans \
+                         again, and the review asks which one it is",
+                        b.label()
+                    ));
+                }
             }
         }
         if self.flags.computing() && !self.key_unconfirmed() {

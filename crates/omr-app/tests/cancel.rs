@@ -207,7 +207,7 @@ fn a_cancel_once_the_store_stage_has_begun_is_too_late() {
     assert_eq!(p.session.booklets.len(), usize::from(SHEETS));
     p.close().unwrap();
     // Written whole: the exam opens and passes the audit checks.
-    let p = ExamProject::open(&out.join("project.omrproj"), "principal:test").unwrap();
+    let mut p = ExamProject::open(&out.join("project.omrproj"), "principal:test").unwrap();
     p.check_audited().unwrap();
     p.store().unwrap().verify().unwrap();
 }
@@ -266,7 +266,7 @@ fn a_cancelled_append_keeps_its_spool_and_the_same_scans_add_again() {
         (usize::from(SHEETS), usize::from(SHEETS) + 2)
     );
     p.close().unwrap();
-    let p = ExamProject::open(&pkg, "principal:test").unwrap();
+    let mut p = ExamProject::open(&pkg, "principal:test").unwrap();
     assert_eq!(p.session.booklets.len(), usize::from(SHEETS) + 2);
     p.check_audited().unwrap();
     p.store().unwrap().verify().unwrap();

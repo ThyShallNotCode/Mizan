@@ -65,7 +65,7 @@ expectation tied to the real exams out of the repository.
 | A8 | Pass | 17 scoring oracle tests |
 | A9 | Pass | 12 outcome oracle tests |
 | A10 | Pass | 0 unknown exception codes in 241 source files; UNREADABLE never EMPTY through scoring; 15 adversarial tests give each hostile input its Appendix A code (11 defects fixed) |
-| A11 | Pass | `crates/shell-slint/tests/req_a11.rs` (13 tests, demo data) and `req_a11_real.rs` (10 tests over omr-app: review and release, New exam (also with key sheets), key replacement, key sheets read in Setup and confirmed through the audited path, flag stability in Results, live grading, added batches, a tampered project); screenshots in `docs/design/screens/` and `docs/design/screens/real/` (the key-sheet screens `setup-keysheet`, `scan-keysheet` included). Headless only (Linux, and in CI on Windows Server 2025): never run in a real window |
+| A11 | Pass | `crates/shell-slint/tests/req_a11.rs` (13 tests, demo data) and `req_a11_real.rs` (10 tests over omr-app: review and release, New exam (also with key sheets), key replacement, key sheets read in Setup and confirmed through the audited path, flag stability in Results, live grading, added batches, a tampered project); screenshots in `docs/design/screens/` and `docs/design/screens/real/` (the key-sheet screens `setup-keysheet`, `scan-keysheet` included). The tests and screenshots are headless (Linux, and in CI on Windows Server 2025); in a real window it has run only in automated walks over made-up exams, on one Windows 11 PC |
 
 ## 2. Scope
 
@@ -84,8 +84,8 @@ expectation tied to the real exams out of the repository.
   percentile CIs of r_ir below N = 1,000, Fisher-z above); a probable mis-key at normal
   confidence (SCO-001 ERROR) is a review item that blocks release until the instructor changes
   the key, accepts a second answer, voids the item or keeps the key with a reason and a note.
-- SQLite project store with a SHA-384 hash-chained event log (§14.2–§14.4): the session snapshot bound to the chain (`SnapshotSaved`), projections replayed against their events on open, checkpoints signed with a per-device ECDSA P-384 key and kept outside the project (truncation, re-chained logs and older copies refused with SYS-011), reviewer notes stored by salted reference so they can be erased.
-- Privacy controls of §14.2–§14.4 and §19: project folders and exports owner-only (0700/0600), sync and network folders refused (SYS-015; on Windows so far only UNC paths and sync-client marker files, and on a Mac sync folders only at their usual paths or by their marker files and network volumes not yet: see the Windows and macOS items in the deferred list), student numbers masked in CLI output unless revealed, reveals and crop exports recorded in the audit log.
+- SQLite project store with a SHA-384 hash-chained event log (§14.2–§14.4): the session snapshot bound to the chain (`SnapshotSaved`) in one transaction with what it records, projections replayed against their events on open, checkpoints signed with a per-device ECDSA P-384 key and kept outside the project (truncation, re-chained logs and older copies refused with SYS-011), reviewer notes stored by salted reference so they can be erased.
+- Privacy controls of §14.2–§14.4 and §19: project folders and exports owner-only (0700/0600, on Linux and macOS), sync and network folders refused (SYS-015; on Windows so far only UNC paths and sync-client marker files, and on a Mac sync folders only at their usual paths or by their marker files and network volumes not yet: see the Windows and macOS items in the deferred list), student numbers masked in CLI output unless revealed, reveals and crop exports recorded in the audit log.
 - Migration from Remark Office OMR (§3.5 item 3, PAR-09), narrowed (see the deferred list):
   its graded Excel exports become a key file with exact points per version (checked against
   every total Remark reported, and refused where the export does not determine them), the
@@ -95,6 +95,12 @@ expectation tied to the real exams out of the repository.
   difference for review, where it holds release and its decision becomes a field label (Q-08:
   its head-to-head figures stay inside the university). Remark's binary formats are never read.
 - CSV/XLSX/HTML exports (§16.3, §17), listed in a manifest signed with the device key; the release step (§13.4: `ResultsReleased`, superseded by any later change) gates the Blackboard grade-center upload.
+- Scans, key sheets or a roster added to a graded exam: it is graded again whole, and every
+  review decision carries over (§8.1, §13.4). Wider than the spec's SYS-032: a student given by
+  hand who turns up on another sheet is asked about on both sheets (SYS-032 on the first, IDN-005
+  on the other). An exam an earlier build left counting one student on two sheets, with a sheet
+  that lost its student, or scoring a sheet without a version under a key that was alike for all of
+  them, is not released; one released already stays so until it is released again.
 - The end-to-end pipeline in `omr-app` with rayon parallelism.
 - The New-exam proposal (G-3): a survey of the scans before the exam is defined (one
   recognition pass in memory under a definition that reads every printed row, version and key
@@ -103,7 +109,12 @@ expectation tied to the real exams out of the repository.
   disagrees and gives `define` inputs only when nothing is left to ask (`omr_app::propose`,
   `omr survey`). Its thresholds are untuned (one `Thresholds` struct).
 - The `omr` CLI.
-- The Slint desktop shell (§5.2): an exams folder by default (demo data only with `--demo`, marked on every screen), a New-exam card that checks the scans, proposes every value with its source, asks when the evidence disagrees and grades exactly what it shows, setup with key replacement, live import and added batches, the review queue, results with release and exports, and outcomes.
+- The Slint desktop shell (§5.2): an exams folder by default (demo data only with `--demo`, or in the second window that *See a demo* opens from an empty exams folder, marked on every screen), a New-exam card that checks the scans, proposes every value with its source, asks when the evidence disagrees and grades exactly what it shows, setup with key replacement, live import and added batches, the review queue, results with release and exports, and outcomes.
+  - A command's answer: the status line announces each message (politely; a failure, in the
+    error tone, at once), and a refusal or failure is said whole under the buttons of the bar
+    that ran the command, which stays open until it succeeds. A command that reads or writes
+    files says first what started and its buttons wait until it ends. Whether a real window
+    draws that line before the command runs is not checked: only the headless window is.
   - File dialogs on every path field (Browse…, and Folder… for scans): native dialogs from the
     binary through `rfd` 0.17.2 (MIT; with `pollster` 0.4, Apache-2.0/MIT; no GTK: the XDG
     desktop portal over D-Bus on Linux, zenity as its fallback), parented to the window. The
@@ -114,9 +125,10 @@ expectation tied to the real exams out of the repository.
     Settings, the folder read again (F5), the exams open saved and closed on a switch and when
     the window closes, an exam's folder and its exports shown in the file manager (Explorer,
     `xdg-open`, `/usr/bin/open`). Settings keeps the operator's name (validated in `omr-app`,
-    recorded from then on), the theme and the review settings for the next start.
-  - After a run (G-3 D6–D8): grading, an added batch and a roster given in Setup (step 4,
-    `ExamProject::set_roster` on a worker, the file read and checked first) write the exports
+    recorded from then on), the theme and the review settings for the next start. An exam folder
+    that cannot be read is named under the list, with why and what to do.
+  - After a run (G-3 D6–D8): grading, an added batch, key sheets confirmed in Setup and a roster
+    given there (step 4, `ExamProject::set_roster_file`, the file checked first) write the exports
     on their worker as `omr grade` does (Settings: *Write exports after grading*, on by
     default; a key read from key sheets holds them until it is confirmed), and a notice on
     every screen says how the run ended with its next steps (review, results, the exports
@@ -125,8 +137,10 @@ expectation tied to the real exams out of the repository.
     exports are older (`omr_app::export::exports_state` compares what they hold with what they
     would hold now). A new exam's grading is
     cancelled from the Scan screen after a confirmation (`omr_app::Cancel`: nothing is
-    saved, no folder is left); closing the window while a run is in progress asks first, and
-    a cancelled run is waited for before the window closes.
+    saved, no folder is left), and so is a roster's matching (the exam keeps the roster it
+    had); closing the window while a run is in progress asks first, and a cancelled run is
+    waited for before the window closes. The Scan screen says how a run stands: recognising,
+    paused, failed, cancelled, or idle once it is complete.
   - Driven as a user drives it, with real pointer clicks and typed keys through a fake host
     (`crates/shell-slint/tests/req_gui_workflow.rs`), on synthetic exams; the screenshots of
     the workflow (the New-exam card with a question and ready, the completion notice, an empty
@@ -182,7 +196,7 @@ expectation tied to the real exams out of the repository.
 - Typst rendering (§6.2): the MVP renders through SVG behind the same API.
 - TWAIN/eSCL capture agents (§7.1) and hot-folder watching; the MVP imports files and folders (`omr grade`, `omr add`, the desktop's New exam and Add scans). A folder is read with its subfolders, without the `._` files a Mac writes beside the files it copies to a USB stick or a network share and, below the folder named, without hidden folders (any whose name starts with a dot, such as `.Trashes` and `.Spotlight-V100`) or Windows' `$RECYCLE.BIN`, `RECYCLER` and `System Volume Information`, so the deleted scans in a stick's trash are not graded; a folder named directly is read even so (`omr_app::ingest::collect_paths`). The desktop's `--remark` folder of workbooks leaves out `._` files too.
 - SVG and PNG sheet output (§6.2); `omr sheet render` writes PDF.
-- Packaging and installers (§24; the macOS test build: see macOS above). The desktop app has run headless (testing backend and software-rendered screenshots), never in a real window: its native file dialogs (the Windows dialog, the XDG desktop portal, zenity), the file manager it opens and the startup message box have never been shown either (the tests drive a fake host). Built so far: the app icon and version resource in both Windows executables (`omr-winres`, no resource compiler); startup errors shown in a window (the system's message box when no window of the app can open) by the GUI-subsystem release build of `omr-desktop.exe`, which has no console, and by a macOS release build whose error output is not a terminal, as when Finder, the Dock or Launchpad starts it (one whose error output is a terminal prints them there only); the operator name from `USERNAME` on Windows; and a Linux desktop entry with its icon in the release archive.
+- Packaging and installers (§24; the macOS test build: see macOS above). The desktop app's tests and screenshots are headless (testing backend and software renderer). In a real window it has run only in automated walks over made-up exams on one Windows 11 PC, at 150 % scaling: they opened all seven screens and closed it. Nobody has worked in it by hand, and its native file dialogs (the Windows dialog, the XDG desktop portal, zenity), the file manager it opens and the startup message box have never been shown (the tests drive a fake host). Built so far: the app icon and version resource in both Windows executables (`omr-winres`, no resource compiler); the build's version and commit, and whether it is a test build, compiled into both programs (`omr_app::build`, from `MIZAN_BUILD_VERSION`, `MIZAN_BUILD_COMMIT` and `MIZAN_BUILD_KIND`; a signed build sets the first two only) and shown by `--version`, in Settings, in the report and in the workbooks; startup errors shown in a window (the system's message box when no window of the app can open) by the GUI-subsystem release build of `omr-desktop.exe`, which has no console, and by a macOS release build, or a Linux one with a display, whose error output is not a terminal, as when Finder, the Dock, Launchpad or the applications menu starts it (one whose error output is a terminal prints them there only); the operator name from `USERNAME` on Windows; a Linux desktop entry with its icon in the release archive; and in every download a note for its own system, `BUILD.txt`: the build, the program to open, where Mizan keeps exams and settings, and how to update and remove it (the release workflow checks the note).
 - The Windows platform layer. Windows is built and tested in CI on Windows Server 2025 (MSVC), but these are deferred:
   - the §14.2 Windows signals (`GetDriveTypeW`, the file-system type, Cloud Files sync roots, which include OneDrive Known Folder Move);
   - owner-only ACLs (§19.3);
@@ -239,8 +253,7 @@ expectation tied to the real exams out of the repository.
   - the sandboxed parser helper of §4.4 is not built on any system; on a Mac the spec makes it a
     signed helper app of its own, with only the App Sandbox entitlement;
   - after a start from Finder, a relative path typed into a path field resolves against the root
-    folder `/`, messages printed after the window closes reach no one, and a refused key folder
-    asks for `OMR_KEY_DIR`, which is hard to set for an app started from Finder;
+    folder `/`;
   - started from Finder, the app may have only 256 files open at once (macOS's default, which
     Mizan does not raise), and every exam opened stays open, with its database and its lock,
     until another exams folder is opened or the window closes, so once about 60 exams are open
@@ -249,17 +262,24 @@ expectation tied to the real exams out of the repository.
   - run from a terminal, `Mizan.app/Contents/MacOS/Mizan` calls itself `omr-desktop` in its
     usage text;
   - a `._` file picked by hand in a file dialog is still taken as a scan (an owner decision).
-- Cross-OS decision identity (§9.4, §23.6): identical decisions are not proven between any two
-  operating systems, and the decision paths do not use the pure-Rust `libm` yet.
+- Cross-OS decision identity (§9.4, §23.6): one test compares the decisions on nine synthetic
+  sheets with a committed digest, the same for every system
+  (`crates/omr-app/tests/decision_digest.rs`). The full gate of §23.6 is not built, and the
+  decision paths do not use the pure-Rust `libm` yet.
 - The Skia renderer of ADR-001 (§5.2, §5.3): the desktop app is built with Slint's default
   renderers, FemtoVG (OpenGL) and the software renderer; `renderer-skia`, and
   `renderer-skia-software` for RDP/VDI, are not enabled (adopting them is the owner's decision).
+- Keyboard scrolling of read-only lists (§20.3): PageUp, PageDown, Home and End scroll the main
+  list of Exams, Setup, Results and Outcomes. Any other list whose lines take no focus (for example
+  the Scan activity log, Setup's CLO and key-sheet lists, the lists of a Remark import) scrolls by
+  wheel and scroll bar only.
 - Streaming ingest (§7.4) and the per-run decode budget and per-page watchdog (§22.3–§22.4): files are size-checked before they are read and images by their header before they are decoded, but each input file is read whole into memory.
 - The read-access log (§19.5 `access_log`): reveals of student numbers and crop exports are audit events; views in the desktop app are not logged.
-- Licence enforcement (§5.4: `cargo-deny`, the notices file, Slint's AboutSlint widget).
+- Licence enforcement (§5.4: `cargo-deny`, the notices file).
 - Server mode (§15).
 - Blackboard/Banner connectors (§16.1–§16.2).
 - The DOCX filling of official NCAAA blanks (§11.7): the MVP emits the TP-154 tables as XLSX/CSV/HTML.
+- Read-only opening, with an upgrade prompt, of an exam a newer version saved (§14.7): every open refuses it (SYS-016) and says to open it with that version or to update Mizan.
 - Encryption at rest and the key hierarchy (§19.2); the MVP uses plain SQLite and owner-only files, with hooks noted.
 - The AI pack (§18).
 - The rest of the Remark migration (§3.5 items 3, 5, 6; §16.3; §23.7): Remark's CSV and SPSS
@@ -284,11 +304,11 @@ expectation tied to the real exams out of the repository.
     the exam's rows of a student's sheet, so answers past a count typed too low are not seen
     there (key files and key sheets name theirs; the New-exam survey covers the desktop);
   - SCO-005 `near_chance` stays a score-run notice, not a review item (an owner decision, G6);
-  - a batch MRK-018 for confident marks below the last question on many sheets (Fable E5);
+  - a batch MRK-018 for confident marks below the last question on many sheets (review
+    finding E5);
   - reusing the survey's page measurements for the grade (each pass reads the pages);
-  - `omr grade` keeps its defaults (`--cancel-mode erase_only`, versions A,B without a key
-    file that names them) and does not take them from the proposal (`omr survey` prints them):
-    the desktop takes an own sheet's cancel mode from its spec;
+  - `omr grade` keeps its default versions (A,B without a key file that names them) and does not
+    take them from the proposal (`omr survey` prints them);
   - the desktop's New-exam card (G-3 D5) takes the sheet and the student-number scheme as
     typed text (checked by the proposal), not from lists (the cancel mode is the sheet's;
     second review is chosen from its three choices); a survey it
@@ -322,15 +342,18 @@ expectation tied to the real exams out of the repository.
   or a survey before anything is stored):
   - a cancelled run keeps nothing and cannot be resumed (§22.4 keeps the completed pages and
     the job resumable): the operator grades the scans again;
-  - cancelling an appended batch (or a roster given after grading): its store opens the run
-    (a new scan batch, the new originals and their page rows spooled) before the pages are
+  - cancelling an appended batch (or a roster or key sheets given after grading): its store opens
+    the run (a new scan batch, the new originals and their page rows spooled) before the pages are
     read, so a cancel there ends as a failed append does: the exam's results stay as they were,
     that batch stays open in the log and the spooled originals and page rows stay; adding the
     same files again adds each page once (it keeps the stopped batch's ID), never refuses it;
   - `omr` sets no cancel on Ctrl+C: its exit code 130 is reserved for `AppError::Cancelled`,
-    which only a caller holding the token raises (the desktop's *Cancel grading*);
-  - the desktop's Scan screen cancels a new exam's grading only; an added batch or a roster
-    run is cancelled only by closing the window while it runs (it ends as described above).
+    which only a caller holding the token raises (the desktop's *Cancel grading* and *Stop
+    matching*);
+  - the desktop's Scan screen cancels a new exam's grading and stops a roster's matching; an
+    added batch, or key sheets confirmed in Setup, can be cancelled only by closing the window
+    (they end as described above), until it is decided whether a stopped batch removes its open
+    batch and spooled originals or says plainly what stays.
 - Parts of a roster after grading (G-3 D8; built in `omr-app`: `ExamProject::set_roster`
   identifies a graded exam again against a roster given later, or a replacing one):
   - the exam row's `identity_mode` stays the mode the exam was created with (`candidate_number`
@@ -376,6 +399,7 @@ The crate map follows spec §4.3 (MVP subset). The dependency rules R1/R2/R6/R8 
   - Properties use `proptest` where invariants exist.
   - Requirement-level tests are named `req_a<N>_...` after the table in §1.
   - Golden fixtures live under `crates/<crate>/tests/golden/` and are changed only together with evidence (R9 spirit).
+  - Tests never write to the user's private key folder: a test that grades, opens, signs or exports an exam first calls its crate's `private_key_dir` (a temporary folder for the process), and one that starts `omr` sets `OMR_KEY_DIR`.
 - **Checks before finishing a package.** These must pass:
   - `cargo fmt --all`;
   - `cargo clippy --workspace --all-targets -- -D warnings` for the crates touched;

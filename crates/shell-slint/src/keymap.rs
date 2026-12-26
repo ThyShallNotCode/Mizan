@@ -15,7 +15,11 @@
 //! letter command, no Ctrl chord. Meta is the Windows key, Super on Linux and, on a Mac, the
 //! Control key: there Slint gives the Command key as Ctrl, so the Ctrl shortcuts are Command
 //! shortcuts, and Control+D must not choose answer D.
+//!
+//! Settings lists the keys a backend takes, line by line, in the words of the system the window
+//! runs on ([`lines`]).
 
+use crate::platform::{Modifier, Platform, ShortcutKey, shortcut};
 use slint::platform::Key;
 
 /// What the focused review item expects from option keys.
@@ -72,6 +76,19 @@ pub enum ReviewKey {
     ZoomOut,
 }
 
+impl ReviewKey {
+    /// Whether each repeat the system sends while the key is held down gives the command again.
+    /// Moving through the queue and zooming do; every other command is given once, by the press
+    /// itself: a key held a moment too long must not accept the next item too, undo a second
+    /// decision or take a chosen answer back.
+    pub fn repeats(self) -> bool {
+        matches!(
+            self,
+            Self::Next | Self::Previous | Self::ZoomIn | Self::ZoomOut
+        )
+    }
+}
+
 /// A global (any screen) command produced by a key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalKey {
@@ -82,11 +99,29 @@ pub enum GlobalKey {
     Dismiss,
     /// F5: read the list shown again (the exams folder).
     Refresh,
+    /// PageUp, PageDown, Home and End, with no modifier: the screen's main list scrolls.
+    Scroll(Scroll),
+    /// F1 that Review's canvas does not take as [`ReviewKey::Help`]: away from Review, says where
+    /// every key is listed.
+    Help,
 }
 
-/// A Ctrl chord whose meaning depends on the screen showing (DESIGN §9): Ctrl+N, Ctrl+K and
-/// Ctrl+O on Exams, Ctrl+Space and Ctrl+R on Scan, Ctrl+P on Results. Letters are physical
-/// positions.
+/// Where a page key scrolls the screen's main list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scroll {
+    /// PageUp: 0.9 of the list's height up, or to its top.
+    Up,
+    /// PageDown: 0.9 of the list's height down, or to its end.
+    Down,
+    /// Home.
+    Top,
+    /// End.
+    Bottom,
+}
+
+/// A Ctrl chord whose meaning depends on the screen showing (DESIGN §9): Ctrl+N, Ctrl+K (or
+/// Ctrl+F) and Ctrl+O on Exams, Ctrl+Space and Ctrl+R on Scan, Ctrl+P on Results. Letters are
+/// physical positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chord {
     /// Ctrl + the letter at this physical position (`'a'`…`'z'`).
@@ -290,8 +325,8 @@ pub fn page_chord(text: &str, ctrl: bool, alt: bool, meta: bool) -> Option<Chord
 }
 
 /// Maps a key press anywhere in the window to a global command. A key pressed with Alt or Meta
-/// is none.
-pub fn global_key(text: &str, ctrl: bool, alt: bool, meta: bool) -> Option<GlobalKey> {
+/// is none, and so is a page key pressed with Ctrl or Shift.
+pub fn global_key(text: &str, ctrl: bool, shift: bool, alt: bool, meta: bool) -> Option<GlobalKey> {
     if alt || meta {
         return None;
     }
@@ -300,6 +335,20 @@ pub fn global_key(text: &str, ctrl: bool, alt: bool, meta: bool) -> Option<Globa
     }
     if is_key(text, Key::F5) && !ctrl {
         return Some(GlobalKey::Refresh);
+    }
+    if is_key(text, Key::F1) && !ctrl {
+        return Some(GlobalKey::Help);
+    }
+    let page = [
+        (Key::PageUp, Scroll::Up),
+        (Key::PageDown, Scroll::Down),
+        (Key::Home, Scroll::Top),
+        (Key::End, Scroll::Bottom),
+    ]
+    .into_iter()
+    .find(|&(k, _)| is_key(text, k));
+    if let Some((_, to)) = page {
+        return (!ctrl && !shift).then_some(GlobalKey::Scroll(to));
     }
     if !ctrl {
         return None;
@@ -312,6 +361,149 @@ pub fn global_key(text: &str, ctrl: bool, alt: bool, meta: bool) -> Option<Globa
         Some(d @ 1..=6) => Some(GlobalKey::Screen(d as u8 - 1)),
         _ => None,
     }
+}
+
+/// A line of Settings' review keymap: what the keys do, the keys as the system writes them, and
+/// a note ("" when there is none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeymapLine {
+    pub action: String,
+    pub keys: String,
+    pub note: String,
+}
+
+impl KeymapLine {
+    fn new(action: &str, keys: impl Into<String>, note: impl Into<String>) -> Self {
+        Self {
+            action: action.to_string(),
+            keys: keys.into(),
+            note: note.into(),
+        }
+    }
+}
+
+/// The keys a backend takes beyond those every exam takes ([`lines`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offers {
+    /// It opens another exams folder and reads its own again (Ctrl+O and F5 on Exams).
+    pub folders: bool,
+    /// The demo: an item's original scan beside its crop (F2), the capture agent's pause and
+    /// rescan list (Ctrl+Space and R on Scan) and the what-if preview (Ctrl+P on Results).
+    pub demo: bool,
+    /// It records a duplicate on an identity item (D).
+    pub duplicates: bool,
+}
+
+/// Settings' review keymap, top to bottom: the keys a backend with `offers` takes, written as
+/// `platform` writes them ("Ctrl+M"; "⌘M" on a Mac).
+pub fn lines(platform: Platform, offers: Offers) -> Vec<KeymapLine> {
+    use ShortcutKey::{Char, Comma, Enter, Space};
+    let ctrl = |key| shortcut(platform, &[Modifier::Ctrl], key);
+    let mut lines = vec![
+        KeymapLine::new(
+            "Set answer",
+            "A–E · 1–5",
+            "A=أ or ش · B=ب or لا · C=ج or ؤ · D=د or ي · E=هـ or ث",
+        ),
+        KeymapLine::new(
+            "Accept suggestion / commit",
+            "Enter",
+            "Commits the chosen value when one is chosen",
+        ),
+        KeymapLine::new(
+            "Apply to group",
+            shortcut(platform, &[Modifier::Shift], Enter),
+            "Only when the group may be confirmed at once",
+        ),
+        KeymapLine::new(
+            "Next / previous",
+            "↓ ↑ · J K",
+            "J and K only when no option uses them",
+        ),
+        KeymapLine::new("Blank", "Backspace", ""),
+        KeymapLine::new("Multiple marks", ctrl(Char('M')), "Invalid response"),
+        KeymapLine::new("Unreadable", ctrl(Char('U')), "Rescan needed; never Blank"),
+        KeymapLine::new(
+            "Defer · Escalate · Rescan list",
+            format!(
+                "{} · {} · {}",
+                ctrl(Char('D')),
+                ctrl(Char('E')),
+                ctrl(Char('R'))
+            ),
+            "",
+        ),
+        KeymapLine::new(
+            "Undo",
+            ctrl(Char('Z')),
+            "Recorded as a new entry; nothing is erased",
+        ),
+        // F2 switches to the demo's originals: a real exam keeps none beside an item's crop
+        if offers.demo {
+            KeymapLine::new("Overlay · Original", "Space · F2", "")
+        } else {
+            KeymapLine::new("Overlay", "Space", "")
+        },
+        // the roster search: "/", or Ctrl+F, which works with single-key shortcuts off too
+        KeymapLine::new(
+            "Roster search · Code help",
+            format!("/ or {} · F1", ctrl(Char('F'))),
+            "Away from Review, F1 says where this list is",
+        ),
+        if offers.duplicates {
+            KeymapLine::new(
+                "Identity: candidate · N · D",
+                "1–3 · N · D",
+                "Not on roster · duplicate",
+            )
+        } else {
+            KeymapLine::new("Identity: candidate · N", "1–3 · N", "Not on roster")
+        },
+        KeymapLine::new(
+            "Screens",
+            format!("{} … {}", ctrl(Char('1')), ctrl(Char('6'))),
+            format!("Exams … Outcomes; {} opens Settings", ctrl(Comma)),
+        ),
+        // the search: Ctrl+K, the key its field shows, or Ctrl+F
+        KeymapLine::new(
+            "Exams: search · new exam",
+            format!(
+                "{} or {} · {}",
+                ctrl(Char('K')),
+                ctrl(Char('F')),
+                ctrl(Char('N'))
+            ),
+            "↑ ↓ move table rows, Enter opens the drawer",
+        ),
+        // the page keys scroll the main list of these four screens; Scan, Review and Settings
+        // take none
+        KeymapLine::new(
+            "Lists: page · top · bottom",
+            "PgUp PgDn Home End",
+            "Exams, Setup, Results, Outcomes; selection stays",
+        ),
+    ];
+    if offers.folders {
+        lines.push(KeymapLine::new(
+            "Exams: open folder · refresh",
+            format!("{} · F5", ctrl(Char('O'))),
+            "Another exams folder · exams graded meanwhile",
+        ));
+    }
+    // the demo's capture agent and previews only: a real session has neither
+    if offers.demo {
+        lines.push(KeymapLine::new(
+            "Scan: pause · rescan list",
+            format!("{} · {}", ctrl(Space), ctrl(Char('R'))),
+            "",
+        ));
+        lines.push(KeymapLine::new(
+            "Results: what-if preview",
+            ctrl(Char('P')),
+            "",
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -545,7 +737,7 @@ mod tests {
 
     #[test]
     fn global_navigation() {
-        let g = |t: &str, ctrl| global_key(t, ctrl, false, false);
+        let g = |t: &str, ctrl| global_key(t, ctrl, false, false, false);
         assert_eq!(g("1", true), Some(GlobalKey::Screen(0)));
         assert_eq!(g("٤", true), Some(GlobalKey::Screen(3)));
         assert_eq!(g("6", true), Some(GlobalKey::Screen(5)));
@@ -555,6 +747,39 @@ mod tests {
         assert_eq!(g(&k(Key::Escape), false), Some(GlobalKey::Dismiss));
         assert_eq!(g(&k(Key::F5), false), Some(GlobalKey::Refresh));
         assert_eq!(g(&k(Key::F5), true), None);
+        assert_eq!(g(&k(Key::F1), false), Some(GlobalKey::Help));
+        assert_eq!(g(&k(Key::F1), true), None);
+    }
+
+    #[test]
+    fn the_page_keys_scroll_with_no_modifier() {
+        // PageUp, PageDown, Home and End scroll the screen's main list; with Ctrl, Shift, Alt or
+        // Meta held they are no command
+        for (key, to) in [
+            (Key::PageUp, Scroll::Up),
+            (Key::PageDown, Scroll::Down),
+            (Key::Home, Scroll::Top),
+            (Key::End, Scroll::Bottom),
+        ] {
+            let t = k(key);
+            assert_eq!(
+                global_key(&t, false, false, false, false),
+                Some(GlobalKey::Scroll(to)),
+                "{key:?}"
+            );
+            for (ctrl, shift, alt, meta) in [
+                (true, false, false, false),
+                (false, true, false, false),
+                (false, false, true, false),
+                (false, false, false, true),
+            ] {
+                assert_eq!(
+                    global_key(&t, ctrl, shift, alt, meta),
+                    None,
+                    "{key:?} ctrl {ctrl} shift {shift} alt {alt} meta {meta}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -599,16 +824,136 @@ mod tests {
         let window = [
             (k(Key::Escape), false),
             (k(Key::F5), false),
+            (k(Key::F1), false),
             ("1".into(), true),
             (",".into(), true),
         ];
         for (t, ctrl) in &window {
-            assert!(global_key(t, *ctrl, false, false).is_some(), "{t:?}");
-            assert_eq!(global_key(t, *ctrl, false, true), None, "Meta+{t:?}");
+            assert!(global_key(t, *ctrl, false, false, false).is_some(), "{t:?}");
+            assert_eq!(global_key(t, *ctrl, false, false, true), None, "Meta+{t:?}");
         }
         for t in ["n", "ى", "k", "o", " "] {
             assert!(page_chord(t, true, false, false).is_some(), "{t:?}");
             assert_eq!(page_chord(t, true, false, true), None, "Ctrl+Meta+{t:?}");
         }
+    }
+
+    #[test]
+    fn the_keymap_lists_the_keys_its_backend_takes() {
+        let said = |platform, offers| {
+            lines(platform, offers)
+                .into_iter()
+                .map(|l| (l.action, l.keys, l.note))
+                .collect::<Vec<_>>()
+        };
+        let line = |action: &str, keys: &str, note: &str| {
+            (action.to_string(), keys.to_string(), note.to_string())
+        };
+        // the keys every backend takes, as Windows writes them; Overlay and the identity line
+        // take more where the backend does
+        let every = |overlay, identity| {
+            vec![
+                line(
+                    "Set answer",
+                    "A–E · 1–5",
+                    "A=أ or ش · B=ب or لا · C=ج or ؤ · D=د or ي · E=هـ or ث",
+                ),
+                line(
+                    "Accept suggestion / commit",
+                    "Enter",
+                    "Commits the chosen value when one is chosen",
+                ),
+                line(
+                    "Apply to group",
+                    "Shift+Enter",
+                    "Only when the group may be confirmed at once",
+                ),
+                line(
+                    "Next / previous",
+                    "↓ ↑ · J K",
+                    "J and K only when no option uses them",
+                ),
+                line("Blank", "Backspace", ""),
+                line("Multiple marks", "Ctrl+M", "Invalid response"),
+                line("Unreadable", "Ctrl+U", "Rescan needed; never Blank"),
+                line(
+                    "Defer · Escalate · Rescan list",
+                    "Ctrl+D · Ctrl+E · Ctrl+R",
+                    "",
+                ),
+                line(
+                    "Undo",
+                    "Ctrl+Z",
+                    "Recorded as a new entry; nothing is erased",
+                ),
+                overlay,
+                line(
+                    "Roster search · Code help",
+                    "/ or Ctrl+F · F1",
+                    "Away from Review, F1 says where this list is",
+                ),
+                identity,
+                line(
+                    "Screens",
+                    "Ctrl+1 … Ctrl+6",
+                    "Exams … Outcomes; Ctrl+comma opens Settings",
+                ),
+                line(
+                    "Exams: search · new exam",
+                    "Ctrl+K or Ctrl+F · Ctrl+N",
+                    "↑ ↓ move table rows, Enter opens the drawer",
+                ),
+                line(
+                    "Lists: page · top · bottom",
+                    "PgUp PgDn Home End",
+                    "Exams, Setup, Results, Outcomes; selection stays",
+                ),
+            ]
+        };
+        // the real core: exams folders, no original beside a crop, no duplicate recorded
+        let mut real = every(
+            line("Overlay", "Space", ""),
+            line("Identity: candidate · N", "1–3 · N", "Not on roster"),
+        );
+        real.push(line(
+            "Exams: open folder · refresh",
+            "Ctrl+O · F5",
+            "Another exams folder · exams graded meanwhile",
+        ));
+        let core = Offers {
+            folders: true,
+            demo: false,
+            duplicates: false,
+        };
+        assert_eq!(said(Platform::Windows, core), real);
+        // the demo: its originals, duplicates, capture agent and previews, and no folder
+        let mut demo = every(
+            line("Overlay · Original", "Space · F2", ""),
+            line(
+                "Identity: candidate · N · D",
+                "1–3 · N · D",
+                "Not on roster · duplicate",
+            ),
+        );
+        demo.push(line("Scan: pause · rescan list", "Ctrl+Space · Ctrl+R", ""));
+        demo.push(line("Results: what-if preview", "Ctrl+P", ""));
+        let invented = Offers {
+            folders: false,
+            demo: true,
+            duplicates: true,
+        };
+        assert_eq!(said(Platform::Windows, invented), demo);
+        assert_eq!(said(Platform::Linux, invented), demo);
+        // a Mac writes the same keys in its own words
+        let mac = |t: &str| {
+            t.replace("Ctrl+comma", "⌘,")
+                .replace("Ctrl+", "⌘")
+                .replace("Shift+", "⇧")
+        };
+        let demo_on_a_mac: Vec<_> = demo
+            .iter()
+            .map(|(a, k, n)| (a.clone(), mac(k), mac(n)))
+            .collect();
+        assert_eq!(said(Platform::MacOs, invented), demo_on_a_mac);
     }
 }

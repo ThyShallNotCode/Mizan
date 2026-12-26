@@ -22,7 +22,9 @@ pub fn tampered(what: &str) -> AppError {
     AppError::Store(format!(
         "SYS-011 the exam snapshot does not match the audit log: {what}. It was changed outside \
          the app (or is damaged), so the exam is not opened. Restore the project folder from \
-         your backup or the last signed export, and report it to the exam's QA officer"
+         your backup or the last signed export, and report it to the exam's QA officer. An earlier \
+         version of Mizan could also cause this when scans were added to a reviewed exam, or a \
+         new key was refused: then grade the exam again from its scans"
     ))
 }
 
@@ -100,6 +102,30 @@ pub fn validate(s: &Session) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The answers that `s` holds otherwise than the log does: booklet, question, and what the log has
+/// (the latest of `corrections`, in event order; with none, what was recognised).
+pub(crate) fn unlogged(
+    s: &Session,
+    corrections: &[omr_store::StoredCorrection],
+) -> Vec<(usize, u16, Response)> {
+    let mut latest: BTreeMap<(&str, u16), &Response> = BTreeMap::new();
+    for c in corrections {
+        latest.insert((c.booklet_id.as_str(), c.position), &c.new);
+    }
+    let mut out = Vec::new();
+    for (bi, b) in s.booklets.iter().enumerate() {
+        for (q, qs) in b.questions.iter().enumerate() {
+            let read = &qs.recognized.response;
+            let last = latest.get(&(b.booklet_id.as_str(), q as u16)).copied();
+            let undecided = matches!(qs.status, ResponseStatus::Auto | ResponseStatus::Pending);
+            if *last.unwrap_or(read) != qs.current || (last.is_none() && !undecided) {
+                out.push((bi, q as u16, last.unwrap_or(read).clone()));
+            }
+        }
+    }
+    out
+}
+
 /// The snapshot against the store (see the module documentation). Decisions recorded after
 /// the snapshot's own `SnapshotSaved` event (`upto`) are left out: a crash between a review
 /// action and the snapshot save leaves the session one action behind, which is not tampering.
@@ -120,14 +146,6 @@ pub fn against_store(
         Some(r) => reader.run_question_results(r).map_err(store)?,
         None => BTreeMap::new(),
     };
-    // Reviewed responses: the latest correction per (booklet, question).
-    let mut corrected: BTreeMap<(&str, u16), Response> = BTreeMap::new();
-    let corrections = reader.all_corrections().map_err(store)?;
-    for c in &corrections {
-        if within(c.event_seq) {
-            corrected.insert((c.booklet_id.as_str(), c.position), c.new.clone());
-        }
-    }
     for b in &s.booklets {
         for (q, qs) in b.questions.iter().enumerate() {
             let page = &s.pages[qs.page].page_id;
@@ -140,21 +158,17 @@ pub fn against_store(
                     q + 1
                 )));
             }
-            let ok = match corrected.get(&(b.booklet_id.as_str(), q as u16)) {
-                Some(new) => *new == qs.current,
-                None => {
-                    matches!(qs.status, ResponseStatus::Auto | ResponseStatus::Pending)
-                        && qs.current == qs.recognized.response
-                }
-            };
-            if !ok {
-                return Err(tampered(&format!(
-                    "{} question {}: the answer differs from the audited review decisions",
-                    b.label(),
-                    q + 1
-                )));
-            }
         }
+    }
+    // Reviewed responses: the corrections logged so far.
+    let mut corrections = reader.all_corrections().map_err(store)?;
+    corrections.retain(|c| within(c.event_seq));
+    if let Some((b, q, _)) = unlogged(s, &corrections).first() {
+        return Err(tampered(&format!(
+            "{} question {}: the answer differs from the audited review decisions",
+            s.booklets[*b].label(),
+            q + 1
+        )));
     }
     // Identity: the latest decision logged for each booklet.
     let mut student: BTreeMap<String, Option<String>> = BTreeMap::new();

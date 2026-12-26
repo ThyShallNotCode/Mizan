@@ -16,6 +16,7 @@ use omr_app::remark::{GivenPoints, RemarkWorkbook, import, read_workbook};
 use omr_app::{ExamProject, KeySource};
 use omr_scoring::exact_text;
 use remark_common::{Book, Student, letter, xlsx};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const N: usize = 12;
@@ -975,7 +976,7 @@ fn the_licence_review_is_stated_and_a_refusal_stops_the_comparison() {
         "{}",
         run.licence
     );
-    assert!(run.html().contains("Licence review (Q-08)"));
+    assert!(run.html().contains("Licence review: not recorded, so open"));
     let cleared = LicenceReview {
         q08: "cleared".into(),
         by: "Legal affairs".into(),
@@ -998,6 +999,124 @@ fn the_licence_review_is_stated_and_a_refusal_stops_the_comparison() {
         e.contains("does not permit") && e.contains("licence_review.json"),
         "{e}"
     );
+    p.close().unwrap();
+}
+
+/// The text of an HTML page as its reader sees it: without its style sheet and its tags.
+fn page_text(h: &str) -> String {
+    let mut h = h.to_string();
+    while let Some(a) = h.find("<style>")
+        && let Some(b) = h[a..].find("</style>")
+    {
+        h.replace_range(a..a + b + "</style>".len(), " ");
+    }
+    let mut out = String::new();
+    let mut tag = false;
+    for c in h.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => {
+                tag = false;
+                out.push(' ');
+            }
+            c if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a reader of the comparison's files finds there that is not in plain words: a section of
+/// the design or an open decision (`§3.5`, `spec`, `Q-08`), a code quote, a command or a flag
+/// (`omr compare remark --queue`), an exception code (`MRK-001`), a program's name for a value
+/// (`AgreePending`) and, with `names`, a name written for programs (`our_student_id`).
+fn program_words(t: &str, names: bool) -> Vec<String> {
+    let mut found: Vec<String> = ["§", "Q-08", "`", "omr ", "--"]
+        .into_iter()
+        .filter(|w| t.contains(w))
+        .map(String::from)
+        .collect();
+    for w in t.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')) {
+        let b = w.as_bytes();
+        let code = b.len() == 7
+            && b[..3].iter().all(u8::is_ascii_uppercase)
+            && b[3] == b'-'
+            && b[4..].iter().all(u8::is_ascii_digit);
+        let value = ["Agree", "Differ"].into_iter().any(|p| {
+            w.strip_prefix(p)
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase()))
+        });
+        let name = names
+            && w.contains('_')
+            && w.chars().any(|c| c.is_ascii_lowercase())
+            && w.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if w == "spec" || code || value || name {
+            found.push(w.to_string());
+        }
+    }
+    found
+}
+
+#[test]
+fn the_comparison_files_say_it_in_plain_words() {
+    // The report's files are read by the instructor and the department: no section of the
+    // design, open decision, command, exception code or program's name for a value; each
+    // question's agreement in words, and the page says what a `?` before our answer means.
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = graded(dir.path());
+    let run = p
+        .compare_remark(&workbooks(), &CompareOptions::default())
+        .unwrap();
+    let out = dir.path().join("report");
+    let sum = p.export_parallel_run(&run, &out).unwrap();
+    let mut found = Vec::new();
+    for f in sum.files.iter().filter(|f| *f != "manifest.json") {
+        let t = std::fs::read_to_string(out.join(f)).unwrap();
+        // the summary's keys are read by programs
+        let (t, names) = match f.rsplit_once('.').map(|(_, e)| e) {
+            Some("html") => (page_text(&t), true),
+            Some("csv") => (t, true),
+            _ => (t, false),
+        };
+        found.extend(
+            program_words(&t, names)
+                .into_iter()
+                .map(|w| format!("{f}: {w}")),
+        );
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    let q = std::fs::read_to_string(out.join("parallel_run_questions.csv")).unwrap();
+    assert_eq!(
+        q.lines().nth(1),
+        Some(
+            "Booklet,Student ID (Mizan),Student ID (Remark),Remark workbook,Remark row,Version,\
+             Question,Remark answer,Mizan answer,Mizan status,Agreement"
+        )
+    );
+    let words = [
+        "agree",
+        "differ",
+        "\"agree, not decided yet\"",
+        "\"differ, not decided yet\"",
+    ];
+    let said: BTreeSet<&str> = q
+        .lines()
+        .skip(2)
+        .map(|l| {
+            words
+                .into_iter()
+                .find(|w| l.ends_with(&format!(",{w}")))
+                .unwrap_or("another word")
+        })
+        .collect();
+    assert!(
+        said.len() == 3 && !said.contains("another word"),
+        "{said:?}"
+    );
+    let html = std::fs::read_to_string(out.join("parallel_run.html")).unwrap();
+    assert!(html.contains("choose Queue for review in Mizan"));
+    assert!(html.contains("A ? before our answer"));
     p.close().unwrap();
 }
 

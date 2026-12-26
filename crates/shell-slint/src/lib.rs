@@ -19,6 +19,7 @@ pub mod ui {
 
 pub mod app_backend;
 pub mod backend;
+pub mod bidi;
 pub mod bind;
 pub mod crops;
 pub mod demo;

@@ -20,6 +20,7 @@
 pub mod app;
 pub mod append;
 pub mod audit;
+pub mod build;
 pub mod crops;
 pub mod define;
 pub mod engine;
@@ -48,6 +49,8 @@ pub use exam::{
     CloDefinition, CloMapping, DomainLetter, ExamDefinition, FormKey, IdSchemeChoice, KeySheetRule,
     KeySource, MultiReviewPolicy, OutcomeSetup, PolicyChoice, RosterStudent, TemplateChoice,
 };
+pub use omr_identity::digits_only;
+pub use omr_identity::normalize_name;
 pub use pipeline::{Cancel, GradeOptions, Progress, ProvisionalPage};
 pub use review::{Action, Decision, ItemKind, ItemState, Lane, ReviewItem};
 
@@ -99,6 +102,23 @@ impl AppError {
             AppError::Io(_) => 8,
             AppError::Internal(_) => 70,
             AppError::Cancelled => 130,
+        }
+    }
+
+    /// The message without the kind `Display` puts first (`input: `, `exam definition: `…):
+    /// the reason alone, for a window, where the kind names nothing the reader can act on. The
+    /// command line keeps the kind, with its exit code.
+    pub fn message(&self) -> String {
+        match self {
+            AppError::Definition(m)
+            | AppError::Input(m)
+            | AppError::Store(m)
+            | AppError::Scoring(m)
+            | AppError::Review(m)
+            | AppError::NotFound(m)
+            | AppError::Internal(m) => m.clone(),
+            AppError::Io(e) => e.to_string(),
+            AppError::Cancelled => self.to_string(),
         }
     }
 }

@@ -4,7 +4,8 @@
 //! (page, rectangle, bubble overlays with fills) so a UI can render it without recognition.
 
 use crate::engine::{BubbleGeom, GroupGeom};
-use crate::model::{PageStatus, ResponseStatus, Session};
+use crate::exam::ExamDefinition;
+use crate::model::{FormSource, KeyCell, PageStatus, ResponseStatus, Session};
 use omr_model::{Exception, Response, Severity};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -245,7 +246,8 @@ pub struct ReviewItem {
     pub page: Option<usize>,
     /// Question (0-based).
     pub question: Option<u16>,
-    /// The engine's proposal (never a key-derived value).
+    /// The engine's proposal (never a key-derived value); for a decision asked again
+    /// ([`Session::asked_again`]), what the reviewer decided.
     pub suggestion: Option<Decision>,
     /// Per-option fills (δ), for the sparkline.
     pub fills: Vec<f32>,
@@ -442,10 +444,13 @@ pub struct Change {
     /// Identity before (student, confirmed), when changed.
     pub identity_before: Option<(Option<String>, bool)>,
     /// Form before (form, source), when changed.
-    pub form_before: Option<(Option<usize>, crate::model::FormSource)>,
+    pub form_before: Option<(Option<usize>, FormSource)>,
     /// Booklet score hold before (MRK-015 acknowledged), when changed.
     #[serde(default)]
     pub hold_before: Option<Option<String>>,
+    /// The key entry (version, question) before and after, when a probable mis-key changed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_change: Option<(usize, usize, KeyCell, KeyCell)>,
     /// Store exception rows resolved by this change.
     pub resolved_rows: Vec<i64>,
 }
@@ -568,6 +573,18 @@ pub(crate) fn suggestion_of(r: &Response) -> Option<Decision> {
     }
 }
 
+/// Whether the exam takes `d` as an answer. No proposal names an option it does not use (MRK-017
+/// option_not_offered), or a student who is not on the roster.
+fn takes(def: &ExamDefinition, d: &Decision) -> bool {
+    let used = |o: &u8| *o < def.options;
+    match d {
+        Decision::Option(o) => used(o),
+        Decision::Multi(v) => v.iter().all(used),
+        Decision::Student(n) => def.on_roster(n),
+        _ => true,
+    }
+}
+
 /// Crop geometry of one bubble group: a padded rectangle around the bubbles; states from the
 /// response, the threshold and the band.
 pub fn crop_of(
@@ -636,11 +653,13 @@ pub fn crop_of(
     })
 }
 
-/// The most severe blocking exception of a list (ties: lowest code).
+/// The most severe blocking exception of a list (ties: a decision asked again, SYS-032, before
+/// the doubt it settled; then the lowest code).
 fn worst(ex: &[Exception]) -> Option<&Exception> {
+    let rank = |e: &Exception| (std::cmp::Reverse(e.severity), e.code != "SYS-032");
     ex.iter()
         .filter(|e| e.severity >= Severity::Error)
-        .min_by(|a, b| b.severity.cmp(&a.severity).then(a.code.cmp(&b.code)))
+        .min_by(|a, b| rank(a).cmp(&rank(b)).then(a.code.cmp(&b.code)))
 }
 
 /// What an operator does about a page-level problem (R10): the next step for each capture,
@@ -648,7 +667,10 @@ fn worst(ex: &[Exception]) -> Option<&Exception> {
 pub fn remedy(code: &str) -> Option<&'static str> {
     Some(match code {
         "CAP-001" => crate::ingest::REMEDY_FILE,
-        "CAP-002" => "rescan the sheet at 200–300 dpi and add the new scan",
+        "CAP-002" => {
+            "rescan the sheet at 200 to 300 dpi in greyscale, or 600 dpi in black and white, and \
+             add the new scan"
+        }
         "CAP-004" => "scan the sheets again with JBIG2/MRC (\"compact PDF\") compression off",
         "REG-001" => {
             "check that the page is this exam's answer sheet; rescan it flat and upright, or \
@@ -752,12 +774,14 @@ pub fn mark_item(
         let h = f32::from(r.hysteresis) / 1024.0;
         (t, (0.08f32.min(t - h), t + h))
     });
-    // No proposal names an option the exam does not use (MRK-017 option_not_offered).
-    let suggestion = suggestion_of(&qs.recognized.response).filter(|d| match d {
-        Decision::Option(o) => usize::from(*o) < option_labels.len(),
-        Decision::Multi(v) => v.iter().all(|o| usize::from(*o) < option_labels.len()),
-        _ => true,
-    });
+    // A reviewer's answer asked about again is the proposal (§13.4: it stays in force); its
+    // group shares what the run reads, too.
+    let (proposed, field) = if e.code == "SYS-032" {
+        (&qs.current, format!("q{q} {:?}", qs.recognized.response))
+    } else {
+        (&qs.recognized.response, format!("q{q}"))
+    };
+    let suggestion = suggestion_of(proposed).filter(|d| takes(&session.definition, d));
     let top = fills.iter().copied().fold(0.0f32, f32::max);
     // SYS-032 sits in the lane of the code it contradicts (§13.4).
     let lane = if e.code == "SYS-032" {
@@ -777,7 +801,7 @@ pub fn mark_item(
     it.group_key = group_key(
         &e.code,
         e.sub_reason.as_deref(),
-        &format!("q{q}"),
+        &field,
         suggestion.as_ref(),
         (top * 10.0) as u8,
     );
@@ -877,14 +901,15 @@ pub fn build_queue(
             let mut it = blank_item(Lane::Scoring, ItemKind::Form, e);
             it.booklet = Some(bi);
             it.page = b.pages.first().copied();
+            // A version a reviewer gave the sheet is the proposal (§13.4: it stays in force).
             // A sheet that bubbles an undeclared version is suggested a version only when the
             // answers single it out by 10 nats (§10.3); otherwise the reviewer chooses.
+            let given = b.form.filter(|_| b.form_source == FormSource::Reviewed);
             let held = e.sub_reason.as_deref() == Some(crate::infer::UNDECLARED_VERSION);
-            it.suggestion = b
-                .inference
-                .as_ref()
+            let fits = (b.inference.as_ref())
                 .filter(|i| !held || crate::infer::confident(i))
-                .map(|i| Decision::Form(i.argmax as u8));
+                .map(|i| i.argmax);
+            it.suggestion = given.or(fits).map(|f| Decision::Form(f as u8));
             let bucket = b
                 .inference
                 .as_ref()
@@ -967,7 +992,9 @@ pub fn build_queue(
             }
             it.page = Some(pi);
             it.booklet = p.booklet;
-            it.suggestion = Some(Decision::Acknowledge);
+            // Acknowledged, another student's sheet would be left out: that is never proposed.
+            let out = e.sub_reason.as_deref() != Some(crate::pipeline::TWO_SHEETS);
+            it.suggestion = out.then_some(Decision::Acknowledge);
             it.group_key = group_key(&e.code, e.sub_reason.as_deref(), "page", None, 0);
             push(it);
         }
@@ -986,6 +1013,31 @@ pub fn build_queue(
     items
 }
 
+/// An open question about what a reviewer decided (SYS-032) proposes the decision, unless the exam
+/// would refuse it ([`takes`]). Only the same decision, asked about for the same reason, makes a
+/// group. One about an answer that an older build left proposes what its run read, and those about
+/// students are one group whoever was decided.
+pub(crate) fn propose_decided(s: &mut Session) {
+    for it in &mut s.review.items {
+        let Some(b) = it.booklet.filter(|_| it.is_open() && it.code == "SYS-032") else {
+            continue;
+        };
+        let b = &s.booklets[b];
+        let decided = match (it.question, b.student()) {
+            (Some(q), _) => suggestion_of(&b.questions[usize::from(q)].current),
+            (None, Some(student)) => Some(Decision::Student(student.into())),
+            (None, None) => Some(Decision::NotOnRoster),
+        };
+        if it.question.is_none() {
+            let why = Some(it.detail.as_str());
+            it.group_key = group_key(&it.code, why, "id", decided.as_ref(), 0);
+        } else if it.suggestion != decided {
+            it.group_key = it.id;
+        }
+        it.suggestion = decided.filter(|d| takes(&s.definition, d));
+    }
+}
+
 /// The resolutions of a probable mis-key (§12.2 one-click resolutions), for its detail. The
 /// key's own letter is never named (the queue is printed on terminals).
 fn miskey_actions(d: &str) -> String {
@@ -1002,7 +1054,8 @@ fn miskey_actions(d: &str) -> String {
 /// nothing to judge: no key, an inferred or unconfirmed key). Every rank-1 flag at normal
 /// confidence ([`omr_analytics::ItemFlag::is_confident_miskey`]) has a Scoring-lane item
 /// (ERROR, Exam scope, sub-reason `<item>:<option>`): a new one is queued open; one withdrawn
-/// earlier is re-opened; a decided one stays decided. An open item whose flag no longer fires
+/// earlier is re-opened, and so is one decided by a change of the key that a later key took back;
+/// one decided by keeping the key stays decided. An open item whose flag no longer fires
 /// with confidence (the key or the responses changed) is withdrawn (resolved without a
 /// decision). Low-confidence flags are never queued: they stay the non-blocking SCO-002
 /// `proposed_miskey` of the item analysis. Returns true when the queue changed.
@@ -1067,9 +1120,21 @@ pub fn sync_flag_items(s: &mut Session, report: Option<&omr_analytics::Analytics
         {
             Some(k) => {
                 let (_, flag, detail) = want.remove(k);
-                let withdrawn = it.state == ItemState::Resolved && it.resolution.is_none();
-                if withdrawn {
+                // The key was kept, or given a third option that the flag still fires against. Any
+                // other answer ended the flag: if it fires again, a later key took the answer back.
+                let stands = match it.resolution {
+                    Some(Decision::Acknowledge) => true,
+                    Some(Decision::Option(o)) => {
+                        let form = flag.form.unwrap_or(0);
+                        let form = s.key.as_ref().and_then(|k| k.forms.get(form));
+                        form.and_then(|f| f.get(usize::from(flag.question)))
+                            == Some(&KeyCell::Options(vec![o]))
+                    }
+                    _ => false,
+                };
+                if it.state == ItemState::Resolved && !stands {
                     it.state = ItemState::Open;
+                    it.resolution = None;
                     changed = true;
                 }
                 if it.is_open() && (it.detail != detail || it.flag.as_ref() != Some(&flag)) {
@@ -1230,5 +1295,13 @@ mod tests {
             k1,
             group_key("MRK-001", None, "q3", Some(&Decision::Option(1)), 4)
         );
+    }
+
+    #[test]
+    fn the_low_resolution_remedy_gives_the_scanner_settings() {
+        // the settings the desktop's New-exam card gives where the scans are chosen
+        let r = remedy("CAP-002").expect("a remedy");
+        assert!(r.contains("200 to 300 dpi in greyscale"), "{r}");
+        assert!(r.contains("600 dpi in black and white"), "{r}");
     }
 }
